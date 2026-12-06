@@ -47,29 +47,43 @@ An always-on, headless Raspberry Pi Zero 2 W BLE bridge that connects a **BOOKOO
 
 ---
 
-## Step 3: Clone & Install the Bridge
+## Step 3: Deploy & Install the Bridge
 
-Because `BarYamin/bookoo-lm-pi` is a **private** repository, install `git` and `gh` (GitHub CLI) on the Pi to clone cleanly:
+Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.0.0_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
 
+### Option A: Copy `.deb` Over SSH (Recommended — No GitHub Auth Needed on the Pi)
+
+1. Download and unzip the `bookoo-lm-pi-deb` artifact from GitHub Actions on your computer (or phone).
+2. Copy it to your Pi over SSH and install in one command:
+   ```bash
+   scp bookoo-lm-pi_*.deb pi@bookoo-bridge.local:~
+   ssh pi@bookoo-bridge.local "sudo apt-get update && sudo apt-get install -y ~/bookoo-lm-pi_*.deb"
+   ```
+
+### Option B: Download & Install Directly on the Pi (via `gh`)
+
+If you're already SSH'd into the Pi:
 ```bash
-sudo apt-get update
-sudo apt-get install -y git gh
+sudo apt-get update && sudo apt-get install -y gh
 gh auth login
+gh run download --repo BarYamin/bookoo-lm-pi -n bookoo-lm-pi-deb -D ~/bookoo-deb
+sudo apt-get install -y ~/bookoo-deb/bookoo-lm-pi_*.deb
 ```
-*(In `gh auth login`, choose `GitHub.com` → `HTTPS` → `Yes` → `Login with a web browser` and enter the 8-character code on your phone/PC.)*
 
-Now clone the repository and run the one-command installer:
+### Option C: Install From Source (`git clone`)
 
 ```bash
+sudo apt-get update && sudo apt-get install -y git gh
+gh auth login
 git clone https://github.com/BarYamin/bookoo-lm-pi.git
 cd bookoo-lm-pi
 sudo ./install.sh
 ```
 
-What `install.sh` does automatically:
+What installation does automatically:
 - Installs `bluez`, `python3-venv`, and `python3-pip`
 - Configures `/etc/bluetooth/main.conf` (`Privacy = off`, `FastConnectable = true`) and restarts `bluetooth.service`
-- Creates a clean Python virtualenv at `/opt/bookoo-lm-pi/.venv` with `bleak` and `dbus-fast`
+- Creates an isolated Python virtualenv at `/opt/bookoo-lm-pi/.venv` with `bleak` and `dbus-fast`
 - Installs, enables, and starts `bookoo-lm-bridge.service`
 - Prints your Pi's **Static BLE MAC** and live log command
 
@@ -150,11 +164,12 @@ sudo journalctl -u bookoo-lm-bridge -f
 sudo rm -f /var/lib/bookoo-lm-pi/state.json
 sudo systemctl restart bookoo-lm-bridge
 
-# Update to latest version from GitHub
-cd ~/bookoo-lm-pi && git pull && sudo ./install.sh
+# Upgrade to a newer .deb (preserves your /etc/default/bookoo-lm-pi config)
+sudo apt-get install -y ~/bookoo-lm-pi_*.deb
 
-# Uninstall completely
-cd ~/bookoo-lm-pi && sudo ./uninstall.sh
+# Uninstall cleanly (use `purge` to also remove saved BOOKOO MAC & config)
+sudo apt-get remove -y bookoo-lm-pi
+# sudo apt-get purge -y bookoo-lm-pi
 ```
 
 ---
