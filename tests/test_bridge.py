@@ -158,9 +158,13 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
         on_stop_notify=lambda: sub_events.append("stop"),
     )
 
-    managed = app.GetManagedObjects()
+    managed = app.get_managed_objects()
     # 3 services + (1 + 3 + 8) = 12 characteristics = 15 managed D-Bus objects
     assert len(managed) == 15
+
+    # Validate real dbus-fast introspection succeeds for all exported D-Bus interfaces
+    assert app.introspect().name == "org.freedesktop.DBus.ObjectManager"
+    assert notify_char.introspect().name == GATT_CHAR_IFACE
 
     service_uuids = {
         props[GATT_SERVICE_IFACE]["UUID"].value
@@ -182,14 +186,15 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
     assert acaia.CHAR_WRITE_UUID in char_uuids
     assert acaia.DIS_SYSTEM_ID_UUID in char_uuids
 
-    notify_char.StartNotify()
+    notify_char.start_notify()
     assert sub_events == ["start"]
-    notify_char.WriteValue(b"\xef\xdd", {})
+    notify_char.write_value(b"\xef\xdd", {})
     assert received == [b"\xef\xdd"]
-    notify_char.StopNotify()
+    notify_char.stop_notify()
     assert sub_events == ["start", "stop"]
 
     adv = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=True)
+    assert adv.introspect().name == "org.bluez.LEAdvertisement1"
     assert adv.LocalName == "LMZ-BOOKOO"
     assert adv.Type == "peripheral"
     assert adv.Discoverable is True

@@ -107,6 +107,9 @@ class GattCharacteristic(ServiceInterface):
 
     @method()
     def ReadValue(self, options: "a{sv}") -> "ay":
+        return self.read_value(options)
+
+    def read_value(self, options: dict) -> bytes:
         offset = 0
         if "offset" in options:
             offset = int(options["offset"].value)
@@ -115,6 +118,9 @@ class GattCharacteristic(ServiceInterface):
 
     @method()
     def WriteValue(self, value: "ay", options: "a{sv}") -> "":
+        self.write_value(value, options)
+
+    def write_value(self, value: bytes, options: dict) -> None:
         payload = bytes(value)
         self._value = payload
         if self._write_cb:
@@ -122,6 +128,9 @@ class GattCharacteristic(ServiceInterface):
 
     @method()
     def StartNotify(self) -> "":
+        self.start_notify()
+
+    def start_notify(self) -> None:
         if self._notifying:
             return
         self._notifying = True
@@ -130,6 +139,9 @@ class GattCharacteristic(ServiceInterface):
 
     @method()
     def StopNotify(self) -> "":
+        self.stop_notify()
+
+    def stop_notify(self) -> None:
         if not self._notifying:
             return
         self._notifying = False
@@ -170,6 +182,9 @@ class GattApplication(ServiceInterface):
 
     @method()
     def GetManagedObjects(self) -> "a{oa{sa{sv}}}":
+        return self.get_managed_objects()
+
+    def get_managed_objects(self) -> dict:
         managed = {}
         for svc in self.services:
             managed[svc.path] = svc.get_properties()
