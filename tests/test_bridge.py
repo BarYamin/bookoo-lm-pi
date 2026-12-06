@@ -200,3 +200,134 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
     assert adv.Discoverable is True
     assert adv.ServiceUUIDs == [acaia.SERVICE_UUID]
     assert adv.ManufacturerData[acaia.ACAIA_MANUFACTURER_ID].value == b"01"
+
+
+@pytest.mark.asyncio
+async def test_web_portal_http_endpoints() -> None:
+    import asyncio
+    import json
+
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    state = {
+        "bound_mac": None,
+        "bound_name": None,
+        "advertise_name": "LMZ-BOOKOO",
+        "tared": False,
+        "logs": ["12:00:00 [INFO] Ready"],
+    }
+
+    async def fake_scan() -> list[dict[str, object]]:
+        return [{"name": "BOOKOO_SC", "address": "AA:BB:CC:12:34:56", "rssi": -55}]
+
+    async def fake_bind(addr: str, name: str) -> None:
+        state["bound_mac"] = addr
+        state["bound_name"] = name
+
+    async def fake_forget() -> None:
+        state["bound_mac"] = None
+        state["bound_name"] = None
+
+    async def fake_tare() -> bool:
+        state["tared"] = True
+        return True
+
+    async def fake_set_name(raw: str) -> str:
+        state["advertise_name"] = raw[:20] or "LMZ-BOOKOO"
+        return str(state["advertise_name"])
+
+    def fake_status() -> dict[str, object]:
+        return {
+            "bookoo": {
+                "connected": True,
+                "fresh": True,
+                "grams": 36.2,
+                "flow_gps": 1.8,
+                "battery": 88,
+                "bound_mac": state["bound_mac"],
+                "bound_name": state["bound_name"],
+                "scanning": False,
+            },
+            "mini": {
+                "advertising": False,
+                "connected": True,
+                "lm_bbw": True,
+                "streaming": True,
+                "stream_hz": 20,
+                "advertise_name": state["advertise_name"],
+                "static_mac": "B8:27:EB:11:22:33",
+                "timer_s": 28.4,
+                "timer_running": True,
+            },
+            "logs": list(state["logs"]),
+        }
+
+    server = WebPortalServer(
+        callbacks=PortalCallbacks(
+            get_status=fake_status,
+            scan_bookoo=fake_scan,
+            bind_bookoo=fake_bind,
+            forget_bookoo=fake_forget,
+            tare_bookoo=fake_tare,
+            set_advertise_name=fake_set_name,
+            clear_logs=lambda: state["logs"].clear(),
+        ),
+        host="127.0.0.1",
+        port=0,
+    )
+    # Start directly on ephemeral loopback port 0
+    server._requested_port = 0
+    server._server = await asyncio.start_server(server._handle_client, "127.0.0.1", 0)
+    port = server._server.sockets[0].getsockname()[1]
+
+    async def http_req(method: str, path: str, body_obj: dict | None = None) -> tuple[int, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        raw_body = json.dumps(body_obj).encode("utf-8") if body_obj is not None else b""
+        req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw_body)}\r\n"
+            f"\r\n"
+        ).encode("ascii") + raw_body
+        writer.write(req)
+        await writer.drain()
+        resp = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        head, _, body = resp.partition(b"\r\n\r\n")
+        status_code = int(head.split(b"\r\n", 1)[0].split(b" ")[1])
+        return status_code, body
+
+    try:
+        code, html = await http_req("GET", "/")
+        assert code == 200 and b"BOOKOO" in html and b"/api/status" in html
+
+        code, body = await http_req("GET", "/api/status")
+        assert code == 200
+        status_json = json.loads(body)
+        assert status_json["bookoo"]["grams"] == 36.2
+        assert status_json["mini"]["stream_hz"] == 20
+
+        code, body = await http_req("POST", "/api/bookoo/scan")
+        assert code == 200 and json.loads(body)["scales"][0]["address"] == "AA:BB:CC:12:34:56"
+
+        code, _ = await http_req("POST", "/api/bookoo/bind", {"address": "AA:BB:CC:12:34:56", "name": "BOOKOO_SC"})
+        assert code == 200 and state["bound_mac"] == "AA:BB:CC:12:34:56"
+
+        code, body = await http_req("POST", "/api/bookoo/tare")
+        assert code == 200 and json.loads(body)["ok"] is True and state["tared"] is True
+
+        code, body = await http_req("POST", "/api/config", {"advertise_name": "LMZ-MINI"})
+        assert code == 200 and json.loads(body)["advertise_name"] == "LMZ-MINI"
+
+        code, _ = await http_req("POST", "/api/bookoo/forget")
+        assert code == 200 and state["bound_mac"] is None
+
+        code, _ = await http_req("POST", "/api/logs/clear")
+        assert code == 200 and state["logs"] == []
+
+        code, _ = await http_req("GET", "/nonexistent")
+        assert code == 404
+    finally:
+        await server.stop()

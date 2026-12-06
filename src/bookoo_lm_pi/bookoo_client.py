@@ -53,18 +53,34 @@ class BookooBleClient:
         self._adapter = adapter
         self._pinned_mac = pinned_mac.strip().upper() if pinned_mac else None
         self._state_file = state_file
-        self._bound_mac: Optional[str] = self._pinned_mac or self._load_saved_mac()
+        saved_mac, saved_name = self._load_saved_scale()
+        self._bound_mac: Optional[str] = self._pinned_mac or saved_mac
+        self._bound_name: Optional[str] = saved_name
 
         self._parser = bookoo.BookooStreamParser()
         self._client: Optional[BleakClient] = None
         self._cmd_queue: asyncio.Queue[tuple[str, bytes, float]] = asyncio.Queue(maxsize=16)
         self._running = False
+        self._scanning = False
+        self._scan_lock = asyncio.Lock()
         self._loop_task: Optional[asyncio.Task] = None
         self._writer_task: Optional[asyncio.Task] = None
 
     @property
     def bound_mac(self) -> Optional[str]:
         return self._bound_mac
+
+    @property
+    def bound_name(self) -> Optional[str]:
+        return self._bound_name
+
+    @property
+    def is_connected(self) -> bool:
+        return self._client is not None and self._client.is_connected
+
+    @property
+    def is_scanning(self) -> bool:
+        return self._scanning
 
     def start(self) -> None:
         self._running = True
@@ -79,8 +95,52 @@ class BookooBleClient:
         await self._disconnect_quietly()
         self._session.mark_bookoo_disconnected()
 
-    async def send_tare(self) -> None:
-        self._enqueue("TARE", bookoo.cmd_tare(), 0.0)
+    async def send_tare(self) -> bool:
+        return self._enqueue("TARE", bookoo.cmd_tare(), 0.0)
+
+    async def scan_nearby(self, timeout: float = 5.0) -> list[dict[str, object]]:
+        """On-demand discovery scan for the Web Portal."""
+        async with self._scan_lock:
+            self._scanning = True
+            try:
+                found = await BleakScanner.discover(
+                    timeout=timeout,
+                    return_adv=True,
+                    adapter=self._adapter,
+                )
+            finally:
+                self._scanning = False
+
+        scales: list[dict[str, object]] = []
+        for device, adv in found.values():
+            if is_bookoo_advertisement(device, adv, bound_mac=None):
+                scales.append(
+                    {
+                        "name": adv.local_name or device.name or "BOOKOO Scale",
+                        "address": (device.address or "").upper(),
+                        "rssi": adv.rssi if adv.rssi is not None else -100,
+                    }
+                )
+        scales.sort(key=lambda item: int(item["rssi"]), reverse=True)
+        return scales
+
+    async def bind_scale(self, address: str, name: str = "BOOKOO Scale") -> None:
+        clean_mac = address.strip().upper()
+        clean_name = name.strip() or "BOOKOO Scale"
+        changed = clean_mac != self._bound_mac
+        self._bound_mac = clean_mac
+        self._bound_name = clean_name
+        self._save_scale(clean_mac, clean_name)
+        log.info("Bound BOOKOO scale via portal: %s (%s)", clean_name, clean_mac)
+        if changed:
+            await self._disconnect_quietly()
+
+    async def forget_scale(self) -> None:
+        self._bound_mac = None
+        self._bound_name = None
+        self._save_scale(None, None)
+        log.info("Cleared bound BOOKOO scale — auto-bind active")
+        await self._disconnect_quietly()
 
     async def send_timer(self, action: acaia.TimerAction, reset_before_start: bool = False) -> None:
         if action == acaia.TimerAction.START:
@@ -94,16 +154,17 @@ class BookooBleClient:
         elif action == acaia.TimerAction.RESET:
             self._enqueue("TIMER_RESET", bookoo.cmd_timer_reset(), 0.0)
 
-    def _enqueue(self, label: str, payload: bytes, delay_sec: float) -> None:
+    def _enqueue(self, label: str, payload: bytes, delay_sec: float) -> bool:
         if self._client is None or not self._client.is_connected:
             log.debug("Skipping BOOKOO %s (scale offline)", label)
-            return
+            return False
         if self._cmd_queue.full():
             try:
                 self._cmd_queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
         self._cmd_queue.put_nowait((label, payload, delay_sec))
+        return True
 
     async def _writer_loop(self) -> None:
         while self._running:
@@ -133,8 +194,9 @@ class BookooBleClient:
 
                 if not self._bound_mac:
                     self._bound_mac = device.address.upper()
-                    self._save_mac(self._bound_mac, device.name or "BOOKOO")
-                    log.info("Auto-bound BOOKOO scale: %s (%s)", device.name or "BOOKOO", self._bound_mac)
+                    self._bound_name = device.name or "BOOKOO"
+                    self._save_scale(self._bound_mac, self._bound_name)
+                    log.info("Auto-bound BOOKOO scale: %s (%s)", self._bound_name, self._bound_mac)
 
                 await self._connect_and_stream(device)
             except asyncio.CancelledError:
@@ -148,11 +210,16 @@ class BookooBleClient:
                 await asyncio.sleep(RECONNECT_DELAY_SEC)
 
     async def _discover_once(self) -> Optional[BLEDevice]:
-        found = await BleakScanner.discover(
-            timeout=SCAN_WINDOW_SEC,
-            return_adv=True,
-            adapter=self._adapter,
-        )
+        async with self._scan_lock:
+            self._scanning = True
+            try:
+                found = await BleakScanner.discover(
+                    timeout=SCAN_WINDOW_SEC,
+                    return_adv=True,
+                    adapter=self._adapter,
+                )
+            finally:
+                self._scanning = False
         best_device: Optional[BLEDevice] = None
         best_rssi = -999
         for device, adv in found.values():
@@ -199,24 +266,31 @@ class BookooBleClient:
             except Exception:
                 pass
 
-    def _load_saved_mac(self) -> Optional[str]:
+    def _load_saved_scale(self) -> tuple[Optional[str], Optional[str]]:
         if not self._state_file or not self._state_file.exists():
-            return None
+            return None, None
         try:
             data = json.loads(self._state_file.read_text(encoding="utf-8"))
-            mac = str(data.get("bookoo_mac") or "").strip().upper()
-            return mac or None
+            mac = str(data.get("bookoo_mac") or "").strip().upper() or None
+            name = str(data.get("bookoo_name") or "").strip() or None
+            return mac, name
         except Exception:
-            return None
+            return None, None
 
-    def _save_mac(self, mac: str, name: str) -> None:
+    def _save_scale(self, mac: Optional[str], name: Optional[str]) -> None:
         if not self._state_file:
             return
         try:
+            existing: dict[str, object] = {}
+            if self._state_file.exists():
+                existing = json.loads(self._state_file.read_text(encoding="utf-8"))
+            if mac:
+                existing["bookoo_mac"] = mac
+                existing["bookoo_name"] = name or "BOOKOO"
+            else:
+                existing.pop("bookoo_mac", None)
+                existing.pop("bookoo_name", None)
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
-            self._state_file.write_text(
-                json.dumps({"bookoo_mac": mac, "bookoo_name": name}, indent=2),
-                encoding="utf-8",
-            )
+            self._state_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
         except Exception as exc:
             log.debug("Could not persist bound BOOKOO MAC to %s: %s", self._state_file, exc)

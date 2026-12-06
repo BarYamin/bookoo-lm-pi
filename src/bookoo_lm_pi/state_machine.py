@@ -49,9 +49,20 @@ class BridgeSession:
 
         # Live BOOKOO source state
         self.weight_grams = 0.0
+        self.flow_gps = 0.0
         self.battery_percent = 95
         self.is_stable = True
         self._last_sample_at: float | None = None
+
+    @property
+    def timer_running(self) -> bool:
+        return self._timer_running
+
+    def timer_elapsed_sec(self) -> float:
+        total = self._timer_accumulated_sec
+        if self._timer_running:
+            total += max(0.0, self._clock() - self._timer_started_at)
+        return total
 
     def is_weight_fresh(self) -> bool:
         if self._last_sample_at is None:
@@ -60,11 +71,14 @@ class BridgeSession:
 
     def update_bookoo_measurement(self, m: BookooMeasurement) -> None:
         self.weight_grams = m.grams
+        if m.flow_gps is not None:
+            self.flow_gps = m.flow_gps
         self.battery_percent = max(0, min(100, m.battery_percent))
         self.is_stable = abs(m.flow_gps or 0.0) < 0.05
         self._last_sample_at = self._clock()
 
     def mark_bookoo_disconnected(self) -> None:
+        self.flow_gps = 0.0
         self._last_sample_at = None
 
     def on_mini_subscribed(self) -> None:

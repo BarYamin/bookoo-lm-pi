@@ -1,0 +1,515 @@
+"""Zero-dependency asyncio HTTP Web Portal for monitoring and configuring BOOKOO LM Pi."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Optional
+
+from . import __version__
+
+log = logging.getLogger(__name__)
+
+MAX_REQUEST_BYTES = 65_536
+HTTP_READ_TIMEOUT_SEC = 5.0
+
+
+class LogRingBuffer(logging.Handler):
+    """Captures recent log lines in memory for the Web Portal live log panel."""
+
+    def __init__(self, capacity: int = 120) -> None:
+        super().__init__()
+        self._lines: deque[str] = deque(maxlen=capacity)
+        self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self._lines.append(self.format(record))
+        except Exception:
+            pass
+
+    def snapshot(self) -> list[str]:
+        return list(self._lines)
+
+    def clear(self) -> None:
+        self._lines.clear()
+
+
+@dataclass
+class PortalCallbacks:
+    get_status: Callable[[], dict[str, Any]]
+    scan_bookoo: Callable[[], Awaitable[list[dict[str, Any]]]]
+    bind_bookoo: Callable[[str, str], Awaitable[None]]
+    forget_bookoo: Callable[[], Awaitable[None]]
+    tare_bookoo: Callable[[], Awaitable[bool]]
+    set_advertise_name: Callable[[str], Awaitable[str]]
+    clear_logs: Callable[[], None]
+
+
+PORTAL_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BOOKOO ↔ Linea Mini Bridge</title>
+<style>
+  :root {
+    --bg: #0f1216; --card: #1a1e24; --border: #2b313a; --text: #f0f4f8;
+    --muted: #90a4ae; --cyan: #4fc3f7; --amber: #ffd54f; --green: #66bb6a;
+    --blue: #29b6f6; --red: #ef5350; --btn: #28303b; --btn-hover: #343f4d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px 14px 40px;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  .ver { font-size: 0.78rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, monospace; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px 16px; margin-bottom: 12px;
+  }
+  .card h2 { font-size: 0.92rem; margin: 0 0 10px; color: #cfd8dc; letter-spacing: 0.02em; }
+  .weight {
+    text-align: center; font-size: 3.2rem; font-weight: 700;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--cyan); line-height: 1.1; margin: 4px 0 10px;
+  }
+  .weight.stale { color: #546e7a; }
+  .metrics {
+    display: flex; justify-content: space-around; text-align: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 1.05rem; margin-bottom: 4px;
+  }
+  .m-lbl { display: block; font-size: 0.7rem; color: var(--muted); font-family: sans-serif; margin-bottom: 2px; }
+  .timer { color: var(--amber); }
+  .flow { color: var(--green); }
+  .row { display: flex; align-items: center; gap: 10px; padding: 8px 0; }
+  .row + .row { border-top: 1px solid #242a32; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: #546e7a; flex: 0 0 auto; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 8px rgba(102,187,106,0.55); }
+  .dot.wait { background: var(--blue); }
+  .info { flex: 1; min-width: 0; }
+  .info strong { display: block; font-size: 0.92rem; }
+  .sub { font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  button {
+    background: var(--btn); color: var(--text); border: 1px solid #3a4452;
+    border-radius: 9px; padding: 9px 13px; font-size: 0.84rem; font-weight: 600;
+    cursor: pointer; flex: 1; min-width: 110px;
+  }
+  button:hover { background: var(--btn-hover); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button.primary { background: #1976d2; border-color: #2196f3; }
+  button.primary:hover { background: #1e88e5; }
+  button.danger { background: #4a2325; border-color: #7a3438; }
+  input[type=text] {
+    width: 100%; background: #11151a; color: var(--text);
+    border: 1px solid #333c48; border-radius: 9px; padding: 9px 11px;
+    font-size: 0.9rem; font-family: ui-monospace, SFMono-Regular, monospace;
+  }
+  .inline { display: flex; gap: 8px; align-items: center; }
+  .inline button { flex: 0 0 auto; min-width: 96px; }
+  .scan-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .scan-item {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: #13171d; border: 1px solid #262e38; border-radius: 9px; padding: 8px 10px;
+  }
+  .scan-item button { flex: 0 0 auto; min-width: 72px; padding: 6px 10px; font-size: 0.78rem; }
+  .log-box {
+    background: #0b0e12; border: 1px solid #222831; border-radius: 9px;
+    padding: 10px; height: 200px; overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.75rem; color: #a5d6a7; white-space: pre-wrap; line-height: 1.4;
+  }
+  .toast {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: #263238; color: #fff; border: 1px solid #455a64;
+    padding: 8px 14px; border-radius: 999px; font-size: 0.82rem;
+    opacity: 0; pointer-events: none; transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>BOOKOO ↔ Linea Mini</h1>
+    <span class="ver" id="ver">RPi Bridge</span>
+  </header>
+
+  <div class="card">
+    <div class="weight stale" id="weight">--.- g</div>
+    <div class="metrics">
+      <div><span class="m-lbl">TIMER</span><span class="timer" id="timer">00:00.0</span></div>
+      <div><span class="m-lbl">FLOW</span><span class="flow" id="flow">0.00 g/s</span></div>
+      <div><span class="m-lbl">BATTERY</span><span id="batt">--%</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Connection Status</h2>
+    <div class="row">
+      <span class="dot" id="bkDot"></span>
+      <div class="info">
+        <strong id="bkTitle">BOOKOO Scale</strong>
+        <div class="sub" id="bkSub">Loading...</div>
+      </div>
+    </div>
+    <div class="row">
+      <span class="dot" id="lmDot"></span>
+      <div class="info">
+        <strong id="lmTitle">Linea Mini (LMZ-BOOKOO)</strong>
+        <div class="sub" id="lmSub">Loading...</div>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="tareBtn" onclick="tareScale()">Tare BOOKOO</button>
+      <button id="scanBtn" onclick="scanScales()">Scan BOOKOO</button>
+      <button class="danger" onclick="forgetScale()">Forget Scale</button>
+    </div>
+    <div class="scan-list" id="scanList"></div>
+  </div>
+
+  <div class="card">
+    <h2>Bridge Identity</h2>
+    <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
+    <div class="inline">
+      <input type="text" id="advName" maxlength="20" placeholder="LMZ-BOOKOO" />
+      <button class="primary" onclick="saveName()">Save</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h2 style="margin:0">Live Bridge Log</h2>
+      <button style="flex:0 0 auto;min-width:68px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
+    </div>
+    <div class="log-box" id="logBox"></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+let nameDirty = false;
+const advInput = document.getElementById('advName');
+advInput.addEventListener('input', () => { nameDirty = true; });
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove('show'), 2400);
+}
+
+function fmtTimer(sec) {
+  const t = Math.max(0, Math.floor(sec * 10));
+  const m = String(Math.floor(t / 600) % 60).padStart(2, '0');
+  const s = String(Math.floor(t / 10) % 60).padStart(2, '0');
+  return `${m}:${s}.${t % 10}`;
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/status', { cache: 'no-store' });
+    const d = await r.json();
+    document.getElementById('ver').textContent = `v${d.version} · up ${d.uptime_s}s`;
+
+    const wEl = document.getElementById('weight');
+    if (d.bookoo.connected && d.bookoo.fresh) {
+      wEl.textContent = `${d.bookoo.grams.toFixed(2)} g`;
+      wEl.classList.remove('stale');
+    } else {
+      wEl.textContent = '--.- g';
+      wEl.classList.add('stale');
+    }
+    document.getElementById('timer').textContent = fmtTimer(d.mini.timer_s || 0);
+    document.getElementById('flow').textContent = `${(d.bookoo.flow_gps || 0).toFixed(2)} g/s`;
+    document.getElementById('batt').textContent = d.bookoo.connected ? `${d.bookoo.battery}%` : '--%';
+    document.getElementById('tareBtn').disabled = !d.bookoo.connected;
+
+    const bkDot = document.getElementById('bkDot');
+    bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : 'wait');
+    document.getElementById('bkTitle').textContent = d.bookoo.bound_name ? `BOOKOO · ${d.bookoo.bound_name}` : 'BOOKOO Scale';
+    document.getElementById('bkSub').textContent = d.bookoo.connected
+      ? `Connected (${d.bookoo.battery}%) · ${d.bookoo.bound_mac || ''}`
+      : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'Auto-listening for first BOOKOO scale...');
+
+    const lmDot = document.getElementById('lmDot');
+    lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : (d.mini.advertising ? 'wait' : ''));
+    document.getElementById('lmTitle').textContent = `Linea Mini (${d.mini.advertise_name})`;
+    document.getElementById('lmSub').textContent = d.mini.connected
+      ? `Connected${d.mini.lm_bbw ? ' · LM BBW' : ''}${d.mini.streaming ? ` · ${d.mini.stream_hz} Hz` : ''}`
+      : (d.mini.advertising ? `Advertising ${d.mini.advertise_name}` : 'Idle');
+
+    document.getElementById('staticMac').textContent = d.mini.static_mac || 'Unavailable';
+    if (!nameDirty && document.activeElement !== advInput) {
+      advInput.value = d.mini.advertise_name || 'LMZ-BOOKOO';
+    }
+
+    const lb = document.getElementById('logBox');
+    const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
+    lb.textContent = (d.logs || []).join('\\n');
+    if (atBottom) lb.scrollTop = lb.scrollHeight;
+  } catch (e) {}
+}
+
+async function tareScale() {
+  const r = await fetch('/api/bookoo/tare', { method: 'POST' });
+  const d = await r.json();
+  toast(d.ok ? 'Sent TARE to BOOKOO' : 'BOOKOO not connected');
+}
+
+async function scanScales() {
+  const btn = document.getElementById('scanBtn');
+  const list = document.getElementById('scanList');
+  btn.disabled = true; btn.textContent = 'Scanning...';
+  list.innerHTML = '<div class="sub">Scanning 5s — make sure your BOOKOO scale is ON...</div>';
+  try {
+    const r = await fetch('/api/bookoo/scan', { method: 'POST' });
+    const d = await r.json();
+    const scales = d.scales || [];
+    if (!scales.length) {
+      list.innerHTML = '<div class="sub">No BOOKOO scales found nearby.</div>';
+    } else {
+      list.innerHTML = scales.map(s => `
+        <div class="scan-item">
+          <div class="info"><strong>${s.name}</strong><div class="sub">${s.address} · ${s.rssi} dBm</div></div>
+          <button class="primary" onclick="bindScale('${s.address}','${s.name.replace(/'/g, '')}')">Bind</button>
+        </div>`).join('');
+    }
+  } catch (e) {
+    list.innerHTML = '<div class="sub">Scan failed.</div>';
+  } finally {
+    btn.disabled = false; btn.textContent = 'Scan BOOKOO';
+  }
+}
+
+async function bindScale(address, name) {
+  await fetch('/api/bookoo/bind', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ address, name })
+  });
+  document.getElementById('scanList').innerHTML = '';
+  toast(`Bound ${name} (${address})`);
+  poll();
+}
+
+async function forgetScale() {
+  await fetch('/api/bookoo/forget', { method: 'POST' });
+  toast('Cleared bound BOOKOO (auto-bind active)');
+  poll();
+}
+
+async function saveName() {
+  const name = advInput.value.trim();
+  const r = await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ advertise_name: name })
+  });
+  const d = await r.json();
+  nameDirty = false;
+  advInput.value = d.advertise_name;
+  toast(`Now advertising ${d.advertise_name}`);
+  poll();
+}
+
+async function clearLogs() {
+  await fetch('/api/logs/clear', { method: 'POST' });
+  document.getElementById('logBox').textContent = '';
+}
+
+poll();
+setInterval(poll, 600);
+</script>
+</body>
+</html>
+"""
+
+
+class WebPortalServer:
+    """Minimal pure-asyncio HTTP/1.1 server hosting the bridge cockpit & JSON API."""
+
+    def __init__(
+        self,
+        callbacks: PortalCallbacks,
+        host: str = "0.0.0.0",
+        port: int = 80,
+    ) -> None:
+        self._cb = callbacks
+        self._host = host
+        self._requested_port = port
+        self.bound_port: Optional[int] = None
+        self._server: Optional[asyncio.AbstractServer] = None
+        self._started_at = time.monotonic()
+
+    async def start(self) -> Optional[int]:
+        if self._requested_port <= 0:
+            log.info("Web portal disabled (WEB_PORT=%d)", self._requested_port)
+            return None
+
+        ports_to_try = [self._requested_port]
+        if self._requested_port == 80:
+            ports_to_try.append(8080)
+
+        for port in ports_to_try:
+            try:
+                self._server = await asyncio.start_server(self._handle_client, self._host, port)
+                sock = self._server.sockets[0] if self._server.sockets else None
+                self.bound_port = sock.getsockname()[1] if sock else port
+                log.info("Web portal listening on http://%s:%d", self._host, self.bound_port)
+                return self.bound_port
+            except OSError as exc:
+                log.warning("Could not bind web portal on port %d: %s", port, exc)
+
+        log.error("Web portal could not start (BLE bridge continues normally)")
+        return None
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+            self.bound_port = None
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            method, path, body = await asyncio.wait_for(
+                self._read_request(reader),
+                timeout=HTTP_READ_TIMEOUT_SEC,
+            )
+            if not method:
+                return
+            status, content_type, payload = await self._dispatch(method, path, body)
+            await self._write_response(writer, status, content_type, payload)
+        except (asyncio.TimeoutError, ConnectionError, ValueError):
+            pass
+        except Exception as exc:
+            log.debug("Web request error: %s", exc)
+            try:
+                await self._write_response(
+                    writer,
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": str(exc)}).encode("utf-8"),
+                )
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _read_request(self, reader: asyncio.StreamReader) -> tuple[str, str, bytes]:
+        head = await reader.readuntil(b"\r\n\r\n")
+        if len(head) > MAX_REQUEST_BYTES:
+            raise ValueError("Headers too large")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) < 2:
+            return "", "", b""
+        method = parts[0].upper()
+        path = parts[1].split("?", 1)[0]
+
+        content_len = 0
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip().lower() == "content-length":
+                    content_len = int(v.strip())
+                    break
+        if content_len < 0 or content_len > MAX_REQUEST_BYTES:
+            raise ValueError("Body too large")
+
+        body = await reader.readexactly(content_len) if content_len > 0 else b""
+        return method, path, body
+
+    async def _dispatch(self, method: str, path: str, body: bytes) -> tuple[str, str, bytes]:
+        if method == "GET" and path in ("/", "/index.html"):
+            return "200 OK", "text/html; charset=utf-8", PORTAL_HTML.encode("utf-8")
+
+        if method == "GET" and path == "/api/status":
+            data = dict(self._cb.get_status())
+            data["version"] = __version__
+            data["uptime_s"] = int(time.monotonic() - self._started_at)
+            return self._json_ok(data)
+
+        if method == "POST" and path == "/api/bookoo/scan":
+            scales = await self._cb.scan_bookoo()
+            return self._json_ok({"scales": scales})
+
+        if method == "POST" and path == "/api/bookoo/bind":
+            req = self._parse_json(body)
+            address = str(req.get("address") or "").strip().upper()
+            name = str(req.get("name") or "BOOKOO").strip() or "BOOKOO"
+            if not address:
+                return self._json_err("400 Bad Request", "address is required")
+            await self._cb.bind_bookoo(address, name)
+            return self._json_ok({"ok": True, "address": address, "name": name})
+
+        if method == "POST" and path == "/api/bookoo/forget":
+            await self._cb.forget_bookoo()
+            return self._json_ok({"ok": True})
+
+        if method == "POST" and path == "/api/bookoo/tare":
+            ok = await self._cb.tare_bookoo()
+            return self._json_ok({"ok": ok})
+
+        if method == "POST" and path == "/api/config":
+            req = self._parse_json(body)
+            raw_name = str(req.get("advertise_name") or "").strip()
+            updated = await self._cb.set_advertise_name(raw_name)
+            return self._json_ok({"ok": True, "advertise_name": updated})
+
+        if method == "POST" and path == "/api/logs/clear":
+            self._cb.clear_logs()
+            return self._json_ok({"ok": True})
+
+        return self._json_err("404 Not Found", f"Unknown endpoint {method} {path}")
+
+    @staticmethod
+    def _parse_json(body: bytes) -> dict[str, Any]:
+        if not body:
+            return {}
+        val = json.loads(body.decode("utf-8"))
+        return val if isinstance(val, dict) else {}
+
+    @staticmethod
+    def _json_ok(data: dict[str, Any]) -> tuple[str, str, bytes]:
+        return "200 OK", "application/json; charset=utf-8", json.dumps(data).encode("utf-8")
+
+    @staticmethod
+    def _json_err(status: str, msg: str) -> tuple[str, str, bytes]:
+        return status, "application/json; charset=utf-8", json.dumps({"error": msg}).encode("utf-8")
+
+    @staticmethod
+    async def _write_response(
+        writer: asyncio.StreamWriter,
+        status: str,
+        content_type: str,
+        payload: bytes,
+    ) -> None:
+        header = (
+            f"HTTP/1.1 {status}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            f"Cache-Control: no-store\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        writer.write(header + payload)
+        await writer.drain()

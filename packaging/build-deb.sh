@@ -94,6 +94,7 @@ if [[ -d /run/systemd/system ]]; then
   echo " BOOKOO <-> Linea Mini Bridge is installed and running!"
   echo " Static BLE MAC : ${BT_MAC:-check bluetoothctl show}"
   echo " Advertise Name : LMZ-BOOKOO"
+  echo " Web Portal     : http://$(hostname).local"
   echo " Config file    : /etc/default/bookoo-lm-pi"
   echo " Live logs      : sudo journalctl -u bookoo-lm-bridge -f"
   echo "============================================================"

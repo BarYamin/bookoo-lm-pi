@@ -333,6 +333,9 @@ class LineaMiniBluezServer:
         self._on_bookoo_timer = on_bookoo_timer
 
         self._bus: Optional[MessageBus] = None
+        self._adapter_props = None
+        self._adv_mgr = None
+        self._adapter_mac: Optional[str] = None
         self._notify_char: Optional[GattCharacteristic] = None
         self._adv: Optional[LmzAdvertisement] = None
         self._adv_registered = False
@@ -341,6 +344,38 @@ class LineaMiniBluezServer:
         self._stream_task: Optional[asyncio.Task] = None
         self._info_task: Optional[asyncio.Task] = None
         self._readv_task: Optional[asyncio.Task] = None
+
+    @property
+    def advertise_name(self) -> str:
+        return self._advertise_name
+
+    @property
+    def adapter_mac(self) -> Optional[str]:
+        return self._adapter_mac
+
+    @property
+    def is_advertising(self) -> bool:
+        return self._adv_registered
+
+    async def set_advertise_name(self, new_name: str) -> str:
+        clean = new_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
+        if clean == self._advertise_name:
+            return clean
+        self._advertise_name = clean
+        if self._adapter_props is not None:
+            try:
+                await self._adapter_props.call_set(ADAPTER_IFACE, "Alias", Variant("s", clean))
+            except Exception as exc:
+                log.warning("Could not update BlueZ Alias: %s", exc)
+        if self._adv_mgr is not None:
+            if self._adv_registered:
+                try:
+                    await self._adv_mgr.call_unregister_advertisement(ADV_PATH)
+                except Exception:
+                    pass
+                self._adv_registered = False
+            await self._register_advertisement(self._adv_mgr)
+        return clean
 
     async def start(self) -> None:
         self._running = True
@@ -351,12 +386,15 @@ class LineaMiniBluezServer:
         adapter_props = adapter_obj.get_interface(DBUS_PROP_IFACE)
         gatt_mgr = adapter_obj.get_interface(GATT_MANAGER_IFACE)
         adv_mgr = adapter_obj.get_interface(LE_ADV_MANAGER_IFACE)
+        self._adapter_props = adapter_props
+        self._adv_mgr = adv_mgr
 
         # Ensure adapter is powered and has friendly alias set to LMZ-BOOKOO
         await adapter_props.call_set(ADAPTER_IFACE, "Powered", Variant("b", True))
         await adapter_props.call_set(ADAPTER_IFACE, "Alias", Variant("s", self._advertise_name))
         mac_var = await adapter_props.call_get(ADAPTER_IFACE, "Address")
         adapter_mac = str(mac_var.value) if mac_var else None
+        self._adapter_mac = adapter_mac
 
         app, notify_char = build_lunar_gatt_app(
             session=self._session,
