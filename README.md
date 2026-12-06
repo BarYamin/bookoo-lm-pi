@@ -1,0 +1,171 @@
+# BOOKOO ↔ Linea Mini Bridge for Raspberry Pi Zero 2 W
+
+An always-on, headless Raspberry Pi Zero 2 W BLE bridge that connects a **BOOKOO Mini / Ultra** scale to a **La Marzocco Linea Mini** Brew-by-Weight (BBW) gateway.
+
+### Why a Raspberry Pi Zero 2 W?
+- **Permanent Static Public BLE MAC:** Unlike non-rooted Android/iOS phones that rotate their BLE MAC every ~15 minutes, Linux BlueZ advertises the Pi's hardware public MAC permanently (`Privacy = off`). Pair **`LMZ-BOOKOO`** once in the La Marzocco app and your Linea Mini will **auto-reconnect every morning out of standby**.
+- **Full BBW Relay:** Relays live BOOKOO weight at up to **20 Hz**, forwards Linea Mini **Auto-Tare** and **Timer Start / Stop / Reset** directly to the BOOKOO, and pauses weight notifications whenever the BOOKOO is turned off or stale (`>1.5 s`).
+- **Plug & Forget:** Runs as a lightweight `systemd` service (`bookoo-lm-bridge.service`), auto-starts on boot, and auto-binds your BOOKOO scale the first time you turn it on.
+
+---
+
+## What You Need
+- **Raspberry Pi Zero 2 W** (built-in Wi-Fi + Bluetooth 4.2 BLE)
+- **microSD card** (8 GB or larger) + microSD card reader
+- **5V micro-USB power supply** (at least 1.5A–2.5A) placed within ~2–3 meters of your Linea Mini
+- A computer with **[Raspberry Pi Imager](https://www.raspberrypi.com/software/)** installed
+
+---
+
+## Step 1: Flash the microSD Card (Raspberry Pi Imager)
+
+1. Insert the microSD card into your computer and open **Raspberry Pi Imager**.
+2. Click **Choose Device** → select **Raspberry Pi Zero 2 W**.
+3. Click **Choose OS** → **Raspberry Pi OS (other)** → **Raspberry Pi OS Lite (64-bit)** *(Bookworm, headless — no desktop needed)*.
+4. Click **Choose Storage** → select your microSD card.
+5. Click **Next** → when asked *"Would you like to apply OS customisation settings?"*, click **Edit Settings**:
+   - **General tab:**
+     - **Set hostname:** `bookoo-bridge` *(so you can reach it at `bookoo-bridge.local`)*
+     - **Set username and password:** e.g. username `pi` and a password you'll remember
+     - **Configure wireless LAN:** enter your **2.4 GHz** Wi-Fi SSID, password, and Wi-Fi country *(note: Pi Zero 2 W only supports 2.4 GHz Wi-Fi, not 5 GHz)*
+   - **Services tab:**
+     - Check **Enable SSH** → select **Use password authentication** (or paste your SSH public key)
+6. Click **Save** → **Yes** to apply customisation settings → **Yes** to flash the card.
+7. Wait for the flash & verify to finish, then eject the microSD card.
+
+---
+
+## Step 2: First Boot & SSH Into the Pi
+
+1. Insert the microSD card into the **Raspberry Pi Zero 2 W** and plug in the 5V micro-USB power cable (into the **PWR IN** port, the outer micro-USB port).
+2. Wait **~60–90 seconds** for the first boot to expand the filesystem and join Wi-Fi (the green LED will stop blinking rapidly).
+3. From your computer (or Termux on your phone), SSH into the Pi:
+   ```bash
+   ssh pi@bookoo-bridge.local
+   ```
+   *(If `.local` mDNS doesn't resolve on your network, check your router's DHCP client list for `bookoo-bridge` and use `ssh pi@<PI_IP_ADDRESS>`.)*
+
+---
+
+## Step 3: Clone & Install the Bridge
+
+Because `BarYamin/bookoo-lm-pi` is a **private** repository, install `git` and `gh` (GitHub CLI) on the Pi to clone cleanly:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git gh
+gh auth login
+```
+*(In `gh auth login`, choose `GitHub.com` → `HTTPS` → `Yes` → `Login with a web browser` and enter the 8-character code on your phone/PC.)*
+
+Now clone the repository and run the one-command installer:
+
+```bash
+git clone https://github.com/BarYamin/bookoo-lm-pi.git
+cd bookoo-lm-pi
+sudo ./install.sh
+```
+
+What `install.sh` does automatically:
+- Installs `bluez`, `python3-venv`, and `python3-pip`
+- Configures `/etc/bluetooth/main.conf` (`Privacy = off`, `FastConnectable = true`) and restarts `bluetooth.service`
+- Creates a clean Python virtualenv at `/opt/bookoo-lm-pi/.venv` with `bleak` and `dbus-fast`
+- Installs, enables, and starts `bookoo-lm-bridge.service`
+- Prints your Pi's **Static BLE MAC** and live log command
+
+Verify it is running and advertising **`LMZ-BOOKOO`**:
+```bash
+sudo journalctl -u bookoo-lm-bridge -f
+```
+You should see:
+```text
+Registered Lunar 2021 GATT services on /org/bluez/hci0 (Static Public MAC: XX:XX:XX:XX:XX:XX)
+Advertising 'LMZ-BOOKOO' (Mfg 0x4242 '01', ServiceUUID=True) — ready for Linea Mini
+BOOKOO listener active (auto-discovering first BOOKOO scale)
+```
+Press `Ctrl+C` to exit the log view (the service stays running in the background).
+
+---
+
+## Step 4: Pair `LMZ-BOOKOO` With Your Linea Mini (One-Time)
+
+1. Place the Pi Zero 2 W near your Linea Mini (within ~2–3 meters) and wake your Linea Mini from standby.
+2. Open the official **La Marzocco** app → **Coffee Station** → **Add / Pair Scale**.
+3. Select **`LMZ-BOOKOO`** when it appears and complete pairing.
+4. In `journalctl -u bookoo-lm-bridge -f`, you'll see:
+   ```text
+   Linea Mini subscribed to 1E4D notifications
+   Linea Mini IDENTIFY (...) -> STATUS
+   Linea Mini set cadence: 50 ms (20 Hz)
+   ```
+5. Enable **Brew-by-Weight** and set your target dose (e.g. `36.0 g`) in the La Marzocco app or Home Assistant.
+
+---
+
+## Step 5: Bind Your BOOKOO Scale (One-Time, Automatic)
+
+1. Make sure your BOOKOO Mini / Ultra is set to **grams (`g`)** with its own built-in **auto-tare / auto-timer OFF** (manual timing mode) so it doesn't fight with the Linea Mini's remote commands.
+2. Simply **turn your BOOKOO scale ON** near the Pi.
+3. Within ~2–5 seconds, the Pi will automatically find it, save its MAC to `/var/lib/bookoo-lm-pi/state.json`, and connect:
+   ```text
+   Auto-bound BOOKOO scale: BOOKOO_SC (AA:BB:CC:12:34:56)
+   BOOKOO connected & streaming weight (AA:BB:CC:12:34:56)
+   ```
+
+---
+
+## Step 6: Daily Routine
+
+That's it — you never need to touch the Pi again:
+1. Wake your **Linea Mini** out of standby → it automatically reconnects to the Pi's static MAC (`LMZ-BOOKOO`).
+2. Turn on your **BOOKOO** scale → the Pi connects within a few seconds and begins relaying live weight at 20 Hz.
+3. Pull the brew paddle → the Mini automatically **tares** the BOOKOO, **resets & starts** the BOOKOO timer, stops the shot right at your target weight, and **stops** the BOOKOO timer.
+4. Put the Mini back into standby and power off the BOOKOO when finished.
+
+---
+
+## Configuration & Useful Commands
+
+### Optional Config (`/etc/default/bookoo-lm-pi`)
+Edit settings and restart the service:
+```bash
+sudo nano /etc/default/bookoo-lm-pi
+sudo systemctl restart bookoo-lm-bridge
+```
+Supported options:
+- `ADVERTISE_NAME=LMZ-BOOKOO` — advertised BLE name (max 20 chars)
+- `ADAPTER=hci0` — Bluetooth adapter
+- `BOOKOO_MAC=AA:BB:CC:12:34:56` — optionally pin a specific BOOKOO MAC
+- `LOG_LEVEL=DEBUG` — enable verbose BLE troubleshooting logs
+
+### Common Operations
+```bash
+# Check service status
+sudo systemctl status bookoo-lm-bridge
+
+# Watch live logs
+sudo journalctl -u bookoo-lm-bridge -f
+
+# Forget auto-bound BOOKOO scale (to pair a different BOOKOO)
+sudo rm -f /var/lib/bookoo-lm-pi/state.json
+sudo systemctl restart bookoo-lm-bridge
+
+# Update to latest version from GitHub
+cd ~/bookoo-lm-pi && git pull && sudo ./install.sh
+
+# Uninstall completely
+cd ~/bookoo-lm-pi && sudo ./uninstall.sh
+```
+
+---
+
+## Troubleshooting
+
+- **La Marzocco app doesn't see `LMZ-BOOKOO`:**
+  - Check `sudo systemctl status bluetooth bookoo-lm-bridge` and `sudo journalctl -u bookoo-lm-bridge -n 50`.
+  - Confirm `bluetoothctl show` reports `Powered: yes`.
+  - If the Linea Mini is *already* connected to `LMZ-BOOKOO`, advertising pauses automatically while connected — put the Mini in standby or disconnect it to make `LMZ-BOOKOO` discoverable again.
+- **BOOKOO connects slowly or drops:**
+  - Keep the Pi Zero 2 W within ~2–3 m of the espresso station (metal espresso machine panels can shield 2.4 GHz BLE signals — placing the Pi beside or slightly in front of the machine rather than directly behind the stainless boiler helps a lot).
+- **Linea Mini doesn't reconnect after standby:**
+  - Verify `Privacy = off` in `/etc/bluetooth/main.conf` and check that `bluetoothctl show` prints the same `Controller` MAC before and after a reboot.

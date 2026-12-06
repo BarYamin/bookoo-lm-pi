@@ -1,0 +1,206 @@
+"""Core Acaia <-> BOOKOO bridge session state machine (transport-agnostic)."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from . import acaia_protocol as acaia
+from .bookoo_protocol import BookooMeasurement
+
+log = logging.getLogger(__name__)
+
+FRESH_TIMEOUT_SEC = 1.5
+
+
+@dataclass
+class BridgeActions:
+    """Frames to notify to Linea Mini + optional commands to relay to BOOKOO."""
+
+    notify_frames: list[bytes] = field(default_factory=list)
+    send_bookoo_tare: bool = False
+    send_bookoo_timer: acaia.TimerAction | None = None
+    reset_before_start: bool = False
+
+
+class BridgeSession:
+    """Manages Linea Mini Acaia protocol session + BOOKOO freshness gating."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._decoder = acaia.AcaiaStreamDecoder()
+
+        # Linea Mini session state
+        self.subscribed = False
+        self.paired = False
+        self.streaming_enabled = False
+        self.lm_gateway_mode = False
+        self.stream_interval_ms = 100
+        self.timer_events_enabled = False
+        self.timer_interval_ticks = 5
+        self._timer_tick_counter = 0
+
+        # Local virtual timer (for standard Acaia clients)
+        self._timer_running = False
+        self._timer_accumulated_sec = 0.0
+        self._timer_started_at = 0.0
+
+        # Live BOOKOO source state
+        self.weight_grams = 0.0
+        self.battery_percent = 95
+        self.is_stable = True
+        self._last_sample_at: float | None = None
+
+    def is_weight_fresh(self) -> bool:
+        if self._last_sample_at is None:
+            return False
+        return (self._clock() - self._last_sample_at) <= FRESH_TIMEOUT_SEC
+
+    def update_bookoo_measurement(self, m: BookooMeasurement) -> None:
+        self.weight_grams = m.grams
+        self.battery_percent = max(0, min(100, m.battery_percent))
+        self.is_stable = abs(m.flow_gps or 0.0) < 0.05
+        self._last_sample_at = self._clock()
+
+    def mark_bookoo_disconnected(self) -> None:
+        self._last_sample_at = None
+
+    def on_mini_subscribed(self) -> None:
+        self.subscribed = True
+        self.paired = False
+        self.streaming_enabled = False
+        self.lm_gateway_mode = False
+        self.stream_interval_ms = 100
+        self.timer_events_enabled = False
+        self._timer_tick_counter = 0
+        self._decoder.reset()
+
+    def on_mini_unsubscribed(self) -> None:
+        self.subscribed = False
+        self.paired = False
+        self.streaming_enabled = False
+        self.lm_gateway_mode = False
+        self.stream_interval_ms = 100
+        self.timer_events_enabled = False
+        self._timer_tick_counter = 0
+        self._decoder.reset()
+
+    def unsolicited_info_if_needed(self) -> bytes | None:
+        """Real Lunar 2021 emits MSG_INFO 2.8.4 ~150 ms after subscribe if no IDENTIFY arrived."""
+        if self.subscribed and not self.paired:
+            return acaia.build_info_frame(2, 8, 4)
+        return None
+
+    def on_mini_write(self, payload: bytes) -> BridgeActions:
+        actions = BridgeActions()
+        for cmd in self._decoder.feed(payload):
+            if isinstance(cmd, acaia.CmdIdentify):
+                self.paired = True
+                self.streaming_enabled = False
+                self.lm_gateway_mode = False
+                self.stream_interval_ms = 100
+                self.timer_events_enabled = False
+                self._timer_tick_counter = 0
+                log.info("Linea Mini IDENTIFY (%r) -> STATUS (batt=%d%%)", cmd.identity, self.battery_percent)
+                actions.notify_frames.append(
+                    acaia.build_gateway_status(self.battery_percent, timer_running=False)
+                )
+
+            elif isinstance(cmd, acaia.CmdGetSettings):
+                actions.notify_frames.append(
+                    acaia.build_gateway_status(
+                        battery_percent=self.battery_percent,
+                        timer_running=False if self.lm_gateway_mode else self._timer_running,
+                    )
+                )
+
+            elif isinstance(cmd, acaia.CmdHeartbeat):
+                pass
+
+            elif isinstance(cmd, acaia.CmdNotificationRequest):
+                self.streaming_enabled = cmd.subscribe_weight
+                self.timer_events_enabled = cmd.subscribe_timer
+                self.timer_interval_ticks = max(1, min(50, cmd.timer_interval_ticks))
+                self._timer_tick_counter = 0
+                log.info(
+                    "Linea Mini NOTIFICATION_REQUEST (weight=%s, %d Hz)",
+                    self.streaming_enabled,
+                    int(1000 // self.stream_interval_ms),
+                )
+                if self.streaming_enabled and self.is_weight_fresh():
+                    actions.notify_frames.append(
+                        acaia.build_weight_event(self.weight_grams, self.is_stable)
+                    )
+
+            elif isinstance(cmd, acaia.CmdTare):
+                log.info("Relay: Linea Mini TARE -> BOOKOO")
+                self.weight_grams = 0.0
+                self.is_stable = True
+                actions.send_bookoo_tare = True
+                actions.notify_frames.append(acaia.build_ack(0x80))
+                if self.is_weight_fresh():
+                    actions.notify_frames.append(acaia.build_weight_event(0.0, True))
+
+            elif isinstance(cmd, acaia.CmdTimer):
+                if cmd.source.startswith("0x26"):
+                    self.lm_gateway_mode = True
+                if cmd.reset_before_start:
+                    self._apply_timer(acaia.TimerAction.RESET)
+                self._apply_timer(cmd.action)
+                log.info(
+                    "Relay: Linea Mini TIMER %s (%s) -> BOOKOO",
+                    cmd.action.label,
+                    cmd.source,
+                )
+                actions.send_bookoo_timer = cmd.action
+                actions.reset_before_start = cmd.reset_before_start
+                actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
+
+            elif isinstance(cmd, acaia.CmdLmExtended):
+                self.lm_gateway_mode = True
+                ack_kind = (cmd.p0 & 0x07) << 5
+                if cmd.kind == acaia.LmExtendedKind.STOP_STREAM:
+                    self.streaming_enabled = False
+                elif cmd.kind == acaia.LmExtendedKind.SAMPLE_RATE_CONFIG and 50 <= cmd.p2 <= 200:
+                    self.stream_interval_ms = cmd.p2
+                    log.info("Linea Mini set cadence: %d ms (%d Hz)", cmd.p2, int(1000 // cmd.p2))
+                actions.notify_frames.append(acaia.build_ack(ack_kind))
+
+        return actions
+
+    def next_stream_frames(self) -> list[bytes]:
+        """Called every stream_interval_ms to emit fresh weight (and optional timer) notifications."""
+        if not (self.subscribed and self.streaming_enabled):
+            return []
+        frames: list[bytes] = []
+        if self.is_weight_fresh():
+            frames.append(acaia.build_weight_event(self.weight_grams, self.is_stable))
+        if self._timer_running and self.timer_events_enabled and not self.lm_gateway_mode:
+            self._timer_tick_counter += 1
+            if self._timer_tick_counter >= self.timer_interval_ticks:
+                self._timer_tick_counter = 0
+                frames.append(acaia.build_timer_event(self._timer_elapsed_tenths()))
+        return frames
+
+    def _apply_timer(self, action: acaia.TimerAction) -> None:
+        now = self._clock()
+        if action == acaia.TimerAction.START:
+            if not self._timer_running:
+                self._timer_started_at = now
+                self._timer_running = True
+        elif action == acaia.TimerAction.STOP:
+            if self._timer_running:
+                self._timer_accumulated_sec += max(0.0, now - self._timer_started_at)
+                self._timer_running = False
+        elif action == acaia.TimerAction.RESET:
+            self._timer_running = False
+            self._timer_accumulated_sec = 0.0
+            self._timer_started_at = 0.0
+
+    def _timer_elapsed_tenths(self) -> int:
+        total = self._timer_accumulated_sec
+        if self._timer_running:
+            total += max(0.0, self._clock() - self._timer_started_at)
+        return int(total * 10.0)

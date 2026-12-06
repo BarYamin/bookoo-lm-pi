@@ -1,0 +1,471 @@
+"""BlueZ D-Bus GATT Server and LE Advertisement emulating a La Marzocco Connected Scale."""
+
+import asyncio
+import logging
+from typing import Awaitable, Callable, Optional
+
+from dbus_fast import BusType, Variant
+from dbus_fast.aio import MessageBus
+from dbus_fast.errors import DBusError
+from dbus_fast.service import PropertyAccess, ServiceInterface, dbus_property, method
+
+from . import acaia_protocol as acaia
+from .state_machine import BridgeSession
+
+log = logging.getLogger(__name__)
+
+BLUEZ_SERVICE = "org.bluez"
+ADAPTER_IFACE = "org.bluez.Adapter1"
+GATT_MANAGER_IFACE = "org.bluez.GattManager1"
+LE_ADV_MANAGER_IFACE = "org.bluez.LEAdvertisingManager1"
+GATT_SERVICE_IFACE = "org.bluez.GattService1"
+GATT_CHAR_IFACE = "org.bluez.GattCharacteristic1"
+LE_ADV_IFACE = "org.bluez.LEAdvertisement1"
+DBUS_OM_IFACE = "org.freedesktop.DBus.ObjectManager"
+DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
+
+APP_ROOT_PATH = "/com/bookoolm/bridge"
+ADV_PATH = "/com/bookoolm/bridge/advertisement0"
+
+
+class GattService(ServiceInterface):
+    """Exported org.bluez.GattService1 object."""
+
+    def __init__(self, path: str, uuid: str, primary: bool = True) -> None:
+        super().__init__(GATT_SERVICE_IFACE)
+        self.path = path
+        self._uuid = uuid
+        self._primary = primary
+        self.characteristics: list["GattCharacteristic"] = []
+
+    def add_characteristic(self, ch: "GattCharacteristic") -> "GattCharacteristic":
+        self.characteristics.append(ch)
+        return ch
+
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> "s":
+        return self._uuid
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Primary(self) -> "b":
+        return self._primary
+
+    def get_properties(self) -> dict:
+        return {
+            GATT_SERVICE_IFACE: {
+                "UUID": Variant("s", self._uuid),
+                "Primary": Variant("b", self._primary),
+            }
+        }
+
+
+class GattCharacteristic(ServiceInterface):
+    """Exported org.bluez.GattCharacteristic1 object."""
+
+    def __init__(
+        self,
+        path: str,
+        service_path: str,
+        uuid: str,
+        flags: list,
+        read_cb: Optional[Callable[[], bytes]] = None,
+        write_cb: Optional[Callable[[bytes], None]] = None,
+        start_notify_cb: Optional[Callable[[], None]] = None,
+        stop_notify_cb: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(GATT_CHAR_IFACE)
+        self.path = path
+        self._service_path = service_path
+        self._uuid = uuid
+        self._flags = list(flags)
+        self._value = b""
+        self._notifying = False
+        self._read_cb = read_cb
+        self._write_cb = write_cb
+        self._start_notify_cb = start_notify_cb
+        self._stop_notify_cb = stop_notify_cb
+
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> "s":
+        return self._uuid
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Service(self) -> "o":
+        return self._service_path
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Flags(self) -> "as":
+        return self._flags
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Value(self) -> "ay":
+        return self._value
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Notifying(self) -> "b":
+        return self._notifying
+
+    @method()
+    def ReadValue(self, options: "a{sv}") -> "ay":
+        offset = 0
+        if "offset" in options:
+            offset = int(options["offset"].value)
+        raw = self._read_cb() if self._read_cb else self._value
+        return raw[offset:] if offset < len(raw) else b""
+
+    @method()
+    def WriteValue(self, value: "ay", options: "a{sv}") -> "":
+        payload = bytes(value)
+        self._value = payload
+        if self._write_cb:
+            self._write_cb(payload)
+
+    @method()
+    def StartNotify(self) -> "":
+        if self._notifying:
+            return
+        self._notifying = True
+        if self._start_notify_cb:
+            self._start_notify_cb()
+
+    @method()
+    def StopNotify(self) -> "":
+        if not self._notifying:
+            return
+        self._notifying = False
+        if self._stop_notify_cb:
+            self._stop_notify_cb()
+
+    def send_notification(self, data: bytes) -> None:
+        if not self._notifying:
+            return
+        self._value = data
+        try:
+            self.emit_properties_changed({"Value": data})
+        except Exception as exc:
+            log.debug("Notification emit skipped: %s", exc)
+
+    def get_properties(self) -> dict:
+        return {
+            GATT_CHAR_IFACE: {
+                "Service": Variant("o", self._service_path),
+                "UUID": Variant("s", self._uuid),
+                "Flags": Variant("as", self._flags),
+                "Notifying": Variant("b", self._notifying),
+            }
+        }
+
+
+class GattApplication(ServiceInterface):
+    """Exported org.freedesktop.DBus.ObjectManager root for BlueZ GattManager1."""
+
+    def __init__(self, path: str = APP_ROOT_PATH) -> None:
+        super().__init__(DBUS_OM_IFACE)
+        self.path = path
+        self.services: list[GattService] = []
+
+    def add_service(self, svc: GattService) -> GattService:
+        self.services.append(svc)
+        return svc
+
+    @method()
+    def GetManagedObjects(self) -> "a{oa{sa{sv}}}":
+        managed = {}
+        for svc in self.services:
+            managed[svc.path] = svc.get_properties()
+            for ch in svc.characteristics:
+                managed[ch.path] = ch.get_properties()
+        return managed
+
+
+class LmzAdvertisement(ServiceInterface):
+    """Exported org.bluez.LEAdvertisement1 broadcasting LMZ-BOOKOO + Mfg 0x4242 '01'."""
+
+    def __init__(
+        self,
+        local_name: str = acaia.DEFAULT_ADVERTISE_NAME,
+        include_service_uuid: bool = True,
+        on_released: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(LE_ADV_IFACE)
+        self._local_name = local_name[:20]
+        self._include_service_uuid = include_service_uuid
+        self._on_released = on_released
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Type(self) -> "s":
+        return "peripheral"
+
+    @dbus_property(access=PropertyAccess.READ)
+    def LocalName(self) -> "s":
+        return self._local_name
+
+    @dbus_property(access=PropertyAccess.READ)
+    def ServiceUUIDs(self) -> "as":
+        return [acaia.SERVICE_UUID] if self._include_service_uuid else []
+
+    @dbus_property(access=PropertyAccess.READ)
+    def ManufacturerData(self) -> "a{qv}":
+        return {
+            acaia.ACAIA_MANUFACTURER_ID: Variant("ay", acaia.ACAIA_MANUFACTURER_DATA),
+        }
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Discoverable(self) -> "b":
+        return True
+
+    @method()
+    def Release(self) -> "":
+        log.warning("BlueZ released LE advertisement '%s'", self._local_name)
+        if self._on_released:
+            self._on_released()
+
+
+def build_lunar_gatt_app(
+    session: BridgeSession,
+    adapter_mac: Optional[str],
+    on_write_bytes: Callable[[bytes], None],
+    on_start_notify: Callable[[], None],
+    on_stop_notify: Callable[[], None],
+) -> tuple[GattApplication, GattCharacteristic]:
+    """Builds the 3-service real Acaia Lunar 2021 / LM Connected Scale GATT hierarchy."""
+    app = GattApplication(APP_ROOT_PATH)
+
+    # 1) ISSC Air Patch Service
+    air_svc = app.add_service(GattService(f"{APP_ROOT_PATH}/service0", acaia.AIR_PATCH_SERVICE_UUID))
+    air_svc.add_characteristic(
+        GattCharacteristic(
+            path=f"{APP_ROOT_PATH}/service0/char0",
+            service_path=air_svc.path,
+            uuid=acaia.AIR_PATCH_CHAR_UUID,
+            flags=["write", "notify"],
+        )
+    )
+
+    # 2) ISSC Transparent UART Service (1E4D notify/read/write, 8841 write, 4C8A control point)
+    uart_svc = app.add_service(GattService(f"{APP_ROOT_PATH}/service1", acaia.SERVICE_UUID))
+    notify_char = uart_svc.add_characteristic(
+        GattCharacteristic(
+            path=f"{APP_ROOT_PATH}/service1/char0",
+            service_path=uart_svc.path,
+            uuid=acaia.CHAR_NOTIFY_UUID,
+            flags=["notify", "read", "write"],
+            read_cb=lambda: acaia.build_weight_event(session.weight_grams, session.is_stable),
+            write_cb=on_write_bytes,
+            start_notify_cb=on_start_notify,
+            stop_notify_cb=on_stop_notify,
+        )
+    )
+    uart_svc.add_characteristic(
+        GattCharacteristic(
+            path=f"{APP_ROOT_PATH}/service1/char1",
+            service_path=uart_svc.path,
+            uuid=acaia.CHAR_WRITE_UUID,
+            flags=["write", "write-without-response"],
+            write_cb=on_write_bytes,
+        )
+    )
+    uart_svc.add_characteristic(
+        GattCharacteristic(
+            path=f"{APP_ROOT_PATH}/service1/char2",
+            service_path=uart_svc.path,
+            uuid=acaia.CHAR_CONTROL_POINT_UUID,
+            flags=["write", "write-without-response", "notify"],
+        )
+    )
+
+    # 3) Device Information Service (0x180A, 8 characteristics matching real Lunar 2021)
+    dis_svc = app.add_service(GattService(f"{APP_ROOT_PATH}/service2", acaia.DIS_SERVICE_UUID))
+    dis_values = [
+        (acaia.DIS_MANUFACTURER_UUID, b"acaia"),
+        (acaia.DIS_MODEL_UUID, b"LUNAR"),
+        (acaia.DIS_SERIAL_UUID, acaia.build_serial_number(adapter_mac).encode("utf-8")),
+        (acaia.DIS_HARDWARE_UUID, b"1.0"),
+        (acaia.DIS_FIRMWARE_UUID, b"1.0.016"),
+        (acaia.DIS_SOFTWARE_UUID, b"1.0.016"),
+        (acaia.DIS_SYSTEM_ID_UUID, acaia.build_system_id(adapter_mac)),
+        (acaia.DIS_REGULATORY_UUID, bytes([0x00, 0x00])),
+    ]
+    for idx, (uuid, val) in enumerate(dis_values):
+        dis_svc.add_characteristic(
+            GattCharacteristic(
+                path=f"{APP_ROOT_PATH}/service2/char{idx}",
+                service_path=dis_svc.path,
+                uuid=uuid,
+                flags=["read"],
+                read_cb=lambda v=val: v,
+            )
+        )
+
+    return app, notify_char
+
+
+class LineaMiniBluezServer:
+    """Runs the BlueZ GATT peripheral & LE advertisement for LMZ-BOOKOO."""
+
+    def __init__(
+        self,
+        session: BridgeSession,
+        advertise_name: str = acaia.DEFAULT_ADVERTISE_NAME,
+        adapter: str = "hci0",
+        on_bookoo_tare: Optional[Callable[[], Awaitable[None]]] = None,
+        on_bookoo_timer: Optional[Callable[[acaia.TimerAction, bool], Awaitable[None]]] = None,
+    ) -> None:
+        self._session = session
+        self._advertise_name = advertise_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
+        self._adapter_path = f"/org/bluez/{adapter}"
+        self._on_bookoo_tare = on_bookoo_tare
+        self._on_bookoo_timer = on_bookoo_timer
+
+        self._bus: Optional[MessageBus] = None
+        self._notify_char: Optional[GattCharacteristic] = None
+        self._adv: Optional[LmzAdvertisement] = None
+        self._adv_registered = False
+        self._app_registered = False
+        self._running = False
+        self._stream_task: Optional[asyncio.Task] = None
+        self._info_task: Optional[asyncio.Task] = None
+        self._readv_task: Optional[asyncio.Task] = None
+
+    async def start(self) -> None:
+        self._running = True
+        self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+
+        introspection = await self._bus.introspect(BLUEZ_SERVICE, self._adapter_path)
+        adapter_obj = self._bus.get_proxy_object(BLUEZ_SERVICE, self._adapter_path, introspection)
+        adapter_props = adapter_obj.get_interface(DBUS_PROP_IFACE)
+        gatt_mgr = adapter_obj.get_interface(GATT_MANAGER_IFACE)
+        adv_mgr = adapter_obj.get_interface(LE_ADV_MANAGER_IFACE)
+
+        # Ensure adapter is powered and has friendly alias set to LMZ-BOOKOO
+        await adapter_props.call_set(ADAPTER_IFACE, "Powered", Variant("b", True))
+        await adapter_props.call_set(ADAPTER_IFACE, "Alias", Variant("s", self._advertise_name))
+        mac_var = await adapter_props.call_get(ADAPTER_IFACE, "Address")
+        adapter_mac = str(mac_var.value) if mac_var else None
+
+        app, notify_char = build_lunar_gatt_app(
+            session=self._session,
+            adapter_mac=adapter_mac,
+            on_write_bytes=self._handle_write,
+            on_start_notify=self._handle_start_notify,
+            on_stop_notify=self._handle_stop_notify,
+        )
+        self._notify_char = notify_char
+
+        # Export entire ObjectManager tree onto system D-Bus
+        self._bus.export(app.path, app)
+        for svc in app.services:
+            self._bus.export(svc.path, svc)
+            for ch in svc.characteristics:
+                self._bus.export(ch.path, ch)
+
+        await gatt_mgr.call_register_application(APP_ROOT_PATH, {})
+        self._app_registered = True
+        log.info("Registered Lunar 2021 GATT services on %s (Static Public MAC: %s)", self._adapter_path, adapter_mac)
+
+        await self._register_advertisement(adv_mgr)
+        self._stream_task = asyncio.create_task(self._stream_loop(), name="lm-weight-stream")
+
+    async def _register_advertisement(self, adv_mgr) -> None:
+        def _on_released() -> None:
+            self._adv_registered = False
+            if self._running and (self._readv_task is None or self._readv_task.done()):
+                self._readv_task = asyncio.create_task(self._reregister_adv_soon(adv_mgr))
+
+        for include_uuid in (True, False):
+            if self._adv is not None and self._bus is not None:
+                try:
+                    self._bus.unexport(ADV_PATH, self._adv)
+                except Exception:
+                    pass
+            adv = LmzAdvertisement(
+                local_name=self._advertise_name,
+                include_service_uuid=include_uuid,
+                on_released=_on_released,
+            )
+            self._adv = adv
+            self._bus.export(ADV_PATH, adv)
+            try:
+                await adv_mgr.call_register_advertisement(ADV_PATH, {})
+                self._adv_registered = True
+                log.info(
+                    "Advertising '%s' (Mfg 0x4242 '01', ServiceUUID=%s) — ready for Linea Mini",
+                    self._advertise_name,
+                    include_uuid,
+                )
+                return
+            except DBusError as exc:
+                log.warning("RegisterAdvertisement (include_uuid=%s) failed: %s", include_uuid, exc)
+                if not include_uuid:
+                    raise
+
+    async def _reregister_adv_soon(self, adv_mgr) -> None:
+        await asyncio.sleep(2.0)
+        if self._running and not self._adv_registered:
+            try:
+                await self._register_advertisement(adv_mgr)
+            except Exception as exc:
+                log.error("Failed to re-register advertisement: %s", exc)
+
+    async def stop(self) -> None:
+        self._running = False
+        for task in (self._stream_task, self._info_task, self._readv_task):
+            if task and not task.done():
+                task.cancel()
+        if self._bus is not None:
+            try:
+                introspection = await self._bus.introspect(BLUEZ_SERVICE, self._adapter_path)
+                adapter_obj = self._bus.get_proxy_object(BLUEZ_SERVICE, self._adapter_path, introspection)
+                if self._adv_registered:
+                    adv_mgr = adapter_obj.get_interface(LE_ADV_MANAGER_IFACE)
+                    await adv_mgr.call_unregister_advertisement(ADV_PATH)
+                if self._app_registered:
+                    gatt_mgr = adapter_obj.get_interface(GATT_MANAGER_IFACE)
+                    await gatt_mgr.call_unregister_application(APP_ROOT_PATH)
+            except Exception as exc:
+                log.debug("Cleanup warning: %s", exc)
+            finally:
+                self._bus.disconnect()
+                self._bus = None
+        self._adv_registered = False
+        self._app_registered = False
+        log.info("Stopped Linea Mini GATT server")
+
+    def _handle_start_notify(self) -> None:
+        log.info("Linea Mini subscribed to 1E4D notifications")
+        self._session.on_mini_subscribed()
+        if self._info_task and not self._info_task.done():
+            self._info_task.cancel()
+        self._info_task = asyncio.create_task(self._send_unsolicited_info_delayed())
+
+    def _handle_stop_notify(self) -> None:
+        log.info("Linea Mini unsubscribed / disconnected — advertising stays active for reconnect")
+        if self._info_task and not self._info_task.done():
+            self._info_task.cancel()
+        self._session.on_mini_unsubscribed()
+
+    async def _send_unsolicited_info_delayed(self) -> None:
+        await asyncio.sleep(0.15)
+        frame = self._session.unsolicited_info_if_needed()
+        if frame and self._notify_char:
+            log.debug("Sending unsolicited MSG_INFO (2.8.4) to Linea Mini")
+            self._notify_char.send_notification(frame)
+
+    def _handle_write(self, payload: bytes) -> None:
+        actions = self._session.on_mini_write(payload)
+        if self._notify_char:
+            for frame in actions.notify_frames:
+                self._notify_char.send_notification(frame)
+        if actions.send_bookoo_tare and self._on_bookoo_tare:
+            asyncio.create_task(self._on_bookoo_tare())
+        if actions.send_bookoo_timer is not None and self._on_bookoo_timer:
+            asyncio.create_task(
+                self._on_bookoo_timer(actions.send_bookoo_timer, actions.reset_before_start)
+            )
+
+    async def _stream_loop(self) -> None:
+        while self._running:
+            if self._notify_char:
+                for frame in self._session.next_stream_frames():
+                    self._notify_char.send_notification(frame)
+            await asyncio.sleep(self._session.stream_interval_ms / 1000.0)

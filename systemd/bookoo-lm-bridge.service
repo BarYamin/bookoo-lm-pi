@@ -1,0 +1,15 @@
+[Unit]
+Description=BOOKOO <-> La Marzocco Linea Mini BLE Bridge (LMZ-BOOKOO)
+After=bluetooth.target network.target
+Requires=bluetooth.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/bookoo-lm-pi
+ExecStart=/opt/bookoo-lm-pi/.venv/bin/bookoo-lm-bridge
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,197 @@
+"""Unit tests for Acaia/BOOKOO codecs, bridge state machine, and BlueZ D-Bus GATT tree."""
+
+from __future__ import annotations
+
+import pytest
+
+from bookoo_lm_pi import acaia_protocol as acaia
+from bookoo_lm_pi import bookoo_protocol as bookoo
+from bookoo_lm_pi.bluez_gatt import (
+    GATT_CHAR_IFACE,
+    GATT_SERVICE_IFACE,
+    LmzAdvertisement,
+    build_lunar_gatt_app,
+)
+from bookoo_lm_pi.state_machine import BridgeSession
+
+
+def make_bookoo_frame(
+    grams_centi: int,
+    negative: bool = False,
+    timer_ms: int = 12345,
+    flow_centi: int = 185,
+    battery: int = 88,
+    packet_type: int = 11,
+) -> bytes:
+    frame = bytearray(20)
+    frame[0] = 3
+    frame[1] = packet_type
+    frame[2] = (timer_ms >> 16) & 0xFF
+    frame[3] = (timer_ms >> 8) & 0xFF
+    frame[4] = timer_ms & 0xFF
+    frame[5] = 0
+    frame[6] = ord("-") if negative else ord("+")
+    frame[7] = (grams_centi >> 16) & 0xFF
+    frame[8] = (grams_centi >> 8) & 0xFF
+    frame[9] = grams_centi & 0xFF
+    frame[10] = ord("+")
+    frame[11] = (flow_centi >> 8) & 0xFF
+    frame[12] = flow_centi & 0xFF
+    frame[13] = battery
+    frame[19] = bookoo.xor_checksum(bytes(frame), 19)
+    return bytes(frame)
+
+
+def test_bookoo_parser_and_commands() -> None:
+    live = make_bookoo_frame(grams_centi=3642, timer_ms=28400, flow_centi=185, battery=92)
+    m = bookoo.parse_measurement(live)
+    assert m is not None
+    assert m.grams == pytest.approx(36.42, abs=0.001)
+    assert m.timer_ms == 28400
+    assert m.battery_percent == 92
+    assert m.flow_gps == pytest.approx(1.85, abs=0.001)
+
+    neg = bookoo.parse_measurement(make_bookoo_frame(grams_centi=150, negative=True))
+    assert neg is not None and neg.grams == pytest.approx(-1.50, abs=0.001)
+
+    bad = bytearray(live)
+    bad[19] ^= 0xFF
+    assert bookoo.parse_measurement(bytes(bad)) is None
+
+    parser = bookoo.BookooStreamParser()
+    aux = make_bookoo_frame(grams_centi=1800, packet_type=15)
+    assert parser.feed(aux) == []
+    assert parser.feed(live[:7]) == []
+    out = parser.feed(live[7:])
+    assert len(out) == 1 and out[0].grams == pytest.approx(36.42, abs=0.001)
+
+    assert bookoo.cmd_tare() == bytes([0x03, 0x0A, 0x01, 0x00, 0x00, 0x08])
+    assert bookoo.cmd_timer_start() == bytes([0x03, 0x0A, 0x04, 0x00, 0x00, 0x0D])
+    assert bookoo.cmd_timer_stop() == bytes([0x03, 0x0A, 0x05, 0x00, 0x00, 0x0C])
+    assert bookoo.cmd_timer_reset() == bytes([0x03, 0x0A, 0x06, 0x00, 0x00, 0x0F])
+
+
+def test_acaia_decoder_and_dis_helpers() -> None:
+    dec = acaia.AcaiaStreamDecoder()
+    tare = acaia.encode_frame(acaia.MSG_TARE, b"\x00")
+    lm_start = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
+    lm_stop = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01")
+    lm_20hz = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x07\x00\x32")
+
+    # Feed fragmented across arbitrary chunk boundaries
+    blob = tare + lm_start + lm_stop + lm_20hz
+    cmds = dec.feed(blob[:11]) + dec.feed(blob[11:])
+    assert len(cmds) == 4
+    assert isinstance(cmds[0], acaia.CmdTare)
+    assert isinstance(cmds[1], acaia.CmdTimer)
+    assert cmds[1].action == acaia.TimerAction.START and cmds[1].reset_before_start
+    assert isinstance(cmds[2], acaia.CmdTimer) and cmds[2].action == acaia.TimerAction.STOP
+    assert isinstance(cmds[3], acaia.CmdLmExtended)
+    assert cmds[3].kind == acaia.LmExtendedKind.SAMPLE_RATE_CONFIG and cmds[3].p2 == 50
+
+    assert acaia.build_serial_number("B8:27:EB:12:34:56") == "B827EB123456"
+    assert acaia.build_system_id("B8:27:EB:12:34:56") == bytes(
+        [0x56, 0x34, 0x12, 0xFE, 0xFF, 0xEB, 0x27, 0xB8]
+    )
+
+
+def test_bridge_session_full_bbw_lifecycle_and_freshness_gating() -> None:
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+
+    # Mini subscribes -> unsolicited INFO 2.8.4 ready until IDENTIFY arrives
+    session.on_mini_subscribed()
+    assert session.unsolicited_info_if_needed() is not None
+
+    # Mini sends IDENTIFY -> replies with 9-byte STATUS
+    ident = acaia.encode_frame(acaia.MSG_IDENTIFY, b"123456789012345")
+    act = session.on_mini_write(ident)
+    assert len(act.notify_frames) == 1
+    assert session.unsolicited_info_if_needed() is None
+
+    # Mini sets 20 Hz cadence and subscribes to weight notifications
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x07\x00\x32"))
+    assert session.stream_interval_ms == 50
+    notif_req = acaia.encode_frame(acaia.MSG_EVENT, bytes([5, 0, 1, 1, 2]))
+    session.on_mini_write(notif_req)
+
+    # BOOKOO is OFF -> weight stream must stay paused (no stale weights!)
+    assert session.next_stream_frames() == []
+
+    # BOOKOO connects and streams 34.50 g
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(34.50, 22000, 87, 1.75))
+    frames = session.next_stream_frames()
+    assert len(frames) == 1
+    assert frames[0] == acaia.build_weight_event(34.50, stable=False)
+
+    # Mini sends TARE + LM TIMER START -> relayed to BOOKOO + ACKed
+    tare_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+    assert tare_act.send_bookoo_tare is True
+    assert acaia.build_ack(0x80) in tare_act.notify_frames
+
+    start_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    assert start_act.send_bookoo_timer == acaia.TimerAction.START
+    assert start_act.reset_before_start is True
+    assert start_act.notify_frames == [acaia.build_ack(0x00)]
+
+    # Mini sends LM TIMER STOP -> relayed to BOOKOO + ACKed
+    stop_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    assert stop_act.send_bookoo_timer == acaia.TimerAction.STOP
+    assert stop_act.notify_frames == [acaia.build_ack(0x20)]
+
+    # Advance clock past 1.5 s without BOOKOO updates -> stale gating kicks in
+    now[0] += 2.0
+    assert not session.is_weight_fresh()
+    assert session.next_stream_frames() == []
+
+
+def test_bluez_gatt_application_and_advertisement_schema() -> None:
+    session = BridgeSession()
+    received: list[bytes] = []
+    sub_events: list[str] = []
+
+    app, notify_char = build_lunar_gatt_app(
+        session=session,
+        adapter_mac="B8:27:EB:11:22:33",
+        on_write_bytes=received.append,
+        on_start_notify=lambda: sub_events.append("start"),
+        on_stop_notify=lambda: sub_events.append("stop"),
+    )
+
+    managed = app.GetManagedObjects()
+    # 3 services + (1 + 3 + 8) = 12 characteristics = 15 managed D-Bus objects
+    assert len(managed) == 15
+
+    service_uuids = {
+        props[GATT_SERVICE_IFACE]["UUID"].value
+        for props in managed.values()
+        if GATT_SERVICE_IFACE in props
+    }
+    assert service_uuids == {
+        acaia.AIR_PATCH_SERVICE_UUID,
+        acaia.SERVICE_UUID,
+        acaia.DIS_SERVICE_UUID,
+    }
+
+    char_uuids = {
+        props[GATT_CHAR_IFACE]["UUID"].value
+        for props in managed.values()
+        if GATT_CHAR_IFACE in props
+    }
+    assert acaia.CHAR_NOTIFY_UUID in char_uuids
+    assert acaia.CHAR_WRITE_UUID in char_uuids
+    assert acaia.DIS_SYSTEM_ID_UUID in char_uuids
+
+    notify_char.StartNotify()
+    assert sub_events == ["start"]
+    notify_char.WriteValue(b"\xef\xdd", {})
+    assert received == [b"\xef\xdd"]
+    notify_char.StopNotify()
+    assert sub_events == ["start", "stop"]
+
+    adv = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=True)
+    assert adv.LocalName == "LMZ-BOOKOO"
+    assert adv.Type == "peripheral"
+    assert adv.Discoverable is True
+    assert adv.ServiceUUIDs == [acaia.SERVICE_UUID]
+    assert adv.ManufacturerData[acaia.ACAIA_MANUFACTURER_ID].value == b"01"
