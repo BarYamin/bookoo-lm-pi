@@ -47,12 +47,36 @@ class BridgeSession:
         self._timer_accumulated_sec = 0.0
         self._timer_started_at = 0.0
 
-        # Live BOOKOO source state
+        # Live BOOKOO source state & Smart Standby controls
         self.weight_grams = 0.0
         self.flow_gps = 0.0
         self.battery_percent = 95
         self.is_stable = True
         self._last_sample_at: float | None = None
+        self.keepalive_when_off = False
+        self._pairing_until = 0.0
+
+    def start_pairing(self, duration_sec: float = 180.0) -> None:
+        self._pairing_until = self._clock() + max(10.0, duration_sec)
+        log.info("Pairing / Test mode enabled for %ds (0.00g keepalive)", int(duration_sec))
+
+    def stop_pairing(self) -> None:
+        if self.is_pairing_active():
+            log.info("Pairing / Test mode stopped")
+        self._pairing_until = 0.0
+
+    def is_pairing_active(self) -> bool:
+        return self._pairing_until > self._clock()
+
+    def pairing_remaining_sec(self) -> int:
+        rem = self._pairing_until - self._clock()
+        return int(rem) if rem > 0 else 0
+
+    def should_emit_zero_keepalive(self) -> bool:
+        return (not self.is_weight_fresh()) and (self.is_pairing_active() or self.keepalive_when_off)
+
+    def should_advertise(self) -> bool:
+        return self.is_weight_fresh() or self.is_pairing_active() or self.keepalive_when_off
 
     @property
     def timer_running(self) -> bool:
@@ -143,10 +167,13 @@ class BridgeSession:
                     self.streaming_enabled,
                     int(1000 // self.stream_interval_ms),
                 )
-                if self.streaming_enabled and self.is_weight_fresh():
-                    actions.notify_frames.append(
-                        acaia.build_weight_event(self.weight_grams, self.is_stable)
-                    )
+                if self.streaming_enabled:
+                    if self.is_weight_fresh():
+                        actions.notify_frames.append(
+                            acaia.build_weight_event(self.weight_grams, self.is_stable)
+                        )
+                    elif self.should_emit_zero_keepalive():
+                        actions.notify_frames.append(acaia.build_weight_event(0.0, True))
 
             elif isinstance(cmd, acaia.CmdTare):
                 log.info("Relay: Linea Mini TARE -> BOOKOO")
@@ -154,7 +181,7 @@ class BridgeSession:
                 self.is_stable = True
                 actions.send_bookoo_tare = True
                 actions.notify_frames.append(acaia.build_ack(0x80))
-                if self.is_weight_fresh():
+                if self.is_weight_fresh() or self.should_emit_zero_keepalive():
                     actions.notify_frames.append(acaia.build_weight_event(0.0, True))
 
             elif isinstance(cmd, acaia.CmdTimer):
@@ -191,6 +218,8 @@ class BridgeSession:
         frames: list[bytes] = []
         if self.is_weight_fresh():
             frames.append(acaia.build_weight_event(self.weight_grams, self.is_stable))
+        elif self.should_emit_zero_keepalive():
+            frames.append(acaia.build_weight_event(0.0, True))
         if self._timer_running and self.timer_events_enabled and not self.lm_gateway_mode:
             self._timer_tick_counter += 1
             if self._timer_tick_counter >= self.timer_interval_ticks:

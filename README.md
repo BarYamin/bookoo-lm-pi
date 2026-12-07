@@ -50,7 +50,7 @@ An always-on, headless Raspberry Pi Zero 2 W BLE bridge that connects a **BOOKOO
 
 ## Step 3: Deploy & Install the Bridge
 
-Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.1.0_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
+Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.1.1_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
 
 ### Option A: Copy `.deb` Over SSH (Recommended — No GitHub Auth Needed on the Pi)
 
@@ -105,8 +105,9 @@ Press `Ctrl+C` to exit the log view (the service stays running in the background
 ## Step 4: Pair `LMZ-BOOKOO` With Your Linea Mini (One-Time)
 
 1. Place the Pi Zero 2 W near your Linea Mini (within ~2–3 meters) and wake your Linea Mini from standby.
-2. Open the official **La Marzocco** app → **Coffee Station** → **Add / Pair Scale**.
-3. Select **`LMZ-BOOKOO`** when it appears and complete pairing.
+2. Either turn on your BOOKOO scale, **or** open **`http://bookoo-bridge.local`** and click **Pairing / Test Mode (3m)** *(by default Smart Standby only advertises `LMZ-BOOKOO` while your BOOKOO is on so the Mini never loops on stale weights)*.
+3. Open the official **La Marzocco** app → **Coffee Station** → **Add / Pair Scale**.
+4. Select **`LMZ-BOOKOO`** when it appears and complete pairing.
 4. In `journalctl -u bookoo-lm-bridge -f`, you'll see:
    ```text
    Linea Mini subscribed to 1E4D notifications
@@ -144,7 +145,7 @@ That's it — you never need to touch the Pi again:
 Once installed, open **`http://bookoo-bridge.local`** (or `http://<PI_IP_ADDRESS>`) from any phone or computer on your Wi-Fi network:
 - **Live Extraction Cockpit:** Real-time BOOKOO weight, flow rate (`g/s`), shot timer, and battery %.
 - **Connection Status & Controls:** Live BOOKOO & Linea Mini status badges, **Tare BOOKOO**, **Scan BOOKOO** (to discover & bind a specific scale), and **Forget Scale**.
-- **Bridge Identity:** Displays the Pi's permanent Static Public BLE MAC and lets you update the advertised name (`LMZ-BOOKOO`) live.
+- **Bridge Identity & Standby:** Displays the Pi's permanent Static Public BLE MAC, lets you update the advertised name (`LMZ-BOOKOO`), includes a **Pairing / Test Mode (3m)** button (advertises + streams `0.00 g` keepalive for pairing/testing without a BOOKOO), and an optional **Keep Mini connected when BOOKOO is off (`0.00 g` keepalive)** toggle.
 - **Live Bridge Log:** Real-time BLE handshake and relay events right in the browser (no SSH needed).
 
 *(If port `80` is already in use on your Pi, the portal automatically falls back to port `8080`. You can customize or disable it with `WEB_PORT=80` / `WEB_PORT=0` in `/etc/default/bookoo-lm-pi`.)*

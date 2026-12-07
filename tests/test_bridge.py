@@ -142,7 +142,25 @@ def test_bridge_session_full_bbw_lifecycle_and_freshness_gating() -> None:
     # Advance clock past 1.5 s without BOOKOO updates -> stale gating kicks in
     now[0] += 2.0
     assert not session.is_weight_fresh()
+    assert not session.should_advertise()
     assert session.next_stream_frames() == []
+
+    # Enable 3-min Pairing / Test Mode -> advertises and emits 0.00 g keepalive so Mini stays connected
+    session.start_pairing(180.0)
+    assert session.is_pairing_active()
+    assert session.should_advertise()
+    assert session.next_stream_frames() == [acaia.build_weight_event(0.0, stable=True)]
+
+    # Pairing expires -> returns to Smart Standby
+    now[0] += 181.0
+    assert not session.is_pairing_active()
+    assert not session.should_advertise()
+    assert session.next_stream_frames() == []
+
+    # Optional 0.00 g keepalive switch -> stays advertising & emitting 0.00 g while BOOKOO is off
+    session.keepalive_when_off = True
+    assert session.should_advertise()
+    assert session.next_stream_frames() == [acaia.build_weight_event(0.0, stable=True)]
 
 
 def test_bluez_gatt_application_and_advertisement_schema() -> None:
@@ -213,6 +231,8 @@ async def test_web_portal_http_endpoints() -> None:
         "bound_mac": None,
         "bound_name": None,
         "advertise_name": "LMZ-BOOKOO",
+        "keepalive_when_off": False,
+        "pairing_remaining_s": 0,
         "tared": False,
         "logs": ["12:00:00 [INFO] Ready"],
     }
@@ -236,6 +256,17 @@ async def test_web_portal_http_endpoints() -> None:
         state["advertise_name"] = raw[:20] or "LMZ-BOOKOO"
         return str(state["advertise_name"])
 
+    async def fake_set_keepalive(enabled: bool) -> bool:
+        state["keepalive_when_off"] = enabled
+        return enabled
+
+    async def fake_start_pairing() -> int:
+        state["pairing_remaining_s"] = 180
+        return 180
+
+    async def fake_stop_pairing() -> None:
+        state["pairing_remaining_s"] = 0
+
     def fake_status() -> dict[str, object]:
         return {
             "bookoo": {
@@ -258,6 +289,8 @@ async def test_web_portal_http_endpoints() -> None:
                 "static_mac": "B8:27:EB:11:22:33",
                 "timer_s": 28.4,
                 "timer_running": True,
+                "keepalive_when_off": state["keepalive_when_off"],
+                "pairing_remaining_s": state["pairing_remaining_s"],
             },
             "logs": list(state["logs"]),
         }
@@ -270,6 +303,9 @@ async def test_web_portal_http_endpoints() -> None:
             forget_bookoo=fake_forget,
             tare_bookoo=fake_tare,
             set_advertise_name=fake_set_name,
+            set_keepalive_when_off=fake_set_keepalive,
+            start_pairing=fake_start_pairing,
+            stop_pairing=fake_stop_pairing,
             clear_logs=lambda: state["logs"].clear(),
         ),
         host="127.0.0.1",
@@ -318,8 +354,15 @@ async def test_web_portal_http_endpoints() -> None:
         code, body = await http_req("POST", "/api/bookoo/tare")
         assert code == 200 and json.loads(body)["ok"] is True and state["tared"] is True
 
-        code, body = await http_req("POST", "/api/config", {"advertise_name": "LMZ-MINI"})
-        assert code == 200 and json.loads(body)["advertise_name"] == "LMZ-MINI"
+        code, body = await http_req("POST", "/api/config", {"advertise_name": "LMZ-MINI", "keepalive_when_off": True})
+        cfg = json.loads(body)
+        assert code == 200 and cfg["advertise_name"] == "LMZ-MINI" and cfg["keepalive_when_off"] is True
+
+        code, body = await http_req("POST", "/api/pairing/start")
+        assert code == 200 and json.loads(body)["pairing_remaining_s"] == 180
+
+        code, body = await http_req("POST", "/api/pairing/stop")
+        assert code == 200 and json.loads(body)["pairing_remaining_s"] == 0
 
         code, _ = await http_req("POST", "/api/bookoo/forget")
         assert code == 200 and state["bound_mac"] is None

@@ -20,27 +20,24 @@ from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
 log = logging.getLogger("bookoo_lm_pi")
 
 
-def _load_persisted_name(state_file: Path) -> str | None:
+def _load_state(state_file: Path) -> dict[str, Any]:
     if not state_file.exists():
-        return None
+        return {}
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
-        name = str(data.get("advertise_name") or "").strip()[:20]
-        return name or None
+        return data if isinstance(data, dict) else {}
     except Exception:
-        return None
+        return {}
 
 
-def _save_persisted_name(state_file: Path, advertise_name: str) -> None:
+def _update_state(state_file: Path, updates: dict[str, Any]) -> None:
     try:
-        existing: dict[str, Any] = {}
-        if state_file.exists():
-            existing = json.loads(state_file.read_text(encoding="utf-8"))
-        existing["advertise_name"] = advertise_name
+        existing = _load_state(state_file)
+        existing.update(updates)
         state_file.parent.mkdir(parents=True, exist_ok=True)
         state_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
     except Exception as exc:
-        log.debug("Could not persist advertise_name to %s: %s", state_file, exc)
+        log.debug("Could not persist settings to %s: %s", state_file, exc)
 
 
 async def run_daemon(
@@ -49,10 +46,21 @@ async def run_daemon(
     bookoo_mac: str | None,
     state_file: Path,
     web_port: int,
+    keepalive_when_off: bool,
     log_buffer: LogRingBuffer,
 ) -> None:
-    effective_name = _load_persisted_name(state_file) or advertise_name
+    saved = _load_state(state_file)
+    saved_name = str(saved.get("advertise_name") or "").strip()[:20]
+    effective_name = saved_name or advertise_name
+    effective_keepalive = (
+        bool(saved["keepalive_when_off"])
+        if "keepalive_when_off" in saved
+        else keepalive_when_off
+    )
+
     session = BridgeSession()
+    session.keepalive_when_off = effective_keepalive
+
     bookoo_client = BookooBleClient(
         session=session,
         adapter=adapter,
@@ -93,14 +101,35 @@ async def run_daemon(
                 "static_mac": lm_server.adapter_mac,
                 "timer_s": round(session.timer_elapsed_sec(), 1),
                 "timer_running": session.timer_running,
+                "keepalive_when_off": session.keepalive_when_off,
+                "pairing_remaining_s": session.pairing_remaining_sec(),
             },
             "logs": log_buffer.snapshot(),
         }
 
     async def _set_name(raw_name: str) -> str:
         updated = await lm_server.set_advertise_name(raw_name)
-        _save_persisted_name(state_file, updated)
+        _update_state(state_file, {"advertise_name": updated})
         return updated
+
+    async def _set_keepalive(enabled: bool) -> bool:
+        session.keepalive_when_off = enabled
+        _update_state(state_file, {"keepalive_when_off": enabled})
+        log.info(
+            "Standby mode set to: %s",
+            "0.00g keepalive (always advertise)" if enabled else "Smart Standby (advertise with BOOKOO)",
+        )
+        await lm_server.sync_advertising()
+        return enabled
+
+    async def _start_pairing() -> int:
+        session.start_pairing(180.0)
+        await lm_server.sync_advertising()
+        return session.pairing_remaining_sec()
+
+    async def _stop_pairing() -> None:
+        session.stop_pairing()
+        await lm_server.sync_advertising()
 
     web_server = WebPortalServer(
         callbacks=PortalCallbacks(
@@ -110,6 +139,9 @@ async def run_daemon(
             forget_bookoo=bookoo_client.forget_scale,
             tare_bookoo=bookoo_client.send_tare,
             set_advertise_name=_set_name,
+            set_keepalive_when_off=_set_keepalive,
+            start_pairing=_start_pairing,
+            stop_pairing=_stop_pairing,
             clear_logs=log_buffer.clear,
         ),
         port=web_port,
@@ -135,6 +167,13 @@ async def run_daemon(
         await web_server.stop()
         await bookoo_client.stop()
         await lm_server.stop()
+
+
+def _parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def cli() -> None:
@@ -168,6 +207,12 @@ def cli() -> None:
         help="HTTP Web Portal port (default: 80; 0 to disable)",
     )
     parser.add_argument(
+        "--keepalive-when-off",
+        action="store_true",
+        default=_parse_bool_env("KEEPALIVE_WHEN_OFF", default=False),
+        help="Keep advertising and streaming 0.00g when BOOKOO is off",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         default=os.environ.get("LOG_LEVEL", "INFO").upper() == "DEBUG",
@@ -189,6 +234,7 @@ def cli() -> None:
             bookoo_mac=args.bookoo_mac,
             state_file=Path(args.state_file),
             web_port=args.web_port,
+            keepalive_when_off=args.keepalive_when_off,
             log_buffer=log_buffer,
         )
     )

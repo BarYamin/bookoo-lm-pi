@@ -341,9 +341,11 @@ class LineaMiniBluezServer:
         self._adv_registered = False
         self._app_registered = False
         self._running = False
+        self._adv_lock = asyncio.Lock()
         self._stream_task: Optional[asyncio.Task] = None
         self._info_task: Optional[asyncio.Task] = None
         self._readv_task: Optional[asyncio.Task] = None
+        self._adv_sync_task: Optional[asyncio.Task] = None
 
     @property
     def advertise_name(self) -> str:
@@ -362,20 +364,37 @@ class LineaMiniBluezServer:
         if clean == self._advertise_name:
             return clean
         self._advertise_name = clean
-        if self._adapter_props is not None:
-            try:
-                await self._adapter_props.call_set(ADAPTER_IFACE, "Alias", Variant("s", clean))
-            except Exception as exc:
-                log.warning("Could not update BlueZ Alias: %s", exc)
-        if self._adv_mgr is not None:
-            if self._adv_registered:
+        async with self._adv_lock:
+            if self._adapter_props is not None:
                 try:
-                    await self._adv_mgr.call_unregister_advertisement(ADV_PATH)
-                except Exception:
-                    pass
-                self._adv_registered = False
-            await self._register_advertisement(self._adv_mgr)
+                    await self._adapter_props.call_set(ADAPTER_IFACE, "Alias", Variant("s", clean))
+                except Exception as exc:
+                    log.warning("Could not update BlueZ Alias: %s", exc)
+            if self._adv_mgr is not None and self._adv_registered:
+                await self._unregister_advertisement_locked()
+                if self._session.should_advertise():
+                    await self._register_advertisement_locked()
         return clean
+
+    async def sync_advertising(self) -> None:
+        """Aligns BlueZ LE advertising with Smart Standby / Pairing / Keepalive state."""
+        if not self._running or self._adv_mgr is None:
+            return
+        want_adv = self._session.should_advertise()
+        if want_adv == self._adv_registered:
+            return
+        async with self._adv_lock:
+            if not self._running or self._adv_mgr is None:
+                return
+            want_adv = self._session.should_advertise()
+            if want_adv and not self._adv_registered:
+                await self._register_advertisement_locked()
+            elif not want_adv and self._adv_registered:
+                await self._unregister_advertisement_locked()
+                log.info(
+                    "Smart Standby: BOOKOO offline — paused advertising '%s'",
+                    self._advertise_name,
+                )
 
     async def start(self) -> None:
         self._running = True
@@ -416,17 +435,32 @@ class LineaMiniBluezServer:
         self._app_registered = True
         log.info("Registered Lunar 2021 GATT services on %s (Static Public MAC: %s)", self._adapter_path, adapter_mac)
 
-        await self._register_advertisement(adv_mgr)
-        self._stream_task = asyncio.create_task(self._stream_loop(), name="lm-weight-stream")
+        if self._session.should_advertise():
+            async with self._adv_lock:
+                await self._register_advertisement_locked()
+        else:
+            log.info(
+                "Smart Standby: waiting for BOOKOO (or Pairing Mode) before advertising '%s'",
+                self._advertise_name,
+            )
 
-    async def _register_advertisement(self, adv_mgr) -> None:
+        self._stream_task = asyncio.create_task(self._stream_loop(), name="lm-weight-stream")
+        self._adv_sync_task = asyncio.create_task(self._adv_sync_loop(), name="lm-adv-sync")
+
+    async def _register_advertisement_locked(self) -> None:
+        adv_mgr = self._adv_mgr
+        if adv_mgr is None or self._bus is None:
+            return
+
         def _on_released() -> None:
             self._adv_registered = False
-            if self._running and (self._readv_task is None or self._readv_task.done()):
-                self._readv_task = asyncio.create_task(self._reregister_adv_soon(adv_mgr))
+            if self._running and self._session.should_advertise() and (
+                self._readv_task is None or self._readv_task.done()
+            ):
+                self._readv_task = asyncio.create_task(self._reregister_adv_soon())
 
         for include_uuid in (True, False):
-            if self._adv is not None and self._bus is not None:
+            if self._adv is not None:
                 try:
                     self._bus.unexport(ADV_PATH, self._adv)
                 except Exception:
@@ -452,17 +486,41 @@ class LineaMiniBluezServer:
                 if not include_uuid:
                     raise
 
-    async def _reregister_adv_soon(self, adv_mgr) -> None:
-        await asyncio.sleep(2.0)
-        if self._running and not self._adv_registered:
+    async def _unregister_advertisement_locked(self) -> None:
+        if self._adv_mgr is not None and self._adv_registered:
             try:
-                await self._register_advertisement(adv_mgr)
+                await self._adv_mgr.call_unregister_advertisement(ADV_PATH)
+            except Exception as exc:
+                log.debug("UnregisterAdvertisement warning: %s", exc)
+        if self._adv is not None and self._bus is not None:
+            try:
+                self._bus.unexport(ADV_PATH, self._adv)
+            except Exception:
+                pass
+            self._adv = None
+        self._adv_registered = False
+
+    async def _reregister_adv_soon(self) -> None:
+        await asyncio.sleep(2.0)
+        if self._running and self._session.should_advertise() and not self._adv_registered:
+            try:
+                async with self._adv_lock:
+                    if self._running and self._session.should_advertise() and not self._adv_registered:
+                        await self._register_advertisement_locked()
             except Exception as exc:
                 log.error("Failed to re-register advertisement: %s", exc)
 
+    async def _adv_sync_loop(self) -> None:
+        while self._running:
+            try:
+                await self.sync_advertising()
+            except Exception as exc:
+                log.debug("Advertising sync warning: %s", exc)
+            await asyncio.sleep(0.5)
+
     async def stop(self) -> None:
         self._running = False
-        for task in (self._stream_task, self._info_task, self._readv_task):
+        for task in (self._stream_task, self._info_task, self._readv_task, self._adv_sync_task):
             if task and not task.done():
                 task.cancel()
         if self._bus is not None:

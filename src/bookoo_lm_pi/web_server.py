@@ -47,6 +47,9 @@ class PortalCallbacks:
     forget_bookoo: Callable[[], Awaitable[None]]
     tare_bookoo: Callable[[], Awaitable[bool]]
     set_advertise_name: Callable[[str], Awaitable[str]]
+    set_keepalive_when_off: Callable[[bool], Awaitable[bool]]
+    start_pairing: Callable[[], Awaitable[int]]
+    stop_pairing: Callable[[], Awaitable[None]]
     clear_logs: Callable[[], None]
 
 
@@ -117,6 +120,11 @@ PORTAL_HTML = """<!doctype html>
   }
   .inline { display: flex; gap: 8px; align-items: center; }
   .inline button { flex: 0 0 auto; min-width: 96px; }
+  .toggle-row {
+    display: flex; align-items: center; gap: 10px; margin-top: 12px;
+    padding-top: 10px; border-top: 1px solid #242a32; cursor: pointer; font-size: 0.84rem;
+  }
+  .toggle-row input { width: 17px; height: 17px; accent-color: #2196f3; cursor: pointer; }
   .scan-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
   .scan-item {
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
@@ -179,12 +187,19 @@ PORTAL_HTML = """<!doctype html>
   </div>
 
   <div class="card">
-    <h2>Bridge Identity</h2>
+    <h2>Bridge Identity &amp; Standby</h2>
     <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
     <div class="inline">
       <input type="text" id="advName" maxlength="20" placeholder="LMZ-BOOKOO" />
       <button class="primary" onclick="saveName()">Save</button>
     </div>
+    <div class="actions">
+      <button id="pairBtn" onclick="togglePairing()">Pairing / Test Mode (3m)</button>
+    </div>
+    <label class="toggle-row">
+      <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
+      <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
+    </label>
   </div>
 
   <div class="card">
@@ -199,6 +214,7 @@ PORTAL_HTML = """<!doctype html>
 
 <script>
 let nameDirty = false;
+let pairingActive = false;
 const advInput = document.getElementById('advName');
 advInput.addEventListener('input', () => { nameDirty = true; });
 
@@ -246,9 +262,24 @@ async function poll() {
     const lmDot = document.getElementById('lmDot');
     lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : (d.mini.advertising ? 'wait' : ''));
     document.getElementById('lmTitle').textContent = `Linea Mini (${d.mini.advertise_name})`;
-    document.getElementById('lmSub').textContent = d.mini.connected
-      ? `Connected${d.mini.lm_bbw ? ' · LM BBW' : ''}${d.mini.streaming ? ` · ${d.mini.stream_hz} Hz` : ''}`
-      : (d.mini.advertising ? `Advertising ${d.mini.advertise_name}` : 'Idle');
+    const pairRem = d.mini.pairing_remaining_s || 0;
+    pairingActive = pairRem > 0;
+    document.getElementById('pairBtn').textContent = pairingActive
+      ? `Stop Pairing / Test (${pairRem}s)`
+      : 'Pairing / Test Mode (3m)';
+    document.getElementById('keepaliveCheck').checked = !!d.mini.keepalive_when_off;
+
+    if (d.mini.connected) {
+      const srcTag = d.bookoo.connected && d.bookoo.fresh ? '' : ' · 0.00g Keepalive';
+      document.getElementById('lmSub').textContent =
+        `Connected${d.mini.lm_bbw ? ' · LM BBW' : ''}${srcTag}${d.mini.streaming ? ` · ${d.mini.stream_hz} Hz` : ''}`;
+    } else if (d.mini.advertising) {
+      document.getElementById('lmSub').textContent = pairingActive
+        ? `Advertising ${d.mini.advertise_name} (Pairing/Test ${pairRem}s)`
+        : `Advertising ${d.mini.advertise_name}`;
+    } else {
+      document.getElementById('lmSub').textContent = 'Smart Standby (advertises when BOOKOO turns ON)';
+    }
 
     document.getElementById('staticMac').textContent = d.mini.static_mac || 'Unavailable';
     if (!nameDirty && document.activeElement !== advInput) {
@@ -318,7 +349,24 @@ async function saveName() {
   const d = await r.json();
   nameDirty = false;
   advInput.value = d.advertise_name;
-  toast(`Now advertising ${d.advertise_name}`);
+  toast(`Saved name: ${d.advertise_name}`);
+  poll();
+}
+
+async function togglePairing() {
+  const url = pairingActive ? '/api/pairing/stop' : '/api/pairing/start';
+  const r = await fetch(url, { method: 'POST' });
+  const d = await r.json();
+  toast(d.pairing_remaining_s > 0 ? 'Pairing / Test Mode active (3 min)' : 'Pairing / Test Mode stopped');
+  poll();
+}
+
+async function toggleKeepalive(enabled) {
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ keepalive_when_off: enabled })
+  });
+  toast(enabled ? '0.00g keepalive enabled (always advertise)' : 'Smart Standby enabled (advertise only with BOOKOO)');
   poll();
 }
 
@@ -469,11 +517,24 @@ class WebPortalServer:
             ok = await self._cb.tare_bookoo()
             return self._json_ok({"ok": ok})
 
+        if method == "POST" and path == "/api/pairing/start":
+            rem = await self._cb.start_pairing()
+            return self._json_ok({"ok": True, "pairing_remaining_s": rem})
+
+        if method == "POST" and path == "/api/pairing/stop":
+            await self._cb.stop_pairing()
+            return self._json_ok({"ok": True, "pairing_remaining_s": 0})
+
         if method == "POST" and path == "/api/config":
             req = self._parse_json(body)
-            raw_name = str(req.get("advertise_name") or "").strip()
-            updated = await self._cb.set_advertise_name(raw_name)
-            return self._json_ok({"ok": True, "advertise_name": updated})
+            resp: dict[str, Any] = {"ok": True}
+            if "advertise_name" in req:
+                raw_name = str(req.get("advertise_name") or "").strip()
+                resp["advertise_name"] = await self._cb.set_advertise_name(raw_name)
+            if "keepalive_when_off" in req:
+                enabled = bool(req.get("keepalive_when_off"))
+                resp["keepalive_when_off"] = await self._cb.set_keepalive_when_off(enabled)
+            return self._json_ok(resp)
 
         if method == "POST" and path == "/api/logs/clear":
             self._cb.clear_logs()
