@@ -152,6 +152,7 @@ PORTAL_HTML = """<!doctype html>
     padding: 10px; height: 200px; overflow-y: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.75rem; color: #a5d6a7; white-space: pre-wrap; line-height: 1.4;
+    user-select: text; -webkit-user-select: text;
   }
   .toast {
     position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
@@ -247,8 +248,9 @@ PORTAL_HTML = """<!doctype html>
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
       <h2 style="margin:0">Live Bridge Log</h2>
       <div style="display:flex;gap:6px">
-        <button style="flex:0 0 auto;min-width:64px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
-        <button style="flex:0 0 auto;min-width:64px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
+        <button style="flex:0 0 auto;min-width:56px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
+        <button style="flex:0 0 auto;min-width:52px;padding:5px 10px;font-size:0.75rem" onclick="window.open('/api/logs.txt','_blank')">Raw</button>
+        <button style="flex:0 0 auto;min-width:56px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
       </div>
     </div>
     <label class="toggle-row" style="margin-top:0;margin-bottom:8px;padding-top:0;border-top:none">
@@ -263,6 +265,7 @@ PORTAL_HTML = """<!doctype html>
 <script>
 let nameDirty = false;
 let pairingActive = false;
+let lastLogText = '';
 const advInput = document.getElementById('advName');
 advInput.addEventListener('input', () => { nameDirty = true; });
 
@@ -346,9 +349,14 @@ async function poll() {
     }
 
     const lb = document.getElementById('logBox');
-    const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
-    lb.textContent = (d.logs || []).join('\\n');
-    if (atBottom) lb.scrollTop = lb.scrollHeight;
+    const newLogs = (d.logs || []).join('\\n');
+    const sel = window.getSelection ? window.getSelection().toString() : '';
+    if (newLogs !== lastLogText && !sel) {
+      const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
+      lb.textContent = newLogs;
+      lastLogText = newLogs;
+      if (atBottom) lb.scrollTop = lb.scrollHeight;
+    }
   } catch (e) {}
 }
 
@@ -543,15 +551,32 @@ async function copyLogs() {
   const txt = document.getElementById('logBox').textContent || '';
   if (!txt) { toast('Log is empty'); return; }
   try {
-    await navigator.clipboard.writeText(txt);
-    toast('Copied log to clipboard');
-  } catch (e) {
-    toast('Select & copy from the log box');
-  }
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(txt);
+      toast('Copied log to clipboard');
+      return;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, txt.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) { toast('Copied log to clipboard'); return; }
+  } catch (e) {}
+  window.open('/api/logs.txt', '_blank');
 }
 
 async function clearLogs() {
   await fetch('/api/logs/clear', { method: 'POST' });
+  lastLogText = '';
   document.getElementById('logBox').textContent = '';
 }
 
@@ -690,6 +715,11 @@ class WebPortalServer:
             data["version"] = __version__
             data["uptime_s"] = int(time.monotonic() - self._started_at)
             return self._json_ok(data)
+
+        if method == "GET" and path == "/api/logs.txt":
+            data = self._cb.get_status()
+            lines = data.get("logs") or []
+            return "200 OK", "text/plain; charset=utf-8", "\n".join(str(x) for x in lines).encode("utf-8")
 
         if method == "POST" and path == "/api/bookoo/scan":
             scales = await self._cb.scan_bookoo()

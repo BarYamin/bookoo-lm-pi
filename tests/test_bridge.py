@@ -403,6 +403,9 @@ async def test_web_portal_http_endpoints() -> None:
         code, _ = await http_req("POST", "/api/bookoo/forget")
         assert code == 200 and state["bound_mac"] is None
 
+        code, raw_log = await http_req("GET", "/api/logs.txt")
+        assert code == 200 and b"12:00:00 [INFO] Ready" in raw_log
+
         code, _ = await http_req("POST", "/api/logs/clear")
         assert code == 200 and state["logs"] == []
 
