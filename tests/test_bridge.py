@@ -578,8 +578,13 @@ def test_bookoo_filter_rejects_virtual_lmz_scales() -> None:
 async def test_web_portal_sse_events_stream() -> None:
     import asyncio
     import json
+    import socket
 
     from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
 
     state = {
         "grams": 0.0,
@@ -652,7 +657,7 @@ async def test_web_portal_sse_events_stream() -> None:
             clear_logs=lambda: None,
         ),
         host="127.0.0.1",
-        port=0,
+        port=free_port,
     )
     port = await server.start()
     assert port is not None
