@@ -14,6 +14,7 @@ from typing import Any
 from . import acaia_protocol as acaia
 from .bluez_gatt import LineaMiniBluezServer
 from .bookoo_client import BookooBleClient
+from .ota_updater import DEFAULT_GITHUB_REPO, OtaUpdater
 from .state_machine import BridgeSession
 from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
 
@@ -47,6 +48,8 @@ async def run_daemon(
     state_file: Path,
     web_port: int,
     keepalive_when_off: bool,
+    github_repo: str,
+    github_token: str | None,
     log_buffer: LogRingBuffer,
 ) -> None:
     saved = _load_state(state_file)
@@ -60,6 +63,11 @@ async def run_daemon(
 
     session = BridgeSession()
     session.keepalive_when_off = effective_keepalive
+    ota = OtaUpdater(
+        state_dir=state_file.parent,
+        github_repo=github_repo,
+        env_token=github_token,
+    )
 
     bookoo_client = BookooBleClient(
         session=session,
@@ -104,6 +112,10 @@ async def run_daemon(
                 "keepalive_when_off": session.keepalive_when_off,
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
+            "ota": {
+                "github_repo": ota.github_repo,
+                "github_token_configured": ota.has_github_token(),
+            },
             "logs": log_buffer.snapshot(),
         }
 
@@ -131,6 +143,13 @@ async def run_daemon(
         session.stop_pairing()
         await lm_server.sync_advertising()
 
+    async def _ota_save_token(tok: str) -> bool:
+        return ota.save_github_token(tok)
+
+    async def _ota_github_check() -> dict[str, Any]:
+        info = await ota.check_github_latest()
+        return info.to_dict()
+
     web_server = WebPortalServer(
         callbacks=PortalCallbacks(
             get_status=_get_status,
@@ -143,6 +162,10 @@ async def run_daemon(
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,
             clear_logs=log_buffer.clear,
+            ota_upload=ota.install_uploaded_deb,
+            ota_save_token=_ota_save_token,
+            ota_github_check=_ota_github_check,
+            ota_github_install=ota.install_from_github,
         ),
         port=web_port,
     )
@@ -213,6 +236,11 @@ def cli() -> None:
         help="Keep advertising and streaming 0.00g when BOOKOO is off",
     )
     parser.add_argument(
+        "--github-repo",
+        default=os.environ.get("GITHUB_REPO", DEFAULT_GITHUB_REPO),
+        help="GitHub owner/repo for 1-click OTA updates (default: BarYamin/bookoo-lm-pi)",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         default=os.environ.get("LOG_LEVEL", "INFO").upper() == "DEBUG",
@@ -235,6 +263,8 @@ def cli() -> None:
             state_file=Path(args.state_file),
             web_port=args.web_port,
             keepalive_when_off=args.keepalive_when_off,
+            github_repo=args.github_repo,
+            github_token=os.environ.get("GITHUB_TOKEN") or None,
             log_buffer=log_buffer,
         )
     )

@@ -50,7 +50,7 @@ An always-on, headless Raspberry Pi Zero 2 W BLE bridge that connects a **BOOKOO
 
 ## Step 3: Deploy & Install the Bridge
 
-Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.1.1_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
+Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.2.0_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
 
 ### Option A: Copy `.deb` Over SSH (Recommended — No GitHub Auth Needed on the Pi)
 
@@ -146,6 +146,9 @@ Once installed, open **`http://bookoo-bridge.local`** (or `http://<PI_IP_ADDRESS
 - **Live Extraction Cockpit:** Real-time BOOKOO weight, flow rate (`g/s`), shot timer, and battery %.
 - **Connection Status & Controls:** Live BOOKOO & Linea Mini status badges, **Tare BOOKOO**, **Scan BOOKOO** (to discover & bind a specific scale), and **Forget Scale**.
 - **Bridge Identity & Standby:** Displays the Pi's permanent Static Public BLE MAC, lets you update the advertised name (`LMZ-BOOKOO`), includes a **Pairing / Test Mode (3m)** button (advertises + streams `0.00 g` keepalive for pairing/testing without a BOOKOO), and an optional **Keep Mini connected when BOOKOO is off (`0.00 g` keepalive)** toggle.
+- **Software Update (OTA):** Upgrade the Pi straight from your phone or PC browser without SSH:
+  - **Upload `.deb` / `.zip`:** Pick `bookoo-lm-pi_*.deb` (or the raw `bookoo-lm-pi-deb.zip` downloaded from GitHub Actions) and click **Upload** — validates package metadata via `dpkg-deb` and installs safely inside a detached `systemd-run` unit, automatically reconnecting once restarted.
+  - **1-Click GitHub Actions Pull:** Optionally save a fine-grained read-only GitHub PAT (**Actions: Read** on `BarYamin/bookoo-lm-pi`, stored locally with `0600` permissions) to check and install the newest CI build in one click.
 - **Live Bridge Log:** Real-time BLE handshake and relay events right in the browser (no SSH needed).
 
 *(If port `80` is already in use on your Pi, the portal automatically falls back to port `8080`. You can customize or disable it with `WEB_PORT=80` / `WEB_PORT=0` in `/etc/default/bookoo-lm-pi`.)*

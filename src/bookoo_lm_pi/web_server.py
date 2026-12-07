@@ -11,11 +11,14 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
 from . import __version__
+from .ota_updater import MAX_DEB_BYTES, OtaError
 
 log = logging.getLogger(__name__)
 
 MAX_REQUEST_BYTES = 65_536
+MAX_OTA_UPLOAD_BYTES = MAX_DEB_BYTES
 HTTP_READ_TIMEOUT_SEC = 5.0
+OTA_READ_TIMEOUT_SEC = 30.0
 
 
 class LogRingBuffer(logging.Handler):
@@ -51,6 +54,10 @@ class PortalCallbacks:
     start_pairing: Callable[[], Awaitable[int]]
     stop_pairing: Callable[[], Awaitable[None]]
     clear_logs: Callable[[], None]
+    ota_upload: Optional[Callable[[bytes], Awaitable[dict[str, Any]]]] = None
+    ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
+    ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
+    ota_github_install: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
 
 
 PORTAL_HTML = """<!doctype html>
@@ -113,11 +120,19 @@ PORTAL_HTML = """<!doctype html>
   button.primary { background: #1976d2; border-color: #2196f3; }
   button.primary:hover { background: #1e88e5; }
   button.danger { background: #4a2325; border-color: #7a3438; }
-  input[type=text] {
+  input[type=text], input[type=password] {
     width: 100%; background: #11151a; color: var(--text);
     border: 1px solid #333c48; border-radius: 9px; padding: 9px 11px;
     font-size: 0.9rem; font-family: ui-monospace, SFMono-Regular, monospace;
   }
+  input[type=file] { width: 100%; font-size: 0.82rem; color: var(--muted); }
+  .ota-banner {
+    display: none; margin-top: 10px; padding: 9px 12px; border-radius: 9px;
+    background: #2b2412; border: 1px solid #7a6220; color: var(--amber); font-size: 0.82rem;
+  }
+  .ota-banner.show { display: block; }
+  .ota-banner.ok { background: #142a1b; border-color: #2e7d32; color: #a5d6a7; }
+  .ota-banner.err { background: #2d1618; border-color: #8e2c32; color: #ef9a9a; }
   .inline { display: flex; gap: 8px; align-items: center; }
   .inline button { flex: 0 0 auto; min-width: 96px; }
   .toggle-row {
@@ -200,6 +215,31 @@ PORTAL_HTML = """<!doctype html>
       <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
       <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
     </label>
+  </div>
+
+  <div class="card">
+    <h2>Software Update (OTA)</h2>
+    <div class="sub" style="margin-bottom:8px">
+      Upload a <code>.deb</code> (or GitHub <code>bookoo-lm-pi-deb.zip</code>) directly from your browser:
+    </div>
+    <div class="inline">
+      <input type="file" id="otaFile" accept=".deb,.zip" />
+      <button class="primary" id="uploadBtn" onclick="uploadOta()">Upload</button>
+    </div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid #242a32">
+      <div class="sub" style="margin-bottom:6px">
+        1-Click GitHub Actions Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">No token</strong>)
+      </div>
+      <div class="inline" style="margin-bottom:8px">
+        <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
+        <button onclick="saveGhToken()">Save PAT</button>
+      </div>
+      <div class="actions" style="margin-top:0">
+        <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
+        <button class="primary" id="ghPullBtn" onclick="pullGithub()">Pull &amp; Install</button>
+      </div>
+    </div>
+    <div class="ota-banner" id="otaBanner"></div>
   </div>
 
   <div class="card">
@@ -286,6 +326,16 @@ async function poll() {
       advInput.value = d.mini.advertise_name || 'LMZ-BOOKOO';
     }
 
+    if (d.ota) {
+      document.getElementById('ghRepo').textContent = d.ota.github_repo || 'BarYamin/bookoo-lm-pi';
+      const hasTok = !!d.ota.github_token_configured;
+      const st = document.getElementById('ghTokState');
+      st.textContent = hasTok ? 'Token saved' : 'No token';
+      st.style.color = hasTok ? '#66bb6a' : '#90a4ae';
+      document.getElementById('ghCheckBtn').disabled = !hasTok;
+      document.getElementById('ghPullBtn').disabled = !hasTok;
+    }
+
     const lb = document.getElementById('logBox');
     const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
     lb.textContent = (d.logs || []).join('\\n');
@@ -370,6 +420,107 @@ async function toggleKeepalive(enabled) {
   poll();
 }
 
+function setOtaBanner(msg, cls = '') {
+  const b = document.getElementById('otaBanner');
+  b.textContent = msg;
+  b.className = 'ota-banner show' + (cls ? ' ' + cls : '');
+}
+
+function watchRestart(targetVer) {
+  setOtaBanner(`Installing v${targetVer}... waiting for bridge to restart...`);
+  let sawDown = false;
+  const started = Date.now();
+  const iv = setInterval(async () => {
+    if (Date.now() - started > 90000) {
+      clearInterval(iv);
+      setOtaBanner('Restart timed out — refresh the page to check status.', 'err');
+      return;
+    }
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      const d = await r.json();
+      if (sawDown || d.uptime_s < 8 || d.version === targetVer) {
+        clearInterval(iv);
+        setOtaBanner(`Updated to v${d.version} — bridge is back online!`, 'ok');
+        poll();
+      }
+    } catch (e) {
+      sawDown = true;
+    }
+  }, 1500);
+}
+
+async function uploadOta() {
+  const inp = document.getElementById('otaFile');
+  const file = inp.files && inp.files[0];
+  if (!file) { toast('Pick a .deb or .zip file first'); return; }
+  const btn = document.getElementById('uploadBtn');
+  btn.disabled = true; btn.textContent = 'Uploading...';
+  setOtaBanner(`Uploading ${file.name}...`);
+  try {
+    const r = await fetch('/api/ota/upload', { method: 'POST', body: file });
+    const d = await r.json();
+    if (!r.ok) {
+      setOtaBanner(d.error || 'Upload failed', 'err');
+    } else {
+      inp.value = '';
+      watchRestart(d.version || 'latest');
+    }
+  } catch (e) {
+    setOtaBanner('Upload failed: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false; btn.textContent = 'Upload';
+  }
+}
+
+async function saveGhToken() {
+  const inp = document.getElementById('ghToken');
+  const token = inp.value.trim();
+  const r = await fetch('/api/ota/github/token', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ token })
+  });
+  const d = await r.json();
+  inp.value = '';
+  toast(d.github_token_configured ? 'GitHub PAT saved (0600)' : 'GitHub PAT cleared');
+  poll();
+}
+
+async function checkGithub() {
+  setOtaBanner('Checking GitHub Actions for latest .deb build...');
+  try {
+    const r = await fetch('/api/ota/github/check', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) {
+      setOtaBanner(d.error || 'GitHub check failed', 'err');
+    } else {
+      const a = d.artifact;
+      setOtaBanner(`Latest CI build: commit ${a.head_sha} (${a.created_at}, ${(a.size_bytes/1024).toFixed(1)} KB)`, 'ok');
+    }
+  } catch (e) {
+    setOtaBanner('GitHub check error', 'err');
+  }
+}
+
+async function pullGithub() {
+  const btn = document.getElementById('ghPullBtn');
+  btn.disabled = true;
+  setOtaBanner('Downloading latest .deb from GitHub Actions...');
+  try {
+    const r = await fetch('/api/ota/github/install', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) {
+      setOtaBanner(d.error || 'GitHub OTA failed', 'err');
+    } else {
+      watchRestart(d.version || 'latest');
+    }
+  } catch (e) {
+    setOtaBanner('GitHub OTA error: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function clearLogs() {
   await fetch('/api/logs/clear', { method: 'POST' });
   document.getElementById('logBox').textContent = '';
@@ -434,16 +585,23 @@ class WebPortalServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            method, path, body = await asyncio.wait_for(
-                self._read_request(reader),
-                timeout=HTTP_READ_TIMEOUT_SEC,
-            )
+            method, path, body = await self._read_request(reader)
             if not method:
                 return
             status, content_type, payload = await self._dispatch(method, path, body)
             await self._write_response(writer, status, content_type, payload)
-        except (asyncio.TimeoutError, ConnectionError, ValueError):
+        except (asyncio.TimeoutError, ConnectionError):
             pass
+        except ValueError as exc:
+            try:
+                await self._write_response(
+                    writer,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": str(exc)}).encode("utf-8"),
+                )
+            except Exception:
+                pass
         except Exception as exc:
             log.debug("Web request error: %s", exc)
             try:
@@ -463,7 +621,7 @@ class WebPortalServer:
                 pass
 
     async def _read_request(self, reader: asyncio.StreamReader) -> tuple[str, str, bytes]:
-        head = await reader.readuntil(b"\r\n\r\n")
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=HTTP_READ_TIMEOUT_SEC)
         if len(head) > MAX_REQUEST_BYTES:
             raise ValueError("Headers too large")
         lines = head.decode("iso-8859-1").split("\r\n")
@@ -480,10 +638,18 @@ class WebPortalServer:
                 if k.strip().lower() == "content-length":
                     content_len = int(v.strip())
                     break
-        if content_len < 0 or content_len > MAX_REQUEST_BYTES:
-            raise ValueError("Body too large")
 
-        body = await reader.readexactly(content_len) if content_len > 0 else b""
+        is_upload = method == "POST" and path == "/api/ota/upload"
+        max_body = MAX_OTA_UPLOAD_BYTES if is_upload else MAX_REQUEST_BYTES
+        read_timeout = OTA_READ_TIMEOUT_SEC if is_upload else HTTP_READ_TIMEOUT_SEC
+        if content_len < 0 or content_len > max_body:
+            raise ValueError(f"Request body too large ({content_len} bytes; max {max_body})")
+
+        body = (
+            await asyncio.wait_for(reader.readexactly(content_len), timeout=read_timeout)
+            if content_len > 0
+            else b""
+        )
         return method, path, body
 
     async def _dispatch(self, method: str, path: str, body: bytes) -> tuple[str, str, bytes]:
@@ -539,6 +705,40 @@ class WebPortalServer:
         if method == "POST" and path == "/api/logs/clear":
             self._cb.clear_logs()
             return self._json_ok({"ok": True})
+
+        if method == "POST" and path == "/api/ota/upload":
+            if self._cb.ota_upload is None:
+                return self._json_err("501 Not Implemented", "OTA upload unavailable")
+            try:
+                res = await self._cb.ota_upload(body)
+                return self._json_ok(res)
+            except OtaError as exc:
+                return self._json_err("400 Bad Request", str(exc))
+
+        if method == "POST" and path == "/api/ota/github/token":
+            if self._cb.ota_save_token is None:
+                return self._json_err("501 Not Implemented", "GitHub OTA unavailable")
+            req = self._parse_json(body)
+            configured = await self._cb.ota_save_token(str(req.get("token") or ""))
+            return self._json_ok({"ok": True, "github_token_configured": configured})
+
+        if method == "POST" and path == "/api/ota/github/check":
+            if self._cb.ota_github_check is None:
+                return self._json_err("501 Not Implemented", "GitHub OTA unavailable")
+            try:
+                artifact = await self._cb.ota_github_check()
+                return self._json_ok({"ok": True, "artifact": artifact})
+            except OtaError as exc:
+                return self._json_err("400 Bad Request", str(exc))
+
+        if method == "POST" and path == "/api/ota/github/install":
+            if self._cb.ota_github_install is None:
+                return self._json_err("501 Not Implemented", "GitHub OTA unavailable")
+            try:
+                res = await self._cb.ota_github_install()
+                return self._json_ok(res)
+            except OtaError as exc:
+                return self._json_err("400 Bad Request", str(exc))
 
         return self._json_err("404 Not Found", f"Unknown endpoint {method} {path}")
 
