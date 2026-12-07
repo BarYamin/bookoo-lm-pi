@@ -1,0 +1,13 @@
+{
+  "domain": "bookoo_lm_pi",
+  "name": "BOOKOO LM Bridge",
+  "codeowners": [
+    "@BarYamin"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/BarYamin/bookoo-lm-pi",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/BarYamin/bookoo-lm-pi/issues",
+  "requirements": [],
+  "version": "1.2.8"
+}

@@ -603,6 +603,8 @@ class WebPortalServer:
         self.bound_port: Optional[int] = None
         self._server: Optional[asyncio.AbstractServer] = None
         self._started_at = time.monotonic()
+        self._stopping = False
+        self._sse_writers: set[asyncio.StreamWriter] = set()
 
     async def start(self) -> Optional[int]:
         if self._requested_port <= 0:
@@ -627,6 +629,13 @@ class WebPortalServer:
         return None
 
     async def stop(self) -> None:
+        self._stopping = True
+        for writer in list(self._sse_writers):
+            try:
+                writer.close()
+            except Exception:
+                pass
+        self._sse_writers.clear()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -641,6 +650,9 @@ class WebPortalServer:
         try:
             method, path, body = await self._read_request(reader)
             if not method:
+                return
+            if method == "GET" and path == "/api/events":
+                await self._stream_events(writer)
                 return
             status, content_type, payload = await self._dispatch(method, path, body)
             await self._write_response(writer, status, content_type, payload)
@@ -802,6 +814,89 @@ class WebPortalServer:
                 return self._json_err("400 Bad Request", str(exc))
 
         return self._json_err("404 Not Found", f"Unknown endpoint {method} {path}")
+
+    def _build_event_snapshot(self) -> dict[str, Any]:
+        raw = dict(self._cb.get_status())
+        raw.pop("logs", None)
+        raw["version"] = __version__
+        raw["uptime_s"] = int(time.monotonic() - self._started_at)
+        return raw
+
+    @staticmethod
+    def _event_change_key(snap: dict[str, Any]) -> tuple[Any, ...]:
+        bookoo = snap.get("bookoo") or {}
+        mini = snap.get("mini") or {}
+        return (
+            bool(bookoo.get("connected")),
+            bool(bookoo.get("fresh")),
+            round(float(bookoo.get("grams", 0.0)), 2),
+            round(float(bookoo.get("flow_gps", 0.0)), 2),
+            int(bookoo.get("battery", 0)),
+            bookoo.get("bound_mac"),
+            bookoo.get("bound_name"),
+            bool(mini.get("advertising")),
+            bool(mini.get("connected")),
+            bool(mini.get("lm_bbw")),
+            bool(mini.get("streaming")),
+            int(mini.get("stream_hz", 10)),
+            mini.get("advertise_name"),
+            mini.get("static_mac"),
+            round(float(mini.get("timer_s", 0.0)), 1),
+            bool(mini.get("timer_running")),
+            snap.get("version"),
+        )
+
+    async def _stream_events(self, writer: asyncio.StreamWriter) -> None:
+        """Streams real-time bridge status over Server-Sent Events (5 Hz active, 15 s idle keepalive)."""
+        if len(self._sse_writers) >= 8:
+            await self._write_response(
+                writer,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                json.dumps({"error": "Too many SSE clients"}).encode("utf-8"),
+            )
+            return
+
+        header = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache, no-store\r\n"
+            "Connection: keep-alive\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "\r\n"
+        ).encode("ascii")
+        self._sse_writers.add(writer)
+        try:
+            writer.write(header)
+            await writer.drain()
+
+            last_key: Optional[tuple[Any, ...]] = None
+            last_data_sent = 0.0
+            last_heartbeat_sent = time.monotonic()
+
+            while not self._stopping and not writer.is_closing():
+                now = time.monotonic()
+                snap = self._build_event_snapshot()
+                key = self._event_change_key(snap)
+                timer_running = bool((snap.get("mini") or {}).get("timer_running"))
+
+                if last_key is None or key != last_key or timer_running or (now - last_data_sent) >= 60.0:
+                    frame = f"event: status\ndata: {json.dumps(snap, separators=(',', ':'))}\n\n".encode("utf-8")
+                    writer.write(frame)
+                    await writer.drain()
+                    last_key = key
+                    last_data_sent = now
+                    last_heartbeat_sent = now
+                elif (now - last_heartbeat_sent) >= 15.0:
+                    writer.write(b": keepalive\n\n")
+                    await writer.drain()
+                    last_heartbeat_sent = now
+
+                await asyncio.sleep(0.2)
+        except (asyncio.CancelledError, ConnectionError, OSError):
+            pass
+        finally:
+            self._sse_writers.discard(writer)
 
     @staticmethod
     def _parse_json(body: bytes) -> dict[str, Any]:

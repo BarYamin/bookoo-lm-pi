@@ -1,0 +1,196 @@
+"""Local-push SSE coordinator for the BOOKOO LM Bridge integration."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+import aiohttp
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .const import (
+    DOMAIN,
+    EVENTS_PATH,
+    FALLBACK_POLL_SECONDS,
+    HTTP_TIMEOUT_SECONDS,
+    SSE_RECONNECT_MAX_SECONDS,
+    SSE_RECONNECT_MIN_SECONDS,
+    SSE_RETRY_AFTER_404_SECONDS,
+    SSE_SOCK_READ_TIMEOUT_SECONDS,
+    STATUS_PATH,
+)
+from .sse_parser import normalize_base_url, parse_sse_data_line
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Streams real-time bridge telemetry via SSE with automatic reconnect and /api/status fallback."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        host: str,
+    ) -> None:
+        self.base_url = normalize_base_url(host)
+        self._entry = entry
+        self._session = async_get_clientsession(hass)
+        self._sse_task: asyncio.Task[None] | None = None
+        self._stopping = False
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=None,
+            config_entry=entry,
+        )
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fetches a single snapshot from GET /api/status (initial refresh & fallback)."""
+        url = f"{self.base_url}{STATUS_PATH}"
+        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+        try:
+            async with self._session.get(url, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise UpdateFailed(f"HTTP {resp.status} from {url}")
+                data = await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            raise UpdateFailed(f"Cannot reach BOOKOO LM Bridge at {url}: {exc}") from exc
+
+        if not isinstance(data, dict) or "bookoo" not in data or "mini" not in data:
+            raise UpdateFailed("Unexpected payload from BOOKOO LM Bridge /api/status")
+        return data
+
+    def start_sse(self) -> None:
+        """Starts the persistent background SSE listener task."""
+        if self._sse_task is not None and not self._sse_task.done():
+            return
+        self._stopping = False
+        self._sse_task = self._entry.async_create_background_task(
+            self.hass,
+            self._sse_loop(),
+            name=f"{DOMAIN}_sse_{self._entry.entry_id}",
+        )
+
+    def stop_sse(self) -> None:
+        """Stops the background SSE listener cleanly."""
+        self._stopping = True
+        if self._sse_task is not None and not self._sse_task.done():
+            self._sse_task.cancel()
+        self._sse_task = None
+
+    def _mark_unavailable(self, err: Exception) -> None:
+        if hasattr(self, "async_set_update_error"):
+            self.async_set_update_error(err)
+        else:
+            self.last_update_success = False
+            self.async_update_listeners()
+
+    async def _poll_fallback_until(self, deadline: float) -> None:
+        """Polls /api/status when talking to an older bridge without /api/events."""
+        while not self._stopping and time.monotonic() < deadline:
+            try:
+                data = await self._async_update_data()
+                self.async_set_updated_data(data)
+            except UpdateFailed as exc:
+                self._mark_unavailable(exc)
+            await asyncio.sleep(FALLBACK_POLL_SECONDS)
+
+    async def _sse_loop(self) -> None:
+        """Maintains a persistent SSE connection to GET /api/events."""
+        events_url = f"{self.base_url}{EVENTS_PATH}"
+        backoff = SSE_RECONNECT_MIN_SECONDS
+        timeout = aiohttp.ClientTimeout(
+            total=None,
+            sock_connect=HTTP_TIMEOUT_SECONDS,
+            sock_read=SSE_SOCK_READ_TIMEOUT_SECONDS,
+        )
+
+        while not self._stopping:
+            try:
+                async with self._session.get(
+                    events_url,
+                    timeout=timeout,
+                    headers={"Accept": "text/event-stream"},
+                ) as resp:
+                    if resp.status == 404:
+                        _LOGGER.info(
+                            "Bridge at %s does not expose %s yet; falling back to %ds polling",
+                            self.base_url,
+                            EVENTS_PATH,
+                            FALLBACK_POLL_SECONDS,
+                        )
+                        await self._poll_fallback_until(
+                            time.monotonic() + SSE_RETRY_AFTER_404_SECONDS
+                        )
+                        continue
+
+                    if resp.status != 200:
+                        raise aiohttp.ClientError(f"HTTP {resp.status} from {events_url}")
+
+                    backoff = SSE_RECONNECT_MIN_SECONDS
+                    _LOGGER.debug("Connected to BOOKOO LM Bridge SSE stream at %s", events_url)
+
+                    async for raw_line in resp.content:
+                        if self._stopping:
+                            return
+                        payload = parse_sse_data_line(raw_line)
+                        if payload is not None:
+                            self.async_set_updated_data(payload)
+
+                    if not self._stopping:
+                        raise aiohttp.ClientError("SSE stream closed by bridge")
+
+            except asyncio.CancelledError:
+                return
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                if self._stopping:
+                    return
+                _LOGGER.debug(
+                    "BOOKOO LM Bridge SSE disconnected (%s); reconnecting in %ds",
+                    exc,
+                    backoff,
+                )
+                self._mark_unavailable(exc)
+                await asyncio.sleep(backoff)
+                backoff = min(SSE_RECONNECT_MAX_SECONDS, backoff * 2)
+            except Exception as exc:
+                if self._stopping:
+                    return
+                _LOGGER.warning("Unexpected BOOKOO LM Bridge SSE error: %s", exc)
+                self._mark_unavailable(exc)
+                await asyncio.sleep(backoff)
+                backoff = min(SSE_RECONNECT_MAX_SECONDS, backoff * 2)
+
+    @property
+    def static_mac(self) -> str | None:
+        mini = (self.data or {}).get("mini") or {}
+        mac = mini.get("static_mac")
+        return str(mac).strip().upper() if mac else None
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        data = self.data or {}
+        mini = data.get("mini") or {}
+        mac = self.static_mac
+        adv_name = str(mini.get("advertise_name") or "LMZ-BOOKOO")
+        version = str(data.get("version") or "")
+        identifier = mac or self._entry.entry_id
+        connections = {(CONNECTION_BLUETOOTH, mac)} if mac else set()
+
+        return DeviceInfo(
+            identifiers={(DOMAIN, identifier)},
+            connections=connections,
+            name=f"BOOKOO LM Bridge ({adv_name})",
+            manufacturer="BOOKOO / La Marzocco Bridge",
+            model="Raspberry Pi Zero 2 W",
+            sw_version=version or None,
+            configuration_url=self.base_url,
+        )

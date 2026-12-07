@@ -572,3 +572,167 @@ def test_bookoo_filter_rejects_virtual_lmz_scales() -> None:
     real_dev = SimpleNamespace(address="AA:BB:CC:12:34:56", name="BOOKOO_SC")
     real_adv = SimpleNamespace(local_name="BOOKOO_SC", service_uuids=[bookoo.SERVICE_UUID], rssi=-52)
     assert is_bookoo_advertisement(real_dev, real_adv) is True
+
+
+@pytest.mark.asyncio
+async def test_web_portal_sse_events_stream() -> None:
+    import asyncio
+    import json
+
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    state = {
+        "grams": 0.0,
+        "flow_gps": 0.0,
+        "timer_s": 0.0,
+        "timer_running": False,
+    }
+
+    async def fake_scan() -> list[dict[str, object]]:
+        return []
+
+    async def fake_bind(addr: str, name: str) -> None:
+        return None
+
+    async def fake_forget() -> None:
+        return None
+
+    async def fake_tare() -> bool:
+        return True
+
+    async def fake_set_name(name: str) -> str:
+        return name
+
+    async def fake_start_pairing() -> int:
+        return 180
+
+    async def fake_stop_pairing() -> None:
+        return None
+
+    async def fake_set_keepalive(enabled: bool) -> bool:
+        return enabled
+
+    def get_status() -> dict[str, object]:
+        return {
+            "bookoo": {
+                "connected": True,
+                "fresh": True,
+                "grams": state["grams"],
+                "flow_gps": state["flow_gps"],
+                "battery": 88,
+                "bound_mac": "AA:BB:CC:11:22:33",
+                "bound_name": "BOOKOO_SC",
+                "scanning": False,
+            },
+            "mini": {
+                "advertising": False,
+                "connected": True,
+                "lm_bbw": True,
+                "streaming": True,
+                "stream_hz": 20,
+                "advertise_name": "LMZ-C977B3",
+                "static_mac": "B8:27:EB:C9:77:B3",
+                "timer_s": state["timer_s"],
+                "timer_running": state["timer_running"],
+            },
+            "logs": ["should be omitted from SSE"],
+        }
+
+    server = WebPortalServer(
+        callbacks=PortalCallbacks(
+            get_status=get_status,
+            scan_bookoo=fake_scan,
+            bind_bookoo=fake_bind,
+            forget_bookoo=fake_forget,
+            tare_bookoo=fake_tare,
+            set_advertise_name=fake_set_name,
+            start_pairing=fake_start_pairing,
+            stop_pairing=fake_stop_pairing,
+            set_keepalive_when_off=fake_set_keepalive,
+            clear_logs=lambda: None,
+        ),
+        host="127.0.0.1",
+        port=0,
+    )
+    port = await server.start()
+    assert port is not None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        await writer.drain()
+
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=3.0)
+        assert b"200 OK" in head
+        assert b"text/event-stream" in head
+
+        async def read_next_event() -> dict[str, object]:
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=3.0)
+                if line.startswith(b"data:"):
+                    return json.loads(line[5:].decode("utf-8"))
+
+        first = await read_next_event()
+        assert "logs" not in first
+        assert first["bookoo"]["grams"] == 0.0
+        assert first["mini"]["advertise_name"] == "LMZ-C977B3"
+
+        # Mutate live extraction values -> SSE must push immediately (~200 ms)
+        state["grams"] = 18.45
+        state["flow_gps"] = 2.15
+        state["timer_s"] = 12.4
+        state["timer_running"] = True
+
+        second = await read_next_event()
+        assert second["bookoo"]["grams"] == 18.45
+        assert second["bookoo"]["flow_gps"] == 2.15
+        assert second["mini"]["timer_running"] is True
+        assert second["mini"]["timer_s"] == 12.4
+
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await server.stop()
+
+
+def test_ha_custom_component_manifest_and_sse_parser() -> None:
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    from bookoo_lm_pi import __version__
+
+    repo_root = Path(__file__).resolve().parent.parent
+    comp_dir = repo_root / "custom_components" / "bookoo_lm_pi"
+
+    manifest = json.loads((comp_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["domain"] == "bookoo_lm_pi"
+    assert manifest["iot_class"] == "local_push"
+    assert manifest["config_flow"] is True
+    assert manifest["requirements"] == []
+    assert manifest["version"] == __version__
+
+    # Verify JSON localization & HACS metadata parse cleanly
+    strings = json.loads((comp_dir / "strings.json").read_text(encoding="utf-8"))
+    en = json.loads((comp_dir / "translations" / "en.json").read_text(encoding="utf-8"))
+    assert strings == en
+    hacs = json.loads((repo_root / "hacs.json").read_text(encoding="utf-8"))
+    assert hacs["name"] == "BOOKOO LM Bridge"
+
+    # Import pure-Python sse_parser without requiring homeassistant package
+    spec = importlib.util.spec_from_file_location("sse_parser", comp_dir / "sse_parser.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.normalize_base_url("bookoo-bridge.local/") == "http://bookoo-bridge.local"
+    assert mod.normalize_base_url("http://192.168.0.50:8080/") == "http://192.168.0.50:8080"
+    assert mod.parse_sse_data_line(b": keepalive\n") is None
+    assert mod.parse_sse_data_line(b"event: status\n") is None
+    assert mod.parse_sse_data_line(b"data: not-json\n") is None
+
+    parsed = mod.parse_sse_data_line(
+        b'data: {"bookoo":{"grams":24.1,"flow_gps":1.8},"mini":{"connected":true}}\n'
+    )
+    assert parsed is not None
+    assert parsed["bookoo"]["grams"] == 24.1
+    assert parsed["mini"]["connected"] is True
