@@ -78,6 +78,18 @@ if [[ -f "${BT_CONF}" ]]; then
   fi
 fi
 
+# Disable BlueZ audio/media plugins (mcp/vcp/bap/a2dp/avrcp/sap) so Experimental=true
+# does not stall Android GATT setup with Media Control reads or expose Volume Control (0x1844).
+if [[ -d /etc/systemd/system ]]; then
+  BLUETOOTHD_BIN="/usr/libexec/bluetooth/bluetoothd"
+  if [[ ! -x "${BLUETOOTHD_BIN}" && -x "/usr/lib/bluetooth/bluetoothd" ]]; then
+    BLUETOOTHD_BIN="/usr/lib/bluetooth/bluetoothd"
+  fi
+  mkdir -p /etc/systemd/system/bluetooth.service.d
+  printf '[Service]\nExecStart=\nExecStart=%s --noplugin=mcp,vcp,bap,bass,csip,a2dp,avrcp,sap\n' \
+    "${BLUETOOTHD_BIN}" > /etc/systemd/system/bluetooth.service.d/no-audio.conf
+fi
+
 # Create/update isolated Python virtualenv
 if [[ ! -d "${INSTALL_DIR}/.venv" ]]; then
   python3 -m venv "${INSTALL_DIR}/.venv"

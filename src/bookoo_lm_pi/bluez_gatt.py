@@ -248,6 +248,42 @@ class FastLmzAdvertisement(LmzAdvertisement):
         return 150
 
 
+def build_lmz_adv_payloads(local_name: str) -> tuple[bytes, bytes]:
+    """Builds real La Marzocco Connected Scale / Lunar 2021 ADV_IND + SCAN_RSP bytes.
+
+    Primary ADV_IND (max 28 B so kernel TX Power 0x0A fits within the 31 B BLE limit):
+      - Flags 0x06 (LE General Discoverable + BR/EDR Not Supported) [3 B]
+      - Complete Local Name (0x09), capped to 17 UTF-8 bytes        [<= 19 B]
+      - Manufacturer Specific Data 0x4242 '01' (0xFF)               [6 B]
+    Scan Response SCAN_RSP (18 B):
+      - Complete 128-bit Service UUID 49535343-fe7d-4ae5-8fa9-9fafd205e455 (LE)
+    """
+    clean_name = (local_name.strip() or acaia.DEFAULT_ADVERTISE_NAME).encode("utf-8")[:17]
+    # Avoid splitting a multi-byte UTF-8 character at the 17-byte boundary
+    while clean_name:
+        try:
+            clean_name.decode("utf-8")
+            break
+        except UnicodeDecodeError:
+            clean_name = clean_name[:-1]
+    if not clean_name:
+        clean_name = acaia.DEFAULT_ADVERTISE_NAME.encode("utf-8")
+
+    mfg_id = acaia.ACAIA_MANUFACTURER_ID.to_bytes(2, "little")
+    mfg_body = mfg_id + acaia.ACAIA_MANUFACTURER_DATA
+    adv_ind = (
+        bytes([0x02, 0x01, 0x06])
+        + bytes([len(clean_name) + 1, 0x09])
+        + clean_name
+        + bytes([len(mfg_body) + 1, 0xFF])
+        + mfg_body
+    )
+
+    svc_le = bytes.fromhex(acaia.SERVICE_UUID.replace("-", ""))[::-1]
+    scan_rsp = bytes([len(svc_le) + 1, 0x07]) + svc_le
+    return adv_ind, scan_rsp
+
+
 def _short_uuid(uuid: str) -> str:
     lower = uuid.lower()
     if lower.startswith("49535343-") and len(lower) >= 13:
@@ -407,6 +443,7 @@ class LineaMiniBluezServer:
         self._notify_char: Optional[GattCharacteristic] = None
         self._adv: Optional[LmzAdvertisement] = None
         self._adv_registered = False
+        self._mgmt_adv_active = False
         self._app_registered = False
         self._running = False
         self._adv_lock = asyncio.Lock()
@@ -516,9 +553,86 @@ class LineaMiniBluezServer:
         self._stream_task = asyncio.create_task(self._stream_loop(), name="lm-weight-stream")
         self._adv_sync_task = asyncio.create_task(self._adv_sync_loop(), name="lm-adv-sync")
 
+    def _adapter_index(self) -> str:
+        tail = self._adapter_path.rsplit("hci", 1)[-1]
+        return tail if tail.isdigit() else "0"
+
+    async def _unregister_mgmt_adv(self) -> None:
+        idx = self._adapter_index()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "btmgmt",
+                "--index",
+                idx,
+                "rm-adv",
+                "1",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.communicate()
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            log.debug("btmgmt rm-adv warning: %s", exc)
+        self._mgmt_adv_active = False
+
+    async def _register_mgmt_adv(self) -> bool:
+        """Registers exact LMZ Lunar ADV_IND (Flags+TXPower+Name+Mfg0x4242) + SCAN_RSP (ISSC UUID) at 100ms."""
+        adv_bytes, rsp_bytes = build_lmz_adv_payloads(self._advertise_name)
+        adv_hex = adv_bytes.hex()
+        rsp_hex = rsp_bytes.hex()
+        idx = self._adapter_index()
+
+        # Prefer explicit Flags 0x06 + kernel TX Power (-c -p); fallback to kernel-managed Flags (-c -g -p).
+        attempts = (
+            (["-c", "-p"], adv_hex),
+            (["-c", "-g", "-p"], adv_bytes[3:].hex()),
+        )
+        for flags, data_hex in attempts:
+            cmds = (
+                ["btmgmt", "--index", idx, "rm-adv", "1"],
+                ["btmgmt", "--index", idx, "add-ext-adv-params", *flags, "-r", "0xa0", "-x", "0xf0", "1"],
+                ["btmgmt", "--index", idx, "add-ext-adv-data", "-d", data_hex, "-s", rsp_hex, "1"],
+            )
+            ok = True
+            for step_idx, cmd in enumerate(cmds):
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except FileNotFoundError:
+                    log.debug("btmgmt not installed — falling back to BlueZ D-Bus LEAdvertisement1")
+                    return False
+                out, err = await proc.communicate()
+                if step_idx > 0 and proc.returncode != 0:
+                    log.warning(
+                        "btmgmt %s (%s) failed (rc=%s): %s %s",
+                        cmd[3],
+                        " ".join(flags),
+                        proc.returncode,
+                        out.decode(errors="replace").strip(),
+                        err.decode(errors="replace").strip(),
+                    )
+                    ok = False
+                    break
+            if ok:
+                self._adv_registered = True
+                self._mgmt_adv_active = True
+                log.info(
+                    "Advertising '%s' (MGMT ADV_IND=Flags+TXPower+Name+Mfg0x4242, SCAN_RSP=ISSC-UUID, interval=100ms) — ready for Linea Mini",
+                    self._advertise_name,
+                )
+                return True
+        return False
+
     async def _register_advertisement_locked(self) -> None:
         adv_mgr = self._adv_mgr
         if adv_mgr is None or self._bus is None:
+            return
+
+        if await self._register_mgmt_adv():
             return
 
         def _on_released() -> None:
@@ -569,7 +683,9 @@ class LineaMiniBluezServer:
                     raise
 
     async def _unregister_advertisement_locked(self) -> None:
-        if self._adv_mgr is not None and self._adv_registered:
+        if self._mgmt_adv_active:
+            await self._unregister_mgmt_adv()
+        if self._adv_mgr is not None and self._adv_registered and self._adv is not None:
             try:
                 await self._adv_mgr.call_unregister_advertisement(ADV_PATH)
             except Exception as exc:
@@ -611,11 +727,13 @@ class LineaMiniBluezServer:
         ):
             if task and not task.done():
                 task.cancel()
+        if self._mgmt_adv_active:
+            await self._unregister_mgmt_adv()
         if self._bus is not None:
             try:
                 introspection = await self._bus.introspect(BLUEZ_SERVICE, self._adapter_path)
                 adapter_obj = self._bus.get_proxy_object(BLUEZ_SERVICE, self._adapter_path, introspection)
-                if self._adv_registered:
+                if self._adv_registered and self._adv is not None:
                     adv_mgr = adapter_obj.get_interface(LE_ADV_MANAGER_IFACE)
                     await adv_mgr.call_unregister_advertisement(ADV_PATH)
                 if self._app_registered:

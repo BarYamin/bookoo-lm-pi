@@ -11,6 +11,7 @@ from bookoo_lm_pi.bluez_gatt import (
     GATT_SERVICE_IFACE,
     FastLmzAdvertisement,
     LmzAdvertisement,
+    build_lmz_adv_payloads,
     build_lunar_gatt_app,
 )
 from bookoo_lm_pi.state_machine import BridgeSession
@@ -232,6 +233,17 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
     assert fast_adv.introspect().name == "org.bluez.LEAdvertisement1"
     assert fast_adv.MinInterval == 100
     assert fast_adv.MaxInterval == 150
+
+    adv_ind, scan_rsp = build_lmz_adv_payloads("LMZ-C977B3")
+    assert adv_ind.startswith(b"\x02\x01\x06")
+    assert b"\x0b\x09LMZ-C977B3" in adv_ind
+    assert adv_ind.endswith(b"\x05\xff\x42\x4201")
+    assert len(adv_ind) == 21
+    assert scan_rsp == bytes.fromhex("110755e405d2af9fa98fe54a7dfe43535349")
+
+    # Long names must stay <= 28 bytes so kernel TX Power (3 B) fits in 31 B ADV_IND
+    long_adv, _ = build_lmz_adv_payloads("LMZ-VERYLONGSCALENAME123456")
+    assert len(long_adv) <= 28
 
 
 @pytest.mark.asyncio
