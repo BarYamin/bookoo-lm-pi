@@ -237,7 +237,10 @@ class LmzAdvertisement(ServiceInterface):
 
 
 def _short_uuid(uuid: str) -> str:
-    return uuid[4:8].upper() if len(uuid) >= 8 else uuid.upper()
+    lower = uuid.lower()
+    if lower.startswith("49535343-") and len(lower) >= 13:
+        return lower[9:13].upper()
+    return lower[4:8].upper() if len(lower) >= 8 else lower.upper()
 
 
 def build_lunar_gatt_app(
