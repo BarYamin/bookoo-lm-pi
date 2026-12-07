@@ -214,7 +214,7 @@ class BridgeSession:
                 if self.ble_debug:
                     log.info(
                         "BLE CMD: %s [%d, %d, %d] -> ACK(0x%02X)",
-                        cmd.kind.label,
+                        cmd.kind.value,
                         cmd.p0,
                         cmd.p1,
                         cmd.p2,

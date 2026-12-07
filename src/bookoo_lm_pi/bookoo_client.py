@@ -28,15 +28,20 @@ def is_bookoo_advertisement(
     adv: AdvertisementData,
     bound_mac: Optional[str] = None,
 ) -> bool:
-    """Returns True if the BLE scan result matches the bound MAC or a BOOKOO scale."""
+    """Returns True if the BLE scan result matches the bound MAC or a real BOOKOO scale."""
+    name = (adv.local_name or device.name or "").strip().upper()
+    # Never bind to virtual La Marzocco / Acaia bridge peripherals (e.g. LMZ-BOOKOO on another phone)
+    if name.startswith(("LMZ-", "LUNAR-", "ACAIA")):
+        return False
+
     addr = (device.address or "").upper()
     if bound_mac:
         return addr == bound_mac.upper()
+
     uuids = [u.lower() for u in (adv.service_uuids or [])]
     if bookoo.SERVICE_UUID in uuids:
         return True
-    name = (adv.local_name or device.name or "").upper()
-    return any(tag in name for tag in ("BOOKOO", "THEMIS", "BK-"))
+    return name.startswith(("BOOKOO", "THEMIS", "BK-"))
 
 
 class BookooBleClient:
@@ -54,6 +59,10 @@ class BookooBleClient:
         self._pinned_mac = pinned_mac.strip().upper() if pinned_mac else None
         self._state_file = state_file
         saved_mac, saved_name = self._load_saved_scale()
+        if saved_name and saved_name.strip().upper().startswith(("LMZ-", "LUNAR-", "ACAIA")):
+            log.info("Ignoring previously auto-bound virtual scale '%s' (%s)", saved_name, saved_mac)
+            saved_mac, saved_name = None, None
+            self._save_scale(None, None)
         self._bound_mac: Optional[str] = self._pinned_mac or saved_mac
         self._bound_name: Optional[str] = saved_name
 

@@ -98,6 +98,7 @@ def test_acaia_decoder_and_dis_helpers() -> None:
 def test_bridge_session_full_bbw_lifecycle_and_freshness_gating() -> None:
     now = [100.0]
     session = BridgeSession(clock=lambda: now[0])
+    session.ble_debug = True
 
     # Mini subscribes -> unsolicited INFO 2.8.4 ready until IDENTIFY arrives
     session.on_mini_subscribed()
@@ -108,6 +109,10 @@ def test_bridge_session_full_bbw_lifecycle_and_freshness_gating() -> None:
     act = session.on_mini_write(ident)
     assert len(act.notify_frames) == 1
     assert session.unsolicited_info_if_needed() is None
+
+    # Mini sends LM_MODE_CONFIG [2, 0, 2] -> replies with ACK(0x40) even with ble_debug=True
+    mode_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x02\x00\x02"))
+    assert mode_act.notify_frames == [acaia.build_ack(0x40)]
 
     # Mini sets 20 Hz cadence and subscribes to weight notifications
     session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x07\x00\x32"))
@@ -532,3 +537,17 @@ def test_verbose_ble_logging_captures_unknown_and_aux_writes(caplog) -> None:
     assert "BLE RX 1E4D" in messages
     assert "BLE UNKNOWN type=0x99" in messages
     assert "BLE RX AUX 4C8A [3B]: 01 02 03" in messages
+
+
+def test_bookoo_filter_rejects_virtual_lmz_scales() -> None:
+    from types import SimpleNamespace
+
+    from bookoo_lm_pi.bookoo_client import is_bookoo_advertisement
+
+    lmz_dev = SimpleNamespace(address="67:D5:36:2A:80:6A", name="LMZ-BOOKOO")
+    lmz_adv = SimpleNamespace(local_name="LMZ-BOOKOO", service_uuids=[acaia.SERVICE_UUID], rssi=-45)
+    assert is_bookoo_advertisement(lmz_dev, lmz_adv) is False
+
+    real_dev = SimpleNamespace(address="AA:BB:CC:12:34:56", name="BOOKOO_SC")
+    real_adv = SimpleNamespace(local_name="BOOKOO_SC", service_uuids=[bookoo.SERVICE_UUID], rssi=-52)
+    assert is_bookoo_advertisement(real_dev, real_adv) is True
