@@ -72,9 +72,12 @@ if [[ -f "${BT_CONF}" ]]; then
     printf 'FastConnectable = true\n' >> "${BT_CONF}"
   fi
   if grep -Eq '^[#[:space:]]*Experimental[[:space:]]*=' "${BT_CONF}"; then
-    sed -i -E 's/^[#[:space:]]*Experimental[[:space:]]*=.*/Experimental = true/' "${BT_CONF}"
+    sed -i -E 's/^[#[:space:]]*Experimental[[:space:]]*=.*/Experimental = false/' "${BT_CONF}"
   else
-    printf 'Experimental = true\n' >> "${BT_CONF}"
+    printf 'Experimental = false\n' >> "${BT_CONF}"
+  fi
+  if grep -Eq '^[#[:space:]]*Channels[[:space:]]*=' "${BT_CONF}"; then
+    sed -i -E 's/^[#[:space:]]*Channels[[:space:]]*=.*/Channels = 1/' "${BT_CONF}"
   fi
   if grep -Eq '^[#[:space:]]*ControllerMode[[:space:]]*=' "${BT_CONF}"; then
     sed -i -E 's/^[#[:space:]]*ControllerMode[[:space:]]*=.*/ControllerMode = le/' "${BT_CONF}"
