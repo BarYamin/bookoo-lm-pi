@@ -741,3 +741,42 @@ def test_ha_custom_component_manifest_and_sse_parser() -> None:
     assert parsed is not None
     assert parsed["bookoo"]["grams"] == 24.1
     assert parsed["mini"]["connected"] is True
+
+
+@pytest.mark.asyncio
+async def test_bookoo_client_stops_ticking_timer_before_reset_and_start() -> None:
+    from types import SimpleNamespace
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    session = BridgeSession()
+    client = BookooBleClient(session=session)
+    client._client = SimpleNamespace(is_connected=True)  # type: ignore[assignment]
+
+    def drain_labels() -> list[str]:
+        out: list[str] = []
+        while not client._cmd_queue.empty():
+            label, _, _ = client._cmd_queue.get_nowait()
+            out.append(label)
+        return out
+
+    # Normal stopped timer (30000 -> 30000): zero STOP overhead, only RESET -> START
+    client._observe_scale_timer(30000)
+    client._observe_scale_timer(30000)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True)
+    assert drain_labels() == ["TIMER_RESET", "TIMER_START"]
+
+    # Actively ticking timer (1000 -> 1100): must STOP before RESET -> START
+    client._observe_scale_timer(1000)
+    client._observe_scale_timer(1100)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True)
+    assert drain_labels() == ["TIMER_STOP", "TIMER_RESET", "TIMER_START"]
+
+    # Actively ticking timer on RESET: must STOP before RESET
+    client._observe_scale_timer(2000)
+    client._observe_scale_timer(2100)
+    await client.send_timer(acaia.TimerAction.RESET)
+    assert drain_labels() == ["TIMER_STOP", "TIMER_RESET"]
+
+    # Stopped timer on RESET: only RESET
+    await client.send_timer(acaia.TimerAction.RESET)
+    assert drain_labels() == ["TIMER_RESET"]

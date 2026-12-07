@@ -76,6 +76,8 @@ class BookooBleClient:
         self._scan_lock = asyncio.Lock()
         self._loop_task: Optional[asyncio.Task] = None
         self._writer_task: Optional[asyncio.Task] = None
+        self._last_scale_timer_ms: Optional[int] = None
+        self._scale_timer_advanced_at: float = 0.0
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -153,17 +155,41 @@ class BookooBleClient:
         log.info("Cleared bound BOOKOO scale — auto-bind active")
         await self._disconnect_quietly()
 
+    def _observe_scale_timer(self, timer_ms: int, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else now
+        if self._last_scale_timer_ms is not None:
+            delta = (timer_ms - self._last_scale_timer_ms) & 0xFFFFFF
+            if 0 < delta < 0x800000:
+                self._scale_timer_advanced_at = ts
+        self._last_scale_timer_ms = timer_ms
+
+    def _is_scale_timer_ticking(self, now: Optional[float] = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        return self._scale_timer_advanced_at > 0.0 and 0.0 <= (ts - self._scale_timer_advanced_at) <= 0.45
+
     async def send_timer(self, action: acaia.TimerAction, reset_before_start: bool = False) -> None:
+        ticking = self._is_scale_timer_ticking()
         if action == acaia.TimerAction.START:
-            if reset_before_start:
+            if ticking:
+                self._enqueue("TIMER_STOP", bookoo.cmd_timer_stop(), 0.0)
+                self._enqueue("TIMER_RESET", bookoo.cmd_timer_reset(), 0.06)
+                self._enqueue("TIMER_START", bookoo.cmd_timer_start(), 0.08)
+                self._scale_timer_advanced_at = 0.0
+            elif reset_before_start:
                 self._enqueue("TIMER_RESET", bookoo.cmd_timer_reset(), 0.0)
                 self._enqueue("TIMER_START", bookoo.cmd_timer_start(), 0.08)
             else:
                 self._enqueue("TIMER_START", bookoo.cmd_timer_start(), 0.0)
         elif action == acaia.TimerAction.STOP:
             self._enqueue("TIMER_STOP", bookoo.cmd_timer_stop(), 0.0)
+            self._scale_timer_advanced_at = 0.0
         elif action == acaia.TimerAction.RESET:
-            self._enqueue("TIMER_RESET", bookoo.cmd_timer_reset(), 0.0)
+            if ticking:
+                self._enqueue("TIMER_STOP", bookoo.cmd_timer_stop(), 0.0)
+                self._enqueue("TIMER_RESET", bookoo.cmd_timer_reset(), 0.06)
+            else:
+                self._enqueue("TIMER_RESET", bookoo.cmd_timer_reset(), 0.0)
+            self._scale_timer_advanced_at = 0.0
 
     def _enqueue(self, label: str, payload: bytes, delay_sec: float) -> bool:
         if self._client is None or not self._client.is_connected:
@@ -258,14 +284,19 @@ class BookooBleClient:
 
         def _on_disconnect(_: BleakClient) -> None:
             log.info("BOOKOO disconnected (%s)", device.address)
+            self._last_scale_timer_ms = None
+            self._scale_timer_advanced_at = 0.0
             self._session.mark_bookoo_disconnected()
             disconnected.set()
 
         def _on_notify(_: object, data: bytearray) -> None:
             for m in self._parser.feed(bytes(data)):
+                self._observe_scale_timer(m.timer_ms)
                 self._session.update_bookoo_measurement(m)
 
         self._parser.reset()
+        self._last_scale_timer_ms = None
+        self._scale_timer_advanced_at = 0.0
         log.info("Connecting to BOOKOO '%s' (%s)...", device.name or "BOOKOO", device.address)
         async with BleakClient(
             device,
