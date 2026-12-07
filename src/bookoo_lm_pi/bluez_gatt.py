@@ -236,6 +236,18 @@ class LmzAdvertisement(ServiceInterface):
             self._on_released()
 
 
+class FastLmzAdvertisement(LmzAdvertisement):
+    """LEAdvertisement1 with 100-150 ms fast advertising interval (matches real Lunar 2021)."""
+
+    @dbus_property(access=PropertyAccess.READ)
+    def MinInterval(self) -> "u":
+        return 100
+
+    @dbus_property(access=PropertyAccess.READ)
+    def MaxInterval(self) -> "u":
+        return 150
+
+
 def _short_uuid(uuid: str) -> str:
     lower = uuid.lower()
     if lower.startswith("49535343-") and len(lower) >= 13:
@@ -517,13 +529,19 @@ class LineaMiniBluezServer:
                 self._readv_task = asyncio.create_task(self._reregister_adv_soon())
 
         # Linea Mini BLE scan filters require the ISSC 49535343-... ServiceUUID in the advertisement.
-        for include_uuid in (True, False):
+        # Prefer 100-150 ms fast interval (matches real Lunar 2021) with automatic fallback.
+        candidates = (
+            (FastLmzAdvertisement, True, "100ms"),
+            (LmzAdvertisement, True, "default"),
+            (LmzAdvertisement, False, "default"),
+        )
+        for idx, (adv_cls, include_uuid, interval_lbl) in enumerate(candidates):
             if self._adv is not None:
                 try:
                     self._bus.unexport(ADV_PATH, self._adv)
                 except Exception:
                     pass
-            adv = LmzAdvertisement(
+            adv = adv_cls(
                 local_name=self._advertise_name,
                 include_service_uuid=include_uuid,
                 on_released=_on_released,
@@ -534,14 +552,20 @@ class LineaMiniBluezServer:
                 await adv_mgr.call_register_advertisement(ADV_PATH, {})
                 self._adv_registered = True
                 log.info(
-                    "Advertising '%s' (Mfg 0x4242 '01', ServiceUUID=%s) — ready for Linea Mini",
+                    "Advertising '%s' (Mfg 0x4242 '01', ServiceUUID=%s, interval=%s) — ready for Linea Mini",
                     self._advertise_name,
                     include_uuid,
+                    interval_lbl,
                 )
                 return
             except DBusError as exc:
-                log.warning("RegisterAdvertisement (include_uuid=%s) failed: %s", include_uuid, exc)
-                if not include_uuid:
+                log.warning(
+                    "RegisterAdvertisement (ServiceUUID=%s, interval=%s) failed: %s",
+                    include_uuid,
+                    interval_lbl,
+                    exc,
+                )
+                if idx == len(candidates) - 1:
                     raise
 
     async def _unregister_advertisement_locked(self) -> None:

@@ -30,6 +30,11 @@ if [[ -f "${BT_CONF}" ]]; then
   else
     printf 'FastConnectable = true\n' >> "${BT_CONF}"
   fi
+  if grep -Eq '^[#[:space:]]*Experimental[[:space:]]*=' "${BT_CONF}"; then
+    sed -i -E 's/^[#[:space:]]*Experimental[[:space:]]*=.*/Experimental = true/' "${BT_CONF}"
+  else
+    printf 'Experimental = true\n' >> "${BT_CONF}"
+  fi
 fi
 
 systemctl enable bluetooth

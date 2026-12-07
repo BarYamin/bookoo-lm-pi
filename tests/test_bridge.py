@@ -9,6 +9,7 @@ from bookoo_lm_pi import bookoo_protocol as bookoo
 from bookoo_lm_pi.bluez_gatt import (
     GATT_CHAR_IFACE,
     GATT_SERVICE_IFACE,
+    FastLmzAdvertisement,
     LmzAdvertisement,
     build_lunar_gatt_app,
 )
@@ -226,6 +227,11 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
 
     adv_no_uuid = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=False)
     assert adv_no_uuid.ServiceUUIDs == []
+
+    fast_adv = FastLmzAdvertisement(local_name="LMZ-BOOKOO")
+    assert fast_adv.introspect().name == "org.bluez.LEAdvertisement1"
+    assert fast_adv.MinInterval == 100
+    assert fast_adv.MaxInterval == 150
 
 
 @pytest.mark.asyncio
