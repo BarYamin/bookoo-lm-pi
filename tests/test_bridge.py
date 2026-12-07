@@ -216,13 +216,16 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
     notify_char.stop_notify()
     assert sub_events == ["start", "stop"]
 
-    adv = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=True)
+    adv = LmzAdvertisement(local_name="LMZ-BOOKOO")
     assert adv.introspect().name == "org.bluez.LEAdvertisement1"
     assert adv.LocalName == "LMZ-BOOKOO"
     assert adv.Type == "peripheral"
     assert adv.Discoverable is True
-    assert adv.ServiceUUIDs == [acaia.SERVICE_UUID]
+    assert adv.ServiceUUIDs == []
     assert adv.ManufacturerData[acaia.ACAIA_MANUFACTURER_ID].value == b"01"
+
+    adv_uuid = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=True)
+    assert adv_uuid.ServiceUUIDs == [acaia.SERVICE_UUID]
 
 
 @pytest.mark.asyncio

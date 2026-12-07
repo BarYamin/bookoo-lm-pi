@@ -199,7 +199,7 @@ class LmzAdvertisement(ServiceInterface):
     def __init__(
         self,
         local_name: str = acaia.DEFAULT_ADVERTISE_NAME,
-        include_service_uuid: bool = True,
+        include_service_uuid: bool = False,
         on_released: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(LE_ADV_IFACE)
@@ -379,12 +379,14 @@ class LineaMiniBluezServer:
         adapter: str = "hci0",
         on_bookoo_tare: Optional[Callable[[], Awaitable[None]]] = None,
         on_bookoo_timer: Optional[Callable[[acaia.TimerAction, bool], Awaitable[None]]] = None,
+        on_mini_disconnected: Optional[Callable[[], None]] = None,
     ) -> None:
         self._session = session
         self._advertise_name = advertise_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
         self._adapter_path = f"/org/bluez/{adapter}"
         self._on_bookoo_tare = on_bookoo_tare
         self._on_bookoo_timer = on_bookoo_timer
+        self._on_mini_disconnected = on_mini_disconnected
 
         self._bus: Optional[MessageBus] = None
         self._adapter_props = None
@@ -399,6 +401,7 @@ class LineaMiniBluezServer:
         self._stream_task: Optional[asyncio.Task] = None
         self._info_task: Optional[asyncio.Task] = None
         self._readv_task: Optional[asyncio.Task] = None
+        self._refresh_adv_task: Optional[asyncio.Task] = None
         self._adv_sync_task: Optional[asyncio.Task] = None
 
     @property
@@ -513,32 +516,26 @@ class LineaMiniBluezServer:
             ):
                 self._readv_task = asyncio.create_task(self._reregister_adv_soon())
 
-        for include_uuid in (True, False):
-            if self._adv is not None:
-                try:
-                    self._bus.unexport(ADV_PATH, self._adv)
-                except Exception:
-                    pass
-            adv = LmzAdvertisement(
-                local_name=self._advertise_name,
-                include_service_uuid=include_uuid,
-                on_released=_on_released,
-            )
-            self._adv = adv
-            self._bus.export(ADV_PATH, adv)
+        if self._adv is not None:
             try:
-                await adv_mgr.call_register_advertisement(ADV_PATH, {})
-                self._adv_registered = True
-                log.info(
-                    "Advertising '%s' (Mfg 0x4242 '01', ServiceUUID=%s) — ready for Linea Mini",
-                    self._advertise_name,
-                    include_uuid,
-                )
-                return
-            except DBusError as exc:
-                log.warning("RegisterAdvertisement (include_uuid=%s) failed: %s", include_uuid, exc)
-                if not include_uuid:
-                    raise
+                self._bus.unexport(ADV_PATH, self._adv)
+            except Exception:
+                pass
+        # Omit ServiceUUIDs so BlueZ packs Complete Local Name + Mfg 0x4242 '01' (21B)
+        # directly into primary ADV_IND (matches real Lunar 2021 / passive RSSI scans).
+        adv = LmzAdvertisement(
+            local_name=self._advertise_name,
+            include_service_uuid=False,
+            on_released=_on_released,
+        )
+        self._adv = adv
+        self._bus.export(ADV_PATH, adv)
+        await adv_mgr.call_register_advertisement(ADV_PATH, {})
+        self._adv_registered = True
+        log.info(
+            "Advertising '%s' (ADV_IND: Name + Mfg 0x4242 '01') — ready for Linea Mini",
+            self._advertise_name,
+        )
 
     async def _unregister_advertisement_locked(self) -> None:
         if self._adv_mgr is not None and self._adv_registered:
@@ -574,7 +571,13 @@ class LineaMiniBluezServer:
 
     async def stop(self) -> None:
         self._running = False
-        for task in (self._stream_task, self._info_task, self._readv_task, self._adv_sync_task):
+        for task in (
+            self._stream_task,
+            self._info_task,
+            self._readv_task,
+            self._refresh_adv_task,
+            self._adv_sync_task,
+        ):
             if task and not task.done():
                 task.cancel()
         if self._bus is not None:
@@ -598,16 +601,40 @@ class LineaMiniBluezServer:
 
     def _handle_start_notify(self) -> None:
         log.info("Linea Mini subscribed to 1E4D notifications")
+        if self._refresh_adv_task and not self._refresh_adv_task.done():
+            self._refresh_adv_task.cancel()
         self._session.on_mini_subscribed()
         if self._info_task and not self._info_task.done():
             self._info_task.cancel()
         self._info_task = asyncio.create_task(self._send_unsolicited_info_delayed())
 
     def _handle_stop_notify(self) -> None:
-        log.info("Linea Mini unsubscribed / disconnected — advertising stays active for reconnect")
+        log.info("Linea Mini unsubscribed / disconnected — refreshing BLE advertising")
         if self._info_task and not self._info_task.done():
             self._info_task.cancel()
         self._session.on_mini_unsubscribed()
+        if self._on_mini_disconnected:
+            self._on_mini_disconnected()
+        if self._refresh_adv_task and not self._refresh_adv_task.done():
+            self._refresh_adv_task.cancel()
+        self._refresh_adv_task = asyncio.create_task(self._refresh_advertisement_after_disconnect())
+
+    async def _refresh_advertisement_after_disconnect(self) -> None:
+        """Forces BlueZ/CYW43436 to re-enable HCI LE advertising right after a central disconnects."""
+        await asyncio.sleep(0.2)
+        if not self._running or self._session.subscribed or self._adv_mgr is None:
+            return
+        if not self._session.should_advertise():
+            return
+        try:
+            async with self._adv_lock:
+                if not self._running or self._session.subscribed or not self._session.should_advertise():
+                    return
+                await self._unregister_advertisement_locked()
+                await asyncio.sleep(0.1)
+                await self._register_advertisement_locked()
+        except Exception as exc:
+            log.warning("Failed to refresh BLE advertising after disconnect: %s", exc)
 
     async def _send_unsolicited_info_delayed(self) -> None:
         await asyncio.sleep(0.15)

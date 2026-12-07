@@ -92,6 +92,7 @@ async def run_daemon(
         adapter=adapter,
         on_bookoo_tare=_relay_tare,
         on_bookoo_timer=bookoo_client.send_timer,
+        on_mini_disconnected=lambda: bookoo_client.pause_scanning(20.0),
     )
 
     def _get_status() -> dict[str, Any]:

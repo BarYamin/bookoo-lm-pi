@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -71,6 +72,7 @@ class BookooBleClient:
         self._cmd_queue: asyncio.Queue[tuple[str, bytes, float]] = asyncio.Queue(maxsize=16)
         self._running = False
         self._scanning = False
+        self._scan_paused_until = 0.0
         self._scan_lock = asyncio.Lock()
         self._loop_task: Optional[asyncio.Task] = None
         self._writer_task: Optional[asyncio.Task] = None
@@ -189,6 +191,13 @@ class BookooBleClient:
             except Exception as exc:
                 log.warning("BOOKOO TX %s failed: %s", label, exc)
 
+    def pause_scanning(self, seconds: float = 20.0) -> None:
+        """Briefly pauses BOOKOO discovery scans so the Pi radio stays 100% on LMZ-BOOKOO advertising."""
+        if self.is_connected:
+            return
+        self._scan_paused_until = max(self._scan_paused_until, time.monotonic() + max(0.0, seconds))
+        log.debug("Paused BOOKOO background scanning for %.0fs", seconds)
+
     async def _connection_loop(self) -> None:
         log.info(
             "BOOKOO listener active (%s)",
@@ -196,6 +205,11 @@ class BookooBleClient:
         )
         while self._running:
             try:
+                pause_rem = self._scan_paused_until - time.monotonic()
+                if pause_rem > 0:
+                    await asyncio.sleep(min(pause_rem, 1.0))
+                    continue
+
                 device = await self._discover_once()
                 if device is None:
                     await asyncio.sleep(SCAN_PAUSE_SEC)
