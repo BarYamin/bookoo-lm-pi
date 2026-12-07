@@ -54,6 +54,7 @@ class PortalCallbacks:
     start_pairing: Callable[[], Awaitable[int]]
     stop_pairing: Callable[[], Awaitable[None]]
     clear_logs: Callable[[], None]
+    set_ble_debug: Optional[Callable[[bool], Awaitable[bool]]] = None
     ota_upload: Optional[Callable[[bytes], Awaitable[dict[str, Any]]]] = None
     ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
     ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
@@ -243,10 +244,17 @@ PORTAL_HTML = """<!doctype html>
   </div>
 
   <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
       <h2 style="margin:0">Live Bridge Log</h2>
-      <button style="flex:0 0 auto;min-width:68px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
+      <div style="display:flex;gap:6px">
+        <button style="flex:0 0 auto;min-width:64px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
+        <button style="flex:0 0 auto;min-width:64px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
+      </div>
     </div>
+    <label class="toggle-row" style="margin-top:0;margin-bottom:8px;padding-top:0;border-top:none">
+      <input type="checkbox" id="bleDebugCheck" onchange="toggleBleDebug(this.checked)" />
+      <span>Verbose BLE packet log (captures all RX/TX, 0x26, 4C8A &amp; Air Patch hex)</span>
+    </label>
     <div class="log-box" id="logBox"></div>
   </div>
 </div>
@@ -308,6 +316,7 @@ async function poll() {
       ? `Stop Pairing / Test (${pairRem}s)`
       : 'Pairing / Test Mode (3m)';
     document.getElementById('keepaliveCheck').checked = !!d.mini.keepalive_when_off;
+    document.getElementById('bleDebugCheck').checked = !!d.mini.ble_debug;
 
     if (d.mini.connected) {
       const srcTag = d.bookoo.connected && d.bookoo.fresh ? '' : ' · 0.00g Keepalive';
@@ -521,6 +530,26 @@ async function pullGithub() {
   }
 }
 
+async function toggleBleDebug(enabled) {
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ ble_debug: enabled })
+  });
+  toast(enabled ? 'Verbose BLE packet logging ON' : 'Verbose BLE packet logging OFF');
+  poll();
+}
+
+async function copyLogs() {
+  const txt = document.getElementById('logBox').textContent || '';
+  if (!txt) { toast('Log is empty'); return; }
+  try {
+    await navigator.clipboard.writeText(txt);
+    toast('Copied log to clipboard');
+  } catch (e) {
+    toast('Select & copy from the log box');
+  }
+}
+
 async function clearLogs() {
   await fetch('/api/logs/clear', { method: 'POST' });
   document.getElementById('logBox').textContent = '';
@@ -700,6 +729,8 @@ class WebPortalServer:
             if "keepalive_when_off" in req:
                 enabled = bool(req.get("keepalive_when_off"))
                 resp["keepalive_when_off"] = await self._cb.set_keepalive_when_off(enabled)
+            if "ble_debug" in req and self._cb.set_ble_debug is not None:
+                resp["ble_debug"] = await self._cb.set_ble_debug(bool(req.get("ble_debug")))
             return self._json_ok(resp)
 
         if method == "POST" and path == "/api/logs/clear":

@@ -236,6 +236,10 @@ class LmzAdvertisement(ServiceInterface):
             self._on_released()
 
 
+def _short_uuid(uuid: str) -> str:
+    return uuid[4:8].upper() if len(uuid) >= 8 else uuid.upper()
+
+
 def build_lunar_gatt_app(
     session: BridgeSession,
     adapter_mac: Optional[str],
@@ -246,6 +250,44 @@ def build_lunar_gatt_app(
     """Builds the 3-service real Acaia Lunar 2021 / LM Connected Scale GATT hierarchy."""
     app = GattApplication(APP_ROOT_PATH)
 
+    def _wrap_read(uuid: str, supplier: Callable[[], bytes]) -> Callable[[], bytes]:
+        short = _short_uuid(uuid)
+
+        def _reader() -> bytes:
+            val = supplier()
+            if session.ble_debug:
+                log.info("BLE READ %s -> [%dB]: %s", short, len(val), val.hex(" ").upper())
+            return val
+
+        return _reader
+
+    def _wrap_main_write(uuid: str) -> Callable[[bytes], None]:
+        short = _short_uuid(uuid)
+
+        def _writer(payload: bytes) -> None:
+            if session.ble_debug:
+                log.info("BLE RX %s [%dB]: %s", short, len(payload), payload.hex(" ").upper())
+            on_write_bytes(payload)
+
+        return _writer
+
+    def _aux_write(uuid: str) -> Callable[[bytes], None]:
+        short = _short_uuid(uuid)
+
+        def _writer(payload: bytes) -> None:
+            log.info("BLE RX AUX %s [%dB]: %s", short, len(payload), payload.hex(" ").upper())
+
+        return _writer
+
+    def _aux_sub(uuid: str, state: str) -> Callable[[], None]:
+        short = _short_uuid(uuid)
+
+        def _cb() -> None:
+            if session.ble_debug:
+                log.info("BLE AUX %s %s", short, state)
+
+        return _cb
+
     # 1) ISSC Air Patch Service
     air_svc = app.add_service(GattService(f"{APP_ROOT_PATH}/service0", acaia.AIR_PATCH_SERVICE_UUID))
     air_svc.add_characteristic(
@@ -254,6 +296,9 @@ def build_lunar_gatt_app(
             service_path=air_svc.path,
             uuid=acaia.AIR_PATCH_CHAR_UUID,
             flags=["write", "notify"],
+            write_cb=_aux_write(acaia.AIR_PATCH_CHAR_UUID),
+            start_notify_cb=_aux_sub(acaia.AIR_PATCH_CHAR_UUID, "SUB"),
+            stop_notify_cb=_aux_sub(acaia.AIR_PATCH_CHAR_UUID, "UNSUB"),
         )
     )
 
@@ -265,8 +310,11 @@ def build_lunar_gatt_app(
             service_path=uart_svc.path,
             uuid=acaia.CHAR_NOTIFY_UUID,
             flags=["notify", "read", "write"],
-            read_cb=lambda: acaia.build_weight_event(session.weight_grams, session.is_stable),
-            write_cb=on_write_bytes,
+            read_cb=_wrap_read(
+                acaia.CHAR_NOTIFY_UUID,
+                lambda: acaia.build_weight_event(session.weight_grams, session.is_stable),
+            ),
+            write_cb=_wrap_main_write(acaia.CHAR_NOTIFY_UUID),
             start_notify_cb=on_start_notify,
             stop_notify_cb=on_stop_notify,
         )
@@ -277,7 +325,7 @@ def build_lunar_gatt_app(
             service_path=uart_svc.path,
             uuid=acaia.CHAR_WRITE_UUID,
             flags=["write", "write-without-response"],
-            write_cb=on_write_bytes,
+            write_cb=_wrap_main_write(acaia.CHAR_WRITE_UUID),
         )
     )
     uart_svc.add_characteristic(
@@ -286,6 +334,9 @@ def build_lunar_gatt_app(
             service_path=uart_svc.path,
             uuid=acaia.CHAR_CONTROL_POINT_UUID,
             flags=["write", "write-without-response", "notify"],
+            write_cb=_aux_write(acaia.CHAR_CONTROL_POINT_UUID),
+            start_notify_cb=_aux_sub(acaia.CHAR_CONTROL_POINT_UUID, "SUB"),
+            stop_notify_cb=_aux_sub(acaia.CHAR_CONTROL_POINT_UUID, "UNSUB"),
         )
     )
 
@@ -308,7 +359,7 @@ def build_lunar_gatt_app(
                 service_path=dis_svc.path,
                 uuid=uuid,
                 flags=["read"],
-                read_cb=lambda v=val: v,
+                read_cb=_wrap_read(uuid, lambda v=val: v),
             )
         )
 
@@ -559,13 +610,16 @@ class LineaMiniBluezServer:
         await asyncio.sleep(0.15)
         frame = self._session.unsolicited_info_if_needed()
         if frame and self._notify_char:
-            log.debug("Sending unsolicited MSG_INFO (2.8.4) to Linea Mini")
+            if self._session.ble_debug:
+                log.info("BLE TX 1E4D INFO [%dB]: %s", len(frame), frame.hex(" ").upper())
             self._notify_char.send_notification(frame)
 
     def _handle_write(self, payload: bytes) -> None:
         actions = self._session.on_mini_write(payload)
         if self._notify_char:
             for frame in actions.notify_frames:
+                if self._session.ble_debug:
+                    log.info("BLE TX 1E4D [%dB]: %s", len(frame), frame.hex(" ").upper())
                 self._notify_char.send_notification(frame)
         if actions.send_bookoo_tare and self._on_bookoo_tare:
             asyncio.create_task(self._on_bookoo_tare())

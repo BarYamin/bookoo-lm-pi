@@ -48,6 +48,7 @@ async def run_daemon(
     state_file: Path,
     web_port: int,
     keepalive_when_off: bool,
+    ble_debug: bool,
     github_repo: str,
     github_token: str | None,
     log_buffer: LogRingBuffer,
@@ -60,9 +61,15 @@ async def run_daemon(
         if "keepalive_when_off" in saved
         else keepalive_when_off
     )
+    effective_ble_debug = (
+        bool(saved["ble_debug"])
+        if "ble_debug" in saved
+        else ble_debug
+    )
 
     session = BridgeSession()
     session.keepalive_when_off = effective_keepalive
+    session.ble_debug = effective_ble_debug
     ota = OtaUpdater(
         state_dir=state_file.parent,
         github_repo=github_repo,
@@ -110,6 +117,7 @@ async def run_daemon(
                 "timer_s": round(session.timer_elapsed_sec(), 1),
                 "timer_running": session.timer_running,
                 "keepalive_when_off": session.keepalive_when_off,
+                "ble_debug": session.ble_debug,
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
             "ota": {
@@ -132,6 +140,12 @@ async def run_daemon(
             "0.00g keepalive (always advertise)" if enabled else "Smart Standby (advertise with BOOKOO)",
         )
         await lm_server.sync_advertising()
+        return enabled
+
+    async def _set_ble_debug(enabled: bool) -> bool:
+        session.ble_debug = enabled
+        _update_state(state_file, {"ble_debug": enabled})
+        log.info("Verbose BLE packet logging %s", "ENABLED" if enabled else "DISABLED")
         return enabled
 
     async def _start_pairing() -> int:
@@ -159,6 +173,7 @@ async def run_daemon(
             tare_bookoo=bookoo_client.send_tare,
             set_advertise_name=_set_name,
             set_keepalive_when_off=_set_keepalive,
+            set_ble_debug=_set_ble_debug,
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,
             clear_logs=log_buffer.clear,
@@ -236,6 +251,12 @@ def cli() -> None:
         help="Keep advertising and streaming 0.00g when BOOKOO is off",
     )
     parser.add_argument(
+        "--ble-debug",
+        action="store_true",
+        default=_parse_bool_env("BLE_DEBUG", default=False),
+        help="Log raw BLE GATT reads, writes, 0x26 commands, and priority TX hex",
+    )
+    parser.add_argument(
         "--github-repo",
         default=os.environ.get("GITHUB_REPO", DEFAULT_GITHUB_REPO),
         help="GitHub owner/repo for 1-click OTA updates (default: BarYamin/bookoo-lm-pi)",
@@ -263,6 +284,7 @@ def cli() -> None:
             state_file=Path(args.state_file),
             web_port=args.web_port,
             keepalive_when_off=args.keepalive_when_off,
+            ble_debug=args.ble_debug,
             github_repo=args.github_repo,
             github_token=os.environ.get("GITHUB_TOKEN") or None,
             log_buffer=log_buffer,

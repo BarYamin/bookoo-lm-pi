@@ -50,7 +50,7 @@ An always-on, headless Raspberry Pi Zero 2 W BLE bridge that connects a **BOOKOO
 
 ## Step 3: Deploy & Install the Bridge
 
-Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.2.0_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
+Every push to this repo automatically builds a ready-to-install **`bookoo-lm-pi_1.2.1_all.deb`** package under GitHub Actions (**Actions → CI → `bookoo-lm-pi-deb`**). It works on both 64-bit (`arm64`) and 32-bit (`armhf`) Raspberry Pi OS.
 
 ### Option A: Copy `.deb` Over SSH (Recommended — No GitHub Auth Needed on the Pi)
 
@@ -149,7 +149,7 @@ Once installed, open **`http://bookoo-bridge.local`** (or `http://<PI_IP_ADDRESS
 - **Software Update (OTA):** Upgrade the Pi straight from your phone or PC browser without SSH:
   - **Upload `.deb` / `.zip`:** Pick `bookoo-lm-pi_*.deb` (or the raw `bookoo-lm-pi-deb.zip` downloaded from GitHub Actions) and click **Upload** — validates package metadata via `dpkg-deb` and installs safely inside a detached `systemd-run` unit, automatically reconnecting once restarted.
   - **1-Click GitHub Actions Pull:** Optionally save a fine-grained read-only GitHub PAT (**Actions: Read** on `BarYamin/bookoo-lm-pi`, stored locally with `0600` permissions) to check and install the newest CI build in one click.
-- **Live Bridge Log:** Real-time BLE handshake and relay events right in the browser (no SSH needed).
+- **Live Bridge Log:** Real-time BLE handshake and relay events right in the browser, with a **Copy** button and an optional **Verbose BLE packet log** toggle to capture every incoming/outgoing hex frame (`1E4D`, `8841`, `4C8A`, `Air Patch`, `0x26`, DIS reads, and unknown opcodes).
 
 *(If port `80` is already in use on your Pi, the portal automatically falls back to port `8080`. You can customize or disable it with `WEB_PORT=80` / `WEB_PORT=0` in `/etc/default/bookoo-lm-pi`.)*
 

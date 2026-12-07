@@ -232,6 +232,7 @@ async def test_web_portal_http_endpoints() -> None:
         "bound_name": None,
         "advertise_name": "LMZ-BOOKOO",
         "keepalive_when_off": False,
+        "ble_debug": False,
         "pairing_remaining_s": 0,
         "tared": False,
         "logs": ["12:00:00 [INFO] Ready"],
@@ -258,6 +259,10 @@ async def test_web_portal_http_endpoints() -> None:
 
     async def fake_set_keepalive(enabled: bool) -> bool:
         state["keepalive_when_off"] = enabled
+        return enabled
+
+    async def fake_set_ble_debug(enabled: bool) -> bool:
+        state["ble_debug"] = enabled
         return enabled
 
     async def fake_start_pairing() -> int:
@@ -306,6 +311,7 @@ async def test_web_portal_http_endpoints() -> None:
                 "timer_s": 28.4,
                 "timer_running": True,
                 "keepalive_when_off": state["keepalive_when_off"],
+                "ble_debug": state["ble_debug"],
                 "pairing_remaining_s": state["pairing_remaining_s"],
             },
             "logs": list(state["logs"]),
@@ -320,6 +326,7 @@ async def test_web_portal_http_endpoints() -> None:
             tare_bookoo=fake_tare,
             set_advertise_name=fake_set_name,
             set_keepalive_when_off=fake_set_keepalive,
+            set_ble_debug=fake_set_ble_debug,
             start_pairing=fake_start_pairing,
             stop_pairing=fake_stop_pairing,
             clear_logs=lambda: state["logs"].clear(),
@@ -374,9 +381,18 @@ async def test_web_portal_http_endpoints() -> None:
         code, body = await http_req("POST", "/api/bookoo/tare")
         assert code == 200 and json.loads(body)["ok"] is True and state["tared"] is True
 
-        code, body = await http_req("POST", "/api/config", {"advertise_name": "LMZ-MINI", "keepalive_when_off": True})
+        code, body = await http_req(
+            "POST",
+            "/api/config",
+            {"advertise_name": "LMZ-MINI", "keepalive_when_off": True, "ble_debug": True},
+        )
         cfg = json.loads(body)
-        assert code == 200 and cfg["advertise_name"] == "LMZ-MINI" and cfg["keepalive_when_off"] is True
+        assert (
+            code == 200
+            and cfg["advertise_name"] == "LMZ-MINI"
+            and cfg["keepalive_when_off"] is True
+            and cfg["ble_debug"] is True
+        )
 
         code, body = await http_req("POST", "/api/pairing/start")
         assert code == 200 and json.loads(body)["pairing_remaining_s"] == 180
@@ -487,3 +503,29 @@ def test_ota_validation_zip_extraction_and_redirect_stripping(tmp_path) -> None:
     assert updater.has_github_token()
     assert updater.save_github_token("") is False
     assert not updater.has_github_token()
+
+
+def test_verbose_ble_logging_captures_unknown_and_aux_writes(caplog) -> None:
+    import logging
+
+    session = BridgeSession()
+    session.ble_debug = True
+    app, notify_char = build_lunar_gatt_app(
+        session=session,
+        adapter_mac="B8:27:EB:11:22:33",
+        on_write_bytes=lambda payload: session.on_mini_write(payload),
+        on_start_notify=session.on_mini_subscribed,
+        on_stop_notify=session.on_mini_unsubscribed,
+    )
+
+    with caplog.at_level(logging.INFO):
+        # Write an unknown opcode on 1E4D -> logs raw RX hex + BLE UNKNOWN warning
+        notify_char.write_value(bytes([0xEF, 0xDD, 0x99, 0x01]), {})
+        # Write to auxiliary Control Point 4C8A -> logs BLE RX AUX 4C8A
+        cp_char = app.services[1].characteristics[2]
+        cp_char.write_value(bytes([0x01, 0x02, 0x03]), {})
+
+    messages = "\n".join(r.getMessage() for r in caplog.records)
+    assert "BLE RX 1E4D" in messages
+    assert "BLE UNKNOWN type=0x99" in messages
+    assert "BLE RX AUX 4C8A [3B]: 01 02 03" in messages

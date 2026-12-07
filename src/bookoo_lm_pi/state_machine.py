@@ -54,6 +54,7 @@ class BridgeSession:
         self.is_stable = True
         self._last_sample_at: float | None = None
         self.keepalive_when_off = False
+        self.ble_debug = False
         self._pairing_until = 0.0
 
     def start_pairing(self, duration_sec: float = 180.0) -> None:
@@ -147,6 +148,8 @@ class BridgeSession:
                 )
 
             elif isinstance(cmd, acaia.CmdGetSettings):
+                if self.ble_debug:
+                    log.info("BLE CMD: GET_SETTINGS (0x06)")
                 actions.notify_frames.append(
                     acaia.build_gateway_status(
                         battery_percent=self.battery_percent,
@@ -155,7 +158,8 @@ class BridgeSession:
                 )
 
             elif isinstance(cmd, acaia.CmdHeartbeat):
-                pass
+                if self.ble_debug:
+                    log.info("BLE CMD: HEARTBEAT (0x00)")
 
             elif isinstance(cmd, acaia.CmdNotificationRequest):
                 self.streaming_enabled = cmd.subscribe_weight
@@ -207,7 +211,32 @@ class BridgeSession:
                 elif cmd.kind == acaia.LmExtendedKind.SAMPLE_RATE_CONFIG and 50 <= cmd.p2 <= 200:
                     self.stream_interval_ms = cmd.p2
                     log.info("Linea Mini set cadence: %d ms (%d Hz)", cmd.p2, int(1000 // cmd.p2))
+                if self.ble_debug:
+                    log.info(
+                        "BLE CMD: %s [%d, %d, %d] -> ACK(0x%02X)",
+                        cmd.kind.label,
+                        cmd.p0,
+                        cmd.p1,
+                        cmd.p2,
+                        ack_kind,
+                    )
                 actions.notify_frames.append(acaia.build_ack(ack_kind))
+
+            elif isinstance(cmd, acaia.CmdChecksumError):
+                log.warning(
+                    "BLE CHECKSUM ERR type=0x%02X [%dB]: %s",
+                    cmd.msg_type,
+                    len(cmd.raw),
+                    cmd.raw.hex(" ").upper(),
+                )
+
+            elif isinstance(cmd, acaia.CmdUnknown):
+                log.warning(
+                    "BLE UNKNOWN type=0x%02X [%dB]: %s",
+                    cmd.msg_type,
+                    len(cmd.raw),
+                    cmd.raw.hex(" ").upper(),
+                )
 
         return actions
 
