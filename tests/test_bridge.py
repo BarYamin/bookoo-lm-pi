@@ -221,11 +221,11 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
     assert adv.LocalName == "LMZ-BOOKOO"
     assert adv.Type == "peripheral"
     assert adv.Discoverable is True
-    assert adv.ServiceUUIDs == []
+    assert adv.ServiceUUIDs == [acaia.SERVICE_UUID]
     assert adv.ManufacturerData[acaia.ACAIA_MANUFACTURER_ID].value == b"01"
 
-    adv_uuid = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=True)
-    assert adv_uuid.ServiceUUIDs == [acaia.SERVICE_UUID]
+    adv_no_uuid = LmzAdvertisement(local_name="LMZ-BOOKOO", include_service_uuid=False)
+    assert adv_no_uuid.ServiceUUIDs == []
 
 
 @pytest.mark.asyncio

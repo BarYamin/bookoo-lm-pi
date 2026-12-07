@@ -199,7 +199,7 @@ class LmzAdvertisement(ServiceInterface):
     def __init__(
         self,
         local_name: str = acaia.DEFAULT_ADVERTISE_NAME,
-        include_service_uuid: bool = False,
+        include_service_uuid: bool = True,
         on_released: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(LE_ADV_IFACE)
@@ -516,26 +516,33 @@ class LineaMiniBluezServer:
             ):
                 self._readv_task = asyncio.create_task(self._reregister_adv_soon())
 
-        if self._adv is not None:
+        # Linea Mini BLE scan filters require the ISSC 49535343-... ServiceUUID in the advertisement.
+        for include_uuid in (True, False):
+            if self._adv is not None:
+                try:
+                    self._bus.unexport(ADV_PATH, self._adv)
+                except Exception:
+                    pass
+            adv = LmzAdvertisement(
+                local_name=self._advertise_name,
+                include_service_uuid=include_uuid,
+                on_released=_on_released,
+            )
+            self._adv = adv
+            self._bus.export(ADV_PATH, adv)
             try:
-                self._bus.unexport(ADV_PATH, self._adv)
-            except Exception:
-                pass
-        # Omit ServiceUUIDs so BlueZ packs Complete Local Name + Mfg 0x4242 '01' (21B)
-        # directly into primary ADV_IND (matches real Lunar 2021 / passive RSSI scans).
-        adv = LmzAdvertisement(
-            local_name=self._advertise_name,
-            include_service_uuid=False,
-            on_released=_on_released,
-        )
-        self._adv = adv
-        self._bus.export(ADV_PATH, adv)
-        await adv_mgr.call_register_advertisement(ADV_PATH, {})
-        self._adv_registered = True
-        log.info(
-            "Advertising '%s' (ADV_IND: Name + Mfg 0x4242 '01') — ready for Linea Mini",
-            self._advertise_name,
-        )
+                await adv_mgr.call_register_advertisement(ADV_PATH, {})
+                self._adv_registered = True
+                log.info(
+                    "Advertising '%s' (Mfg 0x4242 '01', ServiceUUID=%s) — ready for Linea Mini",
+                    self._advertise_name,
+                    include_uuid,
+                )
+                return
+            except DBusError as exc:
+                log.warning("RegisterAdvertisement (include_uuid=%s) failed: %s", include_uuid, exc)
+                if not include_uuid:
+                    raise
 
     async def _unregister_advertisement_locked(self) -> None:
         if self._adv_mgr is not None and self._adv_registered:
