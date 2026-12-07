@@ -35,6 +35,11 @@ if [[ -f "${BT_CONF}" ]]; then
   else
     printf 'Experimental = true\n' >> "${BT_CONF}"
   fi
+  if grep -Eq '^[#[:space:]]*ControllerMode[[:space:]]*=' "${BT_CONF}"; then
+    sed -i -E 's/^[#[:space:]]*ControllerMode[[:space:]]*=.*/ControllerMode = le/' "${BT_CONF}"
+  else
+    printf 'ControllerMode = le\n' >> "${BT_CONF}"
+  fi
 fi
 
 # Disable BlueZ audio/media plugins (mcp/vcp/bap/a2dp/avrcp/sap) so Experimental=true
