@@ -281,16 +281,23 @@ class BookooBleClient:
 
     async def _connect_and_stream(self, device: BLEDevice) -> None:
         disconnected = asyncio.Event()
+        connected_ready = False
+        rx_frames = 0
 
         def _on_disconnect(_: BleakClient) -> None:
-            log.info("BOOKOO disconnected (%s)", device.address)
+            if not connected_ready:
+                log.debug("Ignoring transient pre-ready BOOKOO disconnect callback (%s)", device.address)
+                return
+            log.info("BOOKOO disconnected (%s, rx=%d frames)", device.address, rx_frames)
             self._last_scale_timer_ms = None
             self._scale_timer_advanced_at = 0.0
             self._session.mark_bookoo_disconnected()
             disconnected.set()
 
         def _on_notify(_: object, data: bytearray) -> None:
+            nonlocal rx_frames
             for m in self._parser.feed(bytes(data)):
+                rx_frames += 1
                 self._observe_scale_timer(m.timer_ms)
                 self._session.update_bookoo_measurement(m)
 
@@ -304,11 +311,16 @@ class BookooBleClient:
             adapter=self._adapter,
             timeout=10.0,
         ) as client:
+            disconnected.clear()
+            connected_ready = True
             self._client = client
             await client.start_notify(bookoo.CHAR_NOTIFY_UUID, _on_notify)
             log.info("BOOKOO connected & streaming weight (%s)", device.address)
             while self._running and not disconnected.is_set() and client.is_connected:
                 await asyncio.sleep(0.5)
+            if not disconnected.is_set():
+                reason = "stopping" if not self._running else "client.is_connected=False"
+                log.info("BOOKOO stream ended (%s, reason=%s, rx=%d frames)", device.address, reason, rx_frames)
         self._client = None
 
     async def _disconnect_quietly(self) -> None:
