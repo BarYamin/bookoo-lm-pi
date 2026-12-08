@@ -1248,3 +1248,38 @@ async def test_web_portal_bookoo_controls_endpoints_and_ui() -> None:
         assert k1 != k2 and k2 != k3
     finally:
         await server.stop()
+
+
+def test_ota_updater_selects_newest_created_at_over_higher_artifact_id() -> None:
+    from bookoo_lm_pi.ota_updater import OtaUpdater
+
+    # Reproduces real GitHub API behavior where an older build receives a higher distributed ID
+    artifacts = [
+        {
+            "id": 16168141232,
+            "name": "bookoo-lm-pi-deb",
+            "created_at": "2026-12-08T12:30:03Z",
+            "expired": False,
+        },
+        {
+            "id": 16167604064,
+            "name": "bookoo-lm-pi-deb",
+            "created_at": "2026-12-08T12:45:30Z",
+            "expired": False,
+        },
+        {
+            "id": 16166959277,
+            "name": "bookoo-lm-pi-deb",
+            "created_at": "2026-12-08T12:45:33Z",
+            "expired": False,
+        },
+        {
+            "id": 16169999999,
+            "name": "bookoo-lm-pi-deb",
+            "created_at": "2026-12-08T13:00:00Z",
+            "expired": True,
+        },
+    ]
+    latest = OtaUpdater._select_latest_artifact(artifacts)
+    assert latest is not None
+    assert latest["id"] == 16166959277

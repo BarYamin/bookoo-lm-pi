@@ -259,9 +259,20 @@ class OtaUpdater:
             "User-Agent": "bookoo-lm-pi-ota",
         }
 
+    @staticmethod
+    def _select_latest_artifact(artifacts: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """Picks the newest non-expired artifact by created_at (GitHub IDs are not strictly monotonic)."""
+        active = [a for a in artifacts if not a.get("expired")]
+        if not active:
+            return None
+        return max(
+            active,
+            key=lambda a: (str(a.get("created_at") or ""), int(a.get("id") or 0)),
+        )
+
     @classmethod
     def _fetch_latest_artifact_meta_sync(cls, repo: str, token: str) -> GithubArtifactInfo:
-        url = f"https://api.github.com/repos/{repo}/actions/artifacts?name={ARTIFACT_NAME}&per_page=10"
+        url = f"https://api.github.com/repos/{repo}/actions/artifacts?name={ARTIFACT_NAME}&per_page=30"
         req = urllib.request.Request(url, headers=cls._github_headers(token))
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
@@ -271,10 +282,9 @@ class OtaUpdater:
         except Exception as exc:
             raise OtaError(f"GitHub request failed: {exc}") from exc
 
-        artifacts = [a for a in body.get("artifacts", []) if not a.get("expired")]
-        if not artifacts:
+        latest = cls._select_latest_artifact(list(body.get("artifacts") or []))
+        if latest is None:
             raise OtaError(f"No active '{ARTIFACT_NAME}' artifacts found in {repo}")
-        latest = artifacts[0]
         wf = latest.get("workflow_run") or {}
         sha = str(wf.get("head_sha") or "")[:7] or "unknown"
         return GithubArtifactInfo(
