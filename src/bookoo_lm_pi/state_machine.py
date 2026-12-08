@@ -60,7 +60,7 @@ class BridgeSession:
         self.is_stable = True
         self._last_sample_at: float | None = None
         self._tare_hold_until = 0.0
-        self.keepalive_when_off = False
+        self.keepalive_when_off = True
         self.auto_shutdown_on_standby = True
         self.ble_debug = False
         self._pairing_until = 0.0

@@ -286,9 +286,9 @@ def cli() -> None:
     )
     parser.add_argument(
         "--keepalive-when-off",
-        action="store_true",
-        default=_parse_bool_env("KEEPALIVE_WHEN_OFF", default=False),
-        help="Keep advertising and streaming 0.00g when BOOKOO is off",
+        action=argparse.BooleanOptionalAction,
+        default=_parse_bool_env("KEEPALIVE_WHEN_OFF", default=True),
+        help="Keep advertising and streaming 0.00g when BOOKOO is off (default: enabled)",
     )
     parser.add_argument(
         "--ble-debug",

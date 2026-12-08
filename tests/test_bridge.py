@@ -102,6 +102,9 @@ def test_acaia_decoder_and_dis_helpers() -> None:
 def test_bridge_session_full_bbw_lifecycle_and_freshness_gating() -> None:
     now = [100.0]
     session = BridgeSession(clock=lambda: now[0])
+    assert session.keepalive_when_off is True
+    assert session.should_advertise()
+    session.keepalive_when_off = False
     session.ble_debug = True
 
     # Mini subscribes -> unsolicited INFO 2.8.4 ready until IDENTIFY arrives
