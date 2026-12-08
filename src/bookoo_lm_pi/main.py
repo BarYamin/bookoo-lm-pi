@@ -66,10 +66,16 @@ async def run_daemon(
         if "ble_debug" in saved
         else ble_debug
     )
+    effective_auto_shutdown = (
+        bool(saved["auto_shutdown_on_standby"])
+        if "auto_shutdown_on_standby" in saved
+        else True
+    )
 
     session = BridgeSession()
     session.keepalive_when_off = effective_keepalive
     session.ble_debug = effective_ble_debug
+    session.auto_shutdown_on_standby = effective_auto_shutdown
     ota = OtaUpdater(
         state_dir=state_file.parent,
         github_repo=github_repo,
@@ -86,6 +92,11 @@ async def run_daemon(
     async def _relay_tare() -> None:
         await bookoo_client.send_tare()
 
+    async def _on_standby_shutdown() -> None:
+        if bookoo_client.is_connected:
+            log.info("Linea Mini standby confirmed -> powering off BOOKOO scale")
+            await bookoo_client.send_shutdown()
+
     lm_server = LineaMiniBluezServer(
         session=session,
         advertise_name=effective_name,
@@ -93,6 +104,7 @@ async def run_daemon(
         on_bookoo_tare=_relay_tare,
         on_bookoo_timer=bookoo_client.send_timer,
         on_mini_disconnected=lambda: bookoo_client.pause_scanning(20.0),
+        on_standby_shutdown=_on_standby_shutdown,
         exclude_disconnect_mac=lambda: bookoo_client.bound_mac,
     )
 
@@ -124,6 +136,7 @@ async def run_daemon(
                 "timer_s": round(session.timer_elapsed_sec(), 1),
                 "timer_running": session.timer_running,
                 "keepalive_when_off": session.keepalive_when_off,
+                "auto_shutdown_on_standby": session.auto_shutdown_on_standby,
                 "ble_debug": session.ble_debug,
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
@@ -153,6 +166,15 @@ async def run_daemon(
         session.ble_debug = enabled
         _update_state(state_file, {"ble_debug": enabled})
         log.info("Verbose BLE packet logging %s", "ENABLED" if enabled else "DISABLED")
+        return enabled
+
+    async def _set_auto_shutdown(enabled: bool) -> bool:
+        session.auto_shutdown_on_standby = enabled
+        _update_state(state_file, {"auto_shutdown_on_standby": enabled})
+        log.info(
+            "Auto power-off BOOKOO on Linea Mini standby: %s",
+            "ENABLED" if enabled else "DISABLED",
+        )
         return enabled
 
     async def _start_pairing() -> int:
@@ -190,6 +212,7 @@ async def run_daemon(
             resume_bookoo=bookoo_client.resume_scale,
             set_advertise_name=_set_name,
             set_keepalive_when_off=_set_keepalive,
+            set_auto_shutdown_on_standby=_set_auto_shutdown,
             set_ble_debug=_set_ble_debug,
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,

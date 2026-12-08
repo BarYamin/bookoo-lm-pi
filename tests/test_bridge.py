@@ -1283,3 +1283,71 @@ def test_ota_updater_selects_newest_created_at_over_higher_artifact_id() -> None
     latest = OtaUpdater._select_latest_artifact(artifacts)
     assert latest is not None
     assert latest["id"] == 16166959277
+
+
+@pytest.mark.asyncio
+async def test_standby_auto_shutdown_fires_only_after_stop_stream_and_grace_period() -> None:
+    from bookoo_lm_pi.bluez_gatt import LineaMiniBluezServer
+    from bookoo_lm_pi.web_server import PORTAL_HTML
+
+    assert "Auto power-off BOOKOO when Linea Mini enters standby" in PORTAL_HTML
+    assert "auto_shutdown_on_standby" in PORTAL_HTML
+
+    shutdown_count = 0
+
+    async def on_shutdown() -> None:
+        nonlocal shutdown_count
+        shutdown_count += 1
+
+    session = BridgeSession()
+    assert session.auto_shutdown_on_standby is True
+
+    server = LineaMiniBluezServer(
+        session=session,
+        on_standby_shutdown=on_shutdown,
+        unidentified_timeout_sec=0.0,
+        standby_shutdown_delay_sec=0.05,
+    )
+    server._running = True
+
+    identify = acaia.encode_frame(acaia.MSG_IDENTIFY, b"123456789012345")
+    stop_stream = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x06\x00\x00")
+
+    # 1) Bare disconnect WITHOUT LM_STOP_STREAM (e.g. RF drop / Location Training) -> must NOT shut down
+    server._handle_start_notify()
+    server._handle_write(identify)
+    server._handle_stop_notify()
+    await asyncio.sleep(0.10)
+    assert shutdown_count == 0
+
+    # 2) LM_STOP_STREAM + disconnect, then Mini reconnects within grace window -> cancelled, must NOT shut down
+    server._handle_start_notify()
+    server._handle_write(identify)
+    server._handle_write(stop_stream)
+    assert session.stop_stream_received is True
+    server._handle_stop_notify()
+    await asyncio.sleep(0.02)
+    server._handle_start_notify()
+    await asyncio.sleep(0.08)
+    assert shutdown_count == 0
+
+    # 3) LM_STOP_STREAM + disconnect and stays disconnected -> powers off BOOKOO after grace window
+    server._handle_write(identify)
+    server._handle_write(stop_stream)
+    server._handle_stop_notify()
+    await asyncio.sleep(0.10)
+    assert shutdown_count == 1
+
+    # 4) Toggle disabled -> must NOT shut down even after LM_STOP_STREAM + disconnect
+    session.auto_shutdown_on_standby = False
+    server._handle_start_notify()
+    server._handle_write(identify)
+    server._handle_write(stop_stream)
+    server._handle_stop_notify()
+    await asyncio.sleep(0.10)
+    assert shutdown_count == 1
+
+    # Clean up any pending helper tasks
+    for t in (server._info_task, server._refresh_adv_task, server._standby_shutdown_task):
+        if t and not t.done():
+            t.cancel()

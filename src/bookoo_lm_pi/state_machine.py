@@ -38,6 +38,7 @@ class BridgeSession:
         self.subscribed = False
         self.paired = False
         self.streaming_enabled = False
+        self.stop_stream_received = False
         self.lm_gateway_mode = False
         self.stream_interval_ms = 100
         self.timer_events_enabled = False
@@ -60,6 +61,7 @@ class BridgeSession:
         self._last_sample_at: float | None = None
         self._tare_hold_until = 0.0
         self.keepalive_when_off = False
+        self.auto_shutdown_on_standby = True
         self.ble_debug = False
         self._pairing_until = 0.0
 
@@ -135,6 +137,7 @@ class BridgeSession:
         self.subscribed = True
         self.paired = False
         self.streaming_enabled = False
+        self.stop_stream_received = False
         self.lm_gateway_mode = False
         self.stream_interval_ms = 100
         self.timer_events_enabled = False
@@ -146,6 +149,7 @@ class BridgeSession:
         self.subscribed = False
         self.paired = False
         self.streaming_enabled = False
+        self.stop_stream_received = False
         self.lm_gateway_mode = False
         self.stream_interval_ms = 100
         self.timer_events_enabled = False
@@ -165,6 +169,7 @@ class BridgeSession:
             if isinstance(cmd, acaia.CmdIdentify):
                 self.paired = True
                 self.streaming_enabled = False
+                self.stop_stream_received = False
                 self.lm_gateway_mode = False
                 self.stream_interval_ms = 100
                 self.timer_events_enabled = False
@@ -190,6 +195,8 @@ class BridgeSession:
 
             elif isinstance(cmd, acaia.CmdNotificationRequest):
                 self.streaming_enabled = cmd.subscribe_weight
+                if cmd.subscribe_weight:
+                    self.stop_stream_received = False
                 self.timer_events_enabled = cmd.subscribe_timer
                 self.timer_interval_ticks = max(1, min(50, cmd.timer_interval_ticks))
                 self._timer_tick_counter = 0
@@ -237,6 +244,8 @@ class BridgeSession:
                 ack_kind = (cmd.p0 & 0x07) << 5
                 if cmd.kind == acaia.LmExtendedKind.STOP_STREAM:
                     self.streaming_enabled = False
+                    self.stop_stream_received = True
+                    log.info("Linea Mini STOP_STREAM (0x26 [6, 0, 0])")
                 elif cmd.kind == acaia.LmExtendedKind.SAMPLE_RATE_CONFIG and 50 <= cmd.p2 <= 200:
                     self.stream_interval_ms = cmd.p2
                     log.info("Linea Mini set cadence: %d ms (%d Hz)", cmd.p2, int(1000 // cmd.p2))

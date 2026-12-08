@@ -28,6 +28,7 @@ DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
 APP_ROOT_PATH = "/com/bookoolm/bridge"
 ADV_PATH = "/com/bookoolm/bridge/advertisement0"
 UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC = 75.0
+STANDBY_SHUTDOWN_DELAY_SEC = 5.0
 
 
 class GattService(ServiceInterface):
@@ -430,8 +431,10 @@ class LineaMiniBluezServer:
         on_bookoo_tare: Optional[Callable[[], Awaitable[None]]] = None,
         on_bookoo_timer: Optional[Callable[[acaia.TimerAction, bool], Awaitable[None]]] = None,
         on_mini_disconnected: Optional[Callable[[], None]] = None,
+        on_standby_shutdown: Optional[Callable[[], Awaitable[None]]] = None,
         exclude_disconnect_mac: Optional[Callable[[], Optional[str]]] = None,
         unidentified_timeout_sec: float = UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC,
+        standby_shutdown_delay_sec: float = STANDBY_SHUTDOWN_DELAY_SEC,
     ) -> None:
         self._session = session
         self._advertise_name = advertise_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
@@ -439,8 +442,10 @@ class LineaMiniBluezServer:
         self._on_bookoo_tare = on_bookoo_tare
         self._on_bookoo_timer = on_bookoo_timer
         self._on_mini_disconnected = on_mini_disconnected
+        self._on_standby_shutdown = on_standby_shutdown
         self._exclude_disconnect_mac = exclude_disconnect_mac
         self._unidentified_timeout_sec = max(0.0, float(unidentified_timeout_sec))
+        self._standby_shutdown_delay_sec = max(0.0, float(standby_shutdown_delay_sec))
 
         self._bus: Optional[MessageBus] = None
         self._adapter_props = None
@@ -456,6 +461,7 @@ class LineaMiniBluezServer:
         self._stream_task: Optional[asyncio.Task] = None
         self._info_task: Optional[asyncio.Task] = None
         self._unidentified_watchdog_task: Optional[asyncio.Task] = None
+        self._standby_shutdown_task: Optional[asyncio.Task] = None
         self._readv_task: Optional[asyncio.Task] = None
         self._refresh_adv_task: Optional[asyncio.Task] = None
         self._adv_sync_task: Optional[asyncio.Task] = None
@@ -729,6 +735,7 @@ class LineaMiniBluezServer:
             self._stream_task,
             self._info_task,
             self._unidentified_watchdog_task,
+            self._standby_shutdown_task,
             self._readv_task,
             self._refresh_adv_task,
             self._adv_sync_task,
@@ -758,6 +765,9 @@ class LineaMiniBluezServer:
 
     def _handle_start_notify(self) -> None:
         log.info("BLE central subscribed to 1E4D notifications")
+        if self._standby_shutdown_task and not self._standby_shutdown_task.done():
+            self._standby_shutdown_task.cancel()
+            log.info("Cancelled pending BOOKOO standby shutdown (Linea Mini reconnected)")
         if self._refresh_adv_task and not self._refresh_adv_task.done():
             self._refresh_adv_task.cancel()
         self._session.on_mini_subscribed()
@@ -771,16 +781,44 @@ class LineaMiniBluezServer:
 
     def _handle_stop_notify(self) -> None:
         log.info("BLE central unsubscribed / disconnected — refreshing BLE advertising")
+        was_standby = self._session.paired and self._session.stop_stream_received
         if self._info_task and not self._info_task.done():
             self._info_task.cancel()
         if self._unidentified_watchdog_task and not self._unidentified_watchdog_task.done():
             self._unidentified_watchdog_task.cancel()
+        if self._standby_shutdown_task and not self._standby_shutdown_task.done():
+            self._standby_shutdown_task.cancel()
         self._session.on_mini_unsubscribed()
         if self._on_mini_disconnected:
             self._on_mini_disconnected()
+        if (
+            was_standby
+            and self._session.auto_shutdown_on_standby
+            and self._on_standby_shutdown is not None
+        ):
+            log.info(
+                "Linea Mini standby detected (LM_STOP_STREAM + disconnect) — powering off BOOKOO in %.0fs unless Mini reconnects",
+                self._standby_shutdown_delay_sec,
+            )
+            self._standby_shutdown_task = asyncio.create_task(self._standby_shutdown_delayed())
         if self._refresh_adv_task and not self._refresh_adv_task.done():
             self._refresh_adv_task.cancel()
         self._refresh_adv_task = asyncio.create_task(self._refresh_advertisement_after_disconnect())
+
+    async def _standby_shutdown_delayed(self) -> None:
+        """Waits briefly after LM_STOP_STREAM + disconnect before powering off BOOKOO."""
+        try:
+            if self._standby_shutdown_delay_sec > 0:
+                await asyncio.sleep(self._standby_shutdown_delay_sec)
+        except asyncio.CancelledError:
+            return
+        if not self._running or self._session.subscribed or not self._session.auto_shutdown_on_standby:
+            return
+        if self._on_standby_shutdown is not None:
+            try:
+                await self._on_standby_shutdown()
+            except Exception as exc:
+                log.warning("BOOKOO standby auto-shutdown failed: %s", exc)
 
     async def _unidentified_client_watchdog(self) -> None:
         """Disconnects stale BLE centrals that subscribe to 1E4D without sending IDENTIFY."""

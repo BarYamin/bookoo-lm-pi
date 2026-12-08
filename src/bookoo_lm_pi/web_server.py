@@ -55,6 +55,7 @@ class PortalCallbacks:
     stop_pairing: Callable[[], Awaitable[None]]
     clear_logs: Callable[[], None]
     set_ble_debug: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_auto_shutdown_on_standby: Optional[Callable[[bool], Awaitable[bool]]] = None
     tare_start_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     set_bookoo_beep: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
@@ -250,6 +251,10 @@ PORTAL_HTML = """<!doctype html>
       <button id="tareStartBtn" onclick="tareStartScale()" disabled>Tare + Start</button>
       <button class="danger" id="shutdownBtn" onclick="shutdownScale()" disabled>Power Off Scale</button>
     </div>
+    <label class="toggle-row">
+      <input type="checkbox" id="autoShutdownCheck" onchange="toggleAutoShutdown(this.checked)" />
+      <span>Auto power-off BOOKOO when Linea Mini enters standby</span>
+    </label>
     <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
       <div class="sub" style="margin-bottom:6px">
         Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
@@ -448,6 +453,7 @@ async function poll() {
       ? `Stop Pairing / Test (${pairRem}s)`
       : 'Pairing / Test Mode (3m)';
     document.getElementById('keepaliveCheck').checked = !!d.mini.keepalive_when_off;
+    document.getElementById('autoShutdownCheck').checked = d.mini.auto_shutdown_on_standby !== false;
     document.getElementById('bleDebugCheck').checked = !!d.mini.ble_debug;
 
     if (d.mini.connected) {
@@ -629,6 +635,15 @@ async function toggleKeepalive(enabled) {
     body: JSON.stringify({ keepalive_when_off: enabled })
   });
   toast(enabled ? '0.00g keepalive enabled (always advertise)' : 'Smart Standby enabled (advertise only with BOOKOO)');
+  poll();
+}
+
+async function toggleAutoShutdown(enabled) {
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ auto_shutdown_on_standby: enabled })
+  });
+  toast(enabled ? 'Auto power-off on Mini standby ON' : 'Auto power-off on Mini standby OFF');
   poll();
 }
 
@@ -1038,6 +1053,10 @@ class WebPortalServer:
             if "keepalive_when_off" in req:
                 enabled = bool(req.get("keepalive_when_off"))
                 resp["keepalive_when_off"] = await self._cb.set_keepalive_when_off(enabled)
+            if "auto_shutdown_on_standby" in req and self._cb.set_auto_shutdown_on_standby is not None:
+                resp["auto_shutdown_on_standby"] = await self._cb.set_auto_shutdown_on_standby(
+                    bool(req.get("auto_shutdown_on_standby"))
+                )
             if "ble_debug" in req and self._cb.set_ble_debug is not None:
                 resp["ble_debug"] = await self._cb.set_ble_debug(bool(req.get("ble_debug")))
             return self._json_ok(resp)
