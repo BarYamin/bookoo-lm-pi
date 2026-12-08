@@ -13,6 +13,8 @@ from .bookoo_protocol import BookooMeasurement
 log = logging.getLogger(__name__)
 
 FRESH_TIMEOUT_SEC = 1.5
+TARE_HOLD_TIMEOUT_SEC = 0.6
+TARE_SETTLE_THRESHOLD_G = 0.3
 
 
 @dataclass
@@ -53,6 +55,7 @@ class BridgeSession:
         self.battery_percent = 95
         self.is_stable = True
         self._last_sample_at: float | None = None
+        self._tare_hold_until = 0.0
         self.keepalive_when_off = False
         self.ble_debug = False
         self._pairing_until = 0.0
@@ -95,16 +98,26 @@ class BridgeSession:
         return (self._clock() - self._last_sample_at) <= FRESH_TIMEOUT_SEC
 
     def update_bookoo_measurement(self, m: BookooMeasurement) -> None:
+        now = self._clock()
+        self.battery_percent = max(0, min(100, m.battery_percent))
+        self._last_sample_at = now
+        if self._tare_hold_until > 0.0:
+            if abs(m.grams) <= TARE_SETTLE_THRESHOLD_G or now >= self._tare_hold_until:
+                self._tare_hold_until = 0.0
+            else:
+                self.weight_grams = 0.0
+                self.flow_gps = 0.0
+                self.is_stable = True
+                return
         self.weight_grams = m.grams
         if m.flow_gps is not None:
             self.flow_gps = m.flow_gps
-        self.battery_percent = max(0, min(100, m.battery_percent))
         self.is_stable = abs(m.flow_gps or 0.0) < 0.05
-        self._last_sample_at = self._clock()
 
     def mark_bookoo_disconnected(self) -> None:
         self.flow_gps = 0.0
         self._last_sample_at = None
+        self._tare_hold_until = 0.0
 
     def on_mini_subscribed(self) -> None:
         self.subscribed = True
@@ -114,6 +127,7 @@ class BridgeSession:
         self.stream_interval_ms = 100
         self.timer_events_enabled = False
         self._timer_tick_counter = 0
+        self._tare_hold_until = 0.0
         self._decoder.reset()
 
     def on_mini_unsubscribed(self) -> None:
@@ -124,6 +138,7 @@ class BridgeSession:
         self.stream_interval_ms = 100
         self.timer_events_enabled = False
         self._timer_tick_counter = 0
+        self._tare_hold_until = 0.0
         self._decoder.reset()
 
     def unsolicited_info_if_needed(self) -> bytes | None:
@@ -182,7 +197,9 @@ class BridgeSession:
             elif isinstance(cmd, acaia.CmdTare):
                 log.info("Relay: Linea Mini TARE -> BOOKOO")
                 self.weight_grams = 0.0
+                self.flow_gps = 0.0
                 self.is_stable = True
+                self._tare_hold_until = self._clock() + TARE_HOLD_TIMEOUT_SEC
                 actions.send_bookoo_tare = True
                 actions.notify_frames.append(acaia.build_ack(0x80))
                 if self.is_weight_fresh() or self.should_emit_zero_keepalive():

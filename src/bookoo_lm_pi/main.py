@@ -167,13 +167,16 @@ async def run_daemon(
         info = await ota.check_github_latest()
         return info.to_dict()
 
+    async def _portal_tare() -> bool:
+        return await bookoo_client.send_tare(force=True)
+
     web_server = WebPortalServer(
         callbacks=PortalCallbacks(
             get_status=_get_status,
             scan_bookoo=bookoo_client.scan_nearby,
             bind_bookoo=bookoo_client.bind_scale,
             forget_bookoo=bookoo_client.forget_scale,
-            tare_bookoo=bookoo_client.send_tare,
+            tare_bookoo=_portal_tare,
             set_advertise_name=_set_name,
             set_keepalive_when_off=_set_keepalive,
             set_ble_debug=_set_ble_debug,

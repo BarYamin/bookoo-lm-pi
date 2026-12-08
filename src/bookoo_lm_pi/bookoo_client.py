@@ -22,6 +22,7 @@ log = logging.getLogger(__name__)
 SCAN_WINDOW_SEC = 3.0
 SCAN_PAUSE_SEC = 2.0
 RECONNECT_DELAY_SEC = 1.5
+TARE_DEBOUNCE_SEC = 0.5
 
 
 def is_bookoo_advertisement(
@@ -78,6 +79,7 @@ class BookooBleClient:
         self._writer_task: Optional[asyncio.Task] = None
         self._last_scale_timer_ms: Optional[int] = None
         self._scale_timer_advanced_at: float = 0.0
+        self._last_tare_tx_at: float = 0.0
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -108,8 +110,17 @@ class BookooBleClient:
         await self._disconnect_quietly()
         self._session.mark_bookoo_disconnected()
 
-    async def send_tare(self) -> bool:
-        return self._enqueue("TARE", bookoo.cmd_tare(), 0.0)
+    async def send_tare(self, force: bool = False, now: Optional[float] = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        if not force and self._last_tare_tx_at > 0.0:
+            elapsed = ts - self._last_tare_tx_at
+            if 0.0 <= elapsed < TARE_DEBOUNCE_SEC:
+                log.debug("Debouncing duplicate BOOKOO TARE (%.0fms since last)", elapsed * 1000.0)
+                return True
+        queued = self._enqueue("TARE", bookoo.cmd_tare(), 0.0)
+        if queued:
+            self._last_tare_tx_at = ts
+        return queued
 
     async def scan_nearby(self, timeout: float = 5.0) -> list[dict[str, object]]:
         """On-demand discovery scan for the Web Portal."""
@@ -291,6 +302,7 @@ class BookooBleClient:
             log.info("BOOKOO disconnected (%s, rx=%d frames)", device.address, rx_frames)
             self._last_scale_timer_ms = None
             self._scale_timer_advanced_at = 0.0
+            self._last_tare_tx_at = 0.0
             self._session.mark_bookoo_disconnected()
             disconnected.set()
 
@@ -304,6 +316,7 @@ class BookooBleClient:
         self._parser.reset()
         self._last_scale_timer_ms = None
         self._scale_timer_advanced_at = 0.0
+        self._last_tare_tx_at = 0.0
         log.info("Connecting to BOOKOO '%s' (%s)...", device.name or "BOOKOO", device.address)
         async with BleakClient(
             device,

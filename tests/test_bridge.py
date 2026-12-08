@@ -902,3 +902,95 @@ def test_portal_html_offloads_dhms_uptime_and_tracks_client_subscribed() -> None
     k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"connected": False, "client_subscribed": False}})
     k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"connected": False, "client_subscribed": True}})
     assert k1 != k2
+
+
+def test_post_tare_zero_hold_suppresses_stale_cup_weight_and_releases_on_zero() -> None:
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"123456789012345"))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EVENT, bytes([5, 0, 1, 1, 2])))
+
+    # Cup sits on BOOKOO Mini (297.0 g)
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(297.0, 0, 61, 0.0))
+    assert session.next_stream_frames() == [acaia.build_weight_event(297.0, stable=True)]
+
+    # Linea Mini sends TARE at t=100.0
+    tare_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+    assert tare_act.send_bookoo_tare is True
+    assert acaia.build_weight_event(0.0, stable=True) in tare_act.notify_frames
+
+    # Stale pre-tare frames while real BOOKOO Mini settles (~410 ms) must not leak back
+    now[0] = 100.10
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(297.0, 100, 60, 0.0))
+    assert session.weight_grams == 0.0
+    assert session.battery_percent == 60
+    assert session.is_weight_fresh() is True
+    assert session.next_stream_frames() == [acaia.build_weight_event(0.0, stable=True)]
+
+    now[0] = 100.35
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(296.8, 350, 60, -0.4))
+    assert session.weight_grams == 0.0
+    assert session.flow_gps == 0.0
+    assert session.next_stream_frames() == [acaia.build_weight_event(0.0, stable=True)]
+
+    # BOOKOO settles to ~0.0 g at +420 ms -> hold releases immediately
+    now[0] = 100.42
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.1, 420, 60, 0.0))
+    assert session.weight_grams == 0.1
+
+    # Next espresso drip streams immediately with zero suppression
+    now[0] = 100.47
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.8, 470, 60, 1.4))
+    assert session.weight_grams == 0.8
+    assert session.next_stream_frames() == [acaia.build_weight_event(0.8, stable=False)]
+
+    # Hold also expires cleanly after 600 ms even if weight never drops to <= 0.3 g
+    now[0] = 200.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(250.0, 0, 60, 0.0))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+
+    now[0] = 200.50
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(250.0, 500, 60, 0.0))
+    assert session.weight_grams == 0.0
+
+    now[0] = 200.65
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(250.0, 650, 60, 0.0))
+    assert session.weight_grams == 250.0
+
+
+@pytest.mark.asyncio
+async def test_bookoo_client_debounces_duplicate_tare_and_allows_forced_tare() -> None:
+    from types import SimpleNamespace
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    session = BridgeSession()
+    client = BookooBleClient(session=session)
+    client._client = SimpleNamespace(is_connected=True)  # type: ignore[assignment]
+
+    def drain_labels() -> list[str]:
+        out: list[str] = []
+        while not client._cmd_queue.empty():
+            label, _, _ = client._cmd_queue.get_nowait()
+            out.append(label)
+        return out
+
+    # Initial Linea Mini TARE relays normally
+    assert await client.send_tare(now=10.0) is True
+    assert drain_labels() == ["TARE"]
+
+    # Duplicate Linea Mini retry 200 ms later is debounced
+    assert await client.send_tare(now=10.2) is True
+    assert drain_labels() == []
+
+    # Manual portal TARE (force=True) bypasses debounce immediately
+    assert await client.send_tare(force=True, now=10.25) is True
+    assert drain_labels() == ["TARE"]
+
+    # Subsequent non-forced retry 250 ms after forced tare is still debounced
+    assert await client.send_tare(now=10.5) is True
+    assert drain_labels() == []
+
+    # After >= 500 ms settle window, next TARE relays again
+    assert await client.send_tare(now=10.8) is True
+    assert drain_labels() == ["TARE"]
