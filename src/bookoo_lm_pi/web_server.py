@@ -24,7 +24,7 @@ OTA_READ_TIMEOUT_SEC = 30.0
 class LogRingBuffer(logging.Handler):
     """Captures recent log lines in memory for the Web Portal live log panel."""
 
-    def __init__(self, capacity: int = 120) -> None:
+    def __init__(self, capacity: int = 400) -> None:
         super().__init__()
         self._lines: deque[str] = deque(maxlen=capacity)
         self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))

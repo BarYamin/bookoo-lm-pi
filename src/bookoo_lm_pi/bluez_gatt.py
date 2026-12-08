@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from typing import Awaitable, Callable, Optional
 
 from dbus_fast import BusType, Variant
@@ -29,6 +30,8 @@ APP_ROOT_PATH = "/com/bookoolm/bridge"
 ADV_PATH = "/com/bookoolm/bridge/advertisement0"
 UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC = 75.0
 STANDBY_SHUTDOWN_DELAY_SEC = 5.0
+PRIORITY_TX_HOLD_SEC = 0.12
+PRIORITY_FRAME_GAP_SEC = 0.035
 
 
 class GattService(ServiceInterface):
@@ -459,6 +462,9 @@ class LineaMiniBluezServer:
         self._running = False
         self._adv_lock = asyncio.Lock()
         self._stream_task: Optional[asyncio.Task] = None
+        self._priority_tx_task: Optional[asyncio.Task] = None
+        self._priority_tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+        self._priority_tx_until: float = 0.0
         self._info_task: Optional[asyncio.Task] = None
         self._unidentified_watchdog_task: Optional[asyncio.Task] = None
         self._standby_shutdown_task: Optional[asyncio.Task] = None
@@ -564,6 +570,7 @@ class LineaMiniBluezServer:
             )
 
         self._stream_task = asyncio.create_task(self._stream_loop(), name="lm-weight-stream")
+        self._priority_tx_task = asyncio.create_task(self._priority_tx_loop(), name="lm-priority-tx")
         self._adv_sync_task = asyncio.create_task(self._adv_sync_loop(), name="lm-adv-sync")
 
     def _adapter_index(self) -> str:
@@ -733,6 +740,7 @@ class LineaMiniBluezServer:
         self._running = False
         for task in (
             self._stream_task,
+            self._priority_tx_task,
             self._info_task,
             self._unidentified_watchdog_task,
             self._standby_shutdown_task,
@@ -789,6 +797,12 @@ class LineaMiniBluezServer:
         if self._standby_shutdown_task and not self._standby_shutdown_task.done():
             self._standby_shutdown_task.cancel()
         self._session.on_mini_unsubscribed()
+        self._priority_tx_until = 0.0
+        while not self._priority_tx_queue.empty():
+            try:
+                self._priority_tx_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         if self._on_mini_disconnected:
             self._on_mini_disconnected()
         if (
@@ -914,19 +928,58 @@ class LineaMiniBluezServer:
         await asyncio.sleep(0.15)
         frame = self._session.unsolicited_info_if_needed()
         if frame and self._notify_char:
+            self._priority_tx_until = max(self._priority_tx_until, time.monotonic() + PRIORITY_TX_HOLD_SEC)
             if self._session.ble_debug:
                 log.info("BLE TX 1E4D INFO [%dB]: %s", len(frame), frame.hex(" ").upper())
             self._notify_char.send_notification(frame)
+
+    def _enqueue_priority_frames(self, frames: list[bytes]) -> None:
+        if not frames or self._notify_char is None:
+            return
+        now = time.monotonic()
+        hold = PRIORITY_TX_HOLD_SEC + PRIORITY_FRAME_GAP_SEC * max(0, len(frames) - 1)
+        self._priority_tx_until = max(self._priority_tx_until, now + hold)
+        if self._priority_tx_task is None or self._priority_tx_task.done():
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                for frame in frames:
+                    if self._session.ble_debug:
+                        log.info("BLE TX 1E4D [%dB]: %s", len(frame), frame.hex(" ").upper())
+                    self._notify_char.send_notification(frame)
+                return
+            if self._running:
+                self._priority_tx_task = asyncio.create_task(self._priority_tx_loop(), name="lm-priority-tx")
+        for frame in frames:
+            if self._priority_tx_queue.full():
+                try:
+                    self._priority_tx_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            self._priority_tx_queue.put_nowait(frame)
+
+    async def _priority_tx_loop(self) -> None:
+        """Emits priority 1E4D responses (STATUS, ACK, post-tare 0.00g) paced so BlueZ never coalesces them."""
+        while self._running:
+            frame = await self._priority_tx_queue.get()
+            if not self._session.subscribed or self._notify_char is None:
+                continue
+            self._priority_tx_until = max(
+                self._priority_tx_until,
+                time.monotonic() + PRIORITY_TX_HOLD_SEC,
+            )
+            if self._session.ble_debug:
+                log.info("BLE TX 1E4D [%dB]: %s", len(frame), frame.hex(" ").upper())
+            self._notify_char.send_notification(frame)
+            if not self._priority_tx_queue.empty():
+                await asyncio.sleep(PRIORITY_FRAME_GAP_SEC)
 
     def _handle_write(self, payload: bytes) -> None:
         actions = self._session.on_mini_write(payload)
         if self._session.paired and self._unidentified_watchdog_task and not self._unidentified_watchdog_task.done():
             self._unidentified_watchdog_task.cancel()
-        if self._notify_char:
-            for frame in actions.notify_frames:
-                if self._session.ble_debug:
-                    log.info("BLE TX 1E4D [%dB]: %s", len(frame), frame.hex(" ").upper())
-                self._notify_char.send_notification(frame)
+        if actions.notify_frames:
+            self._enqueue_priority_frames(actions.notify_frames)
         if actions.send_bookoo_tare and self._on_bookoo_tare:
             asyncio.create_task(self._on_bookoo_tare())
         if actions.send_bookoo_timer is not None and self._on_bookoo_timer:
@@ -934,9 +987,13 @@ class LineaMiniBluezServer:
                 self._on_bookoo_timer(actions.send_bookoo_timer, actions.reset_before_start)
             )
 
+    def _should_yield_stream_to_priority(self, now: Optional[float] = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        return ts < self._priority_tx_until or not self._priority_tx_queue.empty()
+
     async def _stream_loop(self) -> None:
         while self._running:
-            if self._notify_char:
+            if self._notify_char and not self._should_yield_stream_to_priority():
                 for frame in self._session.next_stream_frames():
                     self._notify_char.send_notification(frame)
             await asyncio.sleep(self._session.stream_interval_ms / 1000.0)

@@ -762,25 +762,25 @@ async def test_bookoo_client_stops_ticking_timer_before_reset_and_start() -> Non
         return out
 
     # Normal stopped timer (30000 -> 30000): zero STOP overhead, only RESET -> START
-    client._observe_scale_timer(30000)
-    client._observe_scale_timer(30000)
-    await client.send_timer(acaia.TimerAction.START, reset_before_start=True)
+    client._observe_scale_timer(30000, now=10.0)
+    client._observe_scale_timer(30000, now=10.1)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True, now=10.2)
     assert drain_labels() == ["TIMER_RESET", "TIMER_START"]
 
     # Actively ticking timer (1000 -> 1100): must STOP before RESET -> START
-    client._observe_scale_timer(1000)
-    client._observe_scale_timer(1100)
-    await client.send_timer(acaia.TimerAction.START, reset_before_start=True)
+    client._observe_scale_timer(1000, now=20.0)
+    client._observe_scale_timer(1100, now=20.1)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True, now=20.2)
     assert drain_labels() == ["TIMER_STOP", "TIMER_RESET", "TIMER_START"]
 
     # Actively ticking timer on RESET: must STOP before RESET
-    client._observe_scale_timer(2000)
-    client._observe_scale_timer(2100)
-    await client.send_timer(acaia.TimerAction.RESET)
+    client._observe_scale_timer(2000, now=21.0)
+    client._observe_scale_timer(2100, now=21.1)
+    await client.send_timer(acaia.TimerAction.RESET, now=21.2)
     assert drain_labels() == ["TIMER_STOP", "TIMER_RESET"]
 
     # Stopped timer on RESET: only RESET
-    await client.send_timer(acaia.TimerAction.RESET)
+    await client.send_timer(acaia.TimerAction.RESET, now=22.0)
     assert drain_labels() == ["TIMER_RESET"]
 
 
@@ -1351,3 +1351,73 @@ async def test_standby_auto_shutdown_fires_only_after_stop_stream_and_grace_peri
     for t in (server._info_task, server._refresh_adv_task, server._standby_shutdown_task):
         if t and not t.done():
             t.cancel()
+
+
+@pytest.mark.asyncio
+async def test_bookoo_client_debounces_timer_start_and_protects_tare_settle() -> None:
+    from types import SimpleNamespace
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    session = BridgeSession()
+    client = BookooBleClient(session=session)
+    client._client = SimpleNamespace(is_connected=True)  # type: ignore[assignment]
+
+    def drain_items() -> list[tuple[str, bytes, float]]:
+        out: list[tuple[str, bytes, float]] = []
+        while not client._cmd_queue.empty():
+            out.append(client._cmd_queue.get_nowait())
+        return out
+
+    # TARE at t=50.0 followed 50ms later by TIMER_START -> TIMER_RESET waits ~0.40s for tare settle
+    assert await client.send_tare(now=50.0) is True
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True, now=50.05)
+    items = drain_items()
+    assert [label for label, _, _ in items] == ["TARE", "TIMER_RESET", "TIMER_START"]
+    assert items[1][2] == pytest.approx(0.40, abs=0.02)
+
+    # Duplicate TIMER_START retries within 2.0s are debounced (no write storm!)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True, now=50.85)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True, now=51.65)
+    assert drain_items() == []
+
+    # TIMER_STOP resets debounce so a subsequent new shot can start immediately
+    await client.send_timer(acaia.TimerAction.STOP, now=51.8)
+    await client.send_timer(acaia.TimerAction.START, reset_before_start=True, now=51.9)
+    assert [label for label, _, _ in drain_items()] == ["TIMER_STOP", "TIMER_RESET", "TIMER_START"]
+
+
+@pytest.mark.asyncio
+async def test_priority_tx_queue_paces_tare_ack_and_yields_weight_stream() -> None:
+    import time as _time
+    from bookoo_lm_pi.bluez_gatt import LineaMiniBluezServer
+
+    sent: list[tuple[float, bytes]] = []
+
+    class FakeNotifyChar:
+        def send_notification(self, data: bytes) -> None:
+            sent.append((_time.monotonic(), data))
+
+    session = BridgeSession()
+    session.keepalive_when_off = True
+    server = LineaMiniBluezServer(session=session, unidentified_timeout_sec=0.0)
+    server._running = True
+    server._notify_char = FakeNotifyChar()  # type: ignore[assignment]
+    server._handle_start_notify()
+    server._priority_tx_task = asyncio.create_task(server._priority_tx_loop())
+
+    try:
+        # TARE produces 2 priority frames: ACK(0x80) then WEIGHT(0.0g)
+        server._handle_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+        assert server._should_yield_stream_to_priority() is True
+
+        await asyncio.sleep(0.09)
+        assert len(sent) == 2
+        assert sent[0][1] == acaia.build_ack(0x80)
+        assert sent[1][1] == acaia.build_weight_event(0.0, stable=True)
+        # Frames must be paced (~35 ms apart) instead of colliding at 0 ms on BlueZ D-Bus
+        assert (sent[1][0] - sent[0][0]) >= 0.025
+    finally:
+        server._running = False
+        for t in (server._info_task, server._priority_tx_task):
+            if t and not t.done():
+                t.cancel()

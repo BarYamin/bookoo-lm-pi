@@ -309,7 +309,7 @@ def cli() -> None:
     )
     args = parser.parse_args()
 
-    log_buffer = LogRingBuffer(capacity=120)
+    log_buffer = LogRingBuffer(capacity=400)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
