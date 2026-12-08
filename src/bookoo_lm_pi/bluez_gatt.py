@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 
 BLUEZ_SERVICE = "org.bluez"
 ADAPTER_IFACE = "org.bluez.Adapter1"
+DEVICE_IFACE = "org.bluez.Device1"
 GATT_MANAGER_IFACE = "org.bluez.GattManager1"
 LE_ADV_MANAGER_IFACE = "org.bluez.LEAdvertisingManager1"
 GATT_SERVICE_IFACE = "org.bluez.GattService1"
@@ -26,6 +27,7 @@ DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
 
 APP_ROOT_PATH = "/com/bookoolm/bridge"
 ADV_PATH = "/com/bookoolm/bridge/advertisement0"
+UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC = 75.0
 
 
 class GattService(ServiceInterface):
@@ -428,6 +430,8 @@ class LineaMiniBluezServer:
         on_bookoo_tare: Optional[Callable[[], Awaitable[None]]] = None,
         on_bookoo_timer: Optional[Callable[[acaia.TimerAction, bool], Awaitable[None]]] = None,
         on_mini_disconnected: Optional[Callable[[], None]] = None,
+        exclude_disconnect_mac: Optional[Callable[[], Optional[str]]] = None,
+        unidentified_timeout_sec: float = UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC,
     ) -> None:
         self._session = session
         self._advertise_name = advertise_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
@@ -435,6 +439,8 @@ class LineaMiniBluezServer:
         self._on_bookoo_tare = on_bookoo_tare
         self._on_bookoo_timer = on_bookoo_timer
         self._on_mini_disconnected = on_mini_disconnected
+        self._exclude_disconnect_mac = exclude_disconnect_mac
+        self._unidentified_timeout_sec = max(0.0, float(unidentified_timeout_sec))
 
         self._bus: Optional[MessageBus] = None
         self._adapter_props = None
@@ -449,6 +455,7 @@ class LineaMiniBluezServer:
         self._adv_lock = asyncio.Lock()
         self._stream_task: Optional[asyncio.Task] = None
         self._info_task: Optional[asyncio.Task] = None
+        self._unidentified_watchdog_task: Optional[asyncio.Task] = None
         self._readv_task: Optional[asyncio.Task] = None
         self._refresh_adv_task: Optional[asyncio.Task] = None
         self._adv_sync_task: Optional[asyncio.Task] = None
@@ -721,6 +728,7 @@ class LineaMiniBluezServer:
         for task in (
             self._stream_task,
             self._info_task,
+            self._unidentified_watchdog_task,
             self._readv_task,
             self._refresh_adv_task,
             self._adv_sync_task,
@@ -749,24 +757,103 @@ class LineaMiniBluezServer:
         log.info("Stopped Linea Mini GATT server")
 
     def _handle_start_notify(self) -> None:
-        log.info("Linea Mini subscribed to 1E4D notifications")
+        log.info("BLE central subscribed to 1E4D notifications")
         if self._refresh_adv_task and not self._refresh_adv_task.done():
             self._refresh_adv_task.cancel()
         self._session.on_mini_subscribed()
         if self._info_task and not self._info_task.done():
             self._info_task.cancel()
         self._info_task = asyncio.create_task(self._send_unsolicited_info_delayed())
+        if self._unidentified_watchdog_task and not self._unidentified_watchdog_task.done():
+            self._unidentified_watchdog_task.cancel()
+        if self._unidentified_timeout_sec > 0:
+            self._unidentified_watchdog_task = asyncio.create_task(self._unidentified_client_watchdog())
 
     def _handle_stop_notify(self) -> None:
-        log.info("Linea Mini unsubscribed / disconnected — refreshing BLE advertising")
+        log.info("BLE central unsubscribed / disconnected — refreshing BLE advertising")
         if self._info_task and not self._info_task.done():
             self._info_task.cancel()
+        if self._unidentified_watchdog_task and not self._unidentified_watchdog_task.done():
+            self._unidentified_watchdog_task.cancel()
         self._session.on_mini_unsubscribed()
         if self._on_mini_disconnected:
             self._on_mini_disconnected()
         if self._refresh_adv_task and not self._refresh_adv_task.done():
             self._refresh_adv_task.cancel()
         self._refresh_adv_task = asyncio.create_task(self._refresh_advertisement_after_disconnect())
+
+    async def _unidentified_client_watchdog(self) -> None:
+        """Disconnects stale BLE centrals that subscribe to 1E4D without sending IDENTIFY."""
+        try:
+            await asyncio.sleep(self._unidentified_timeout_sec)
+        except asyncio.CancelledError:
+            return
+        if not self._running or not self._session.subscribed or self._session.paired:
+            return
+        disconnected = await self._disconnect_stale_centrals()
+        if disconnected:
+            log.warning(
+                "Unidentified BLE client held 1E4D for %ds without IDENTIFY — disconnected stale central(s): %s",
+                int(self._unidentified_timeout_sec),
+                ", ".join(disconnected),
+            )
+        else:
+            log.warning(
+                "Unidentified BLE client held 1E4D for %ds without IDENTIFY (no BlueZ peer connected) — resetting session & advertising",
+                int(self._unidentified_timeout_sec),
+            )
+            if self._notify_char is not None:
+                self._notify_char.stop_notify()
+            else:
+                self._handle_stop_notify()
+
+    async def _disconnect_stale_centrals(self) -> list[str]:
+        """Disconnects connected BlueZ Device1 peers on our adapter except the BOOKOO scale."""
+        if self._bus is None:
+            return []
+        excluded: Optional[str] = None
+        if self._exclude_disconnect_mac is not None:
+            raw = self._exclude_disconnect_mac()
+            excluded = raw.strip().upper() if raw else None
+
+        disconnected: list[str] = []
+        prefix = f"{self._adapter_path}/dev_"
+        try:
+            root_intro = await self._bus.introspect(BLUEZ_SERVICE, "/")
+            root_obj = self._bus.get_proxy_object(BLUEZ_SERVICE, "/", root_intro)
+            om = root_obj.get_interface(DBUS_OM_IFACE)
+            managed = await om.call_get_managed_objects()
+        except Exception as exc:
+            log.warning("Could not enumerate BlueZ devices for stale-client cleanup: %s", exc)
+            return disconnected
+
+        for obj_path, ifaces in managed.items():
+            if not str(obj_path).startswith(prefix):
+                continue
+            dev_props = ifaces.get(DEVICE_IFACE)
+            if not dev_props:
+                continue
+            connected_var = dev_props.get("Connected")
+            connected = bool(connected_var.value if hasattr(connected_var, "value") else connected_var)
+            if not connected:
+                continue
+            addr_var = dev_props.get("Address")
+            addr = str(addr_var.value if hasattr(addr_var, "value") else (addr_var or "")).strip().upper()
+            name_var = dev_props.get("Name") or dev_props.get("Alias")
+            name = str(name_var.value if hasattr(name_var, "value") else (name_var or "")).strip()
+            if excluded and addr == excluded:
+                continue
+            if name.upper().startswith("BOOKOO"):
+                continue
+            try:
+                dev_intro = await self._bus.introspect(BLUEZ_SERVICE, obj_path)
+                dev_obj = self._bus.get_proxy_object(BLUEZ_SERVICE, obj_path, dev_intro)
+                dev_iface = dev_obj.get_interface(DEVICE_IFACE)
+                await dev_iface.call_disconnect()
+                disconnected.append(f"{addr} ({name})" if name else (addr or str(obj_path)))
+            except Exception as exc:
+                log.warning("Failed to disconnect stale central %s: %s", addr or obj_path, exc)
+        return disconnected
 
     async def _refresh_advertisement_after_disconnect(self) -> None:
         """Forces BlueZ/CYW43436 to re-enable HCI LE advertising right after a central disconnects."""
@@ -795,6 +882,8 @@ class LineaMiniBluezServer:
 
     def _handle_write(self, payload: bytes) -> None:
         actions = self._session.on_mini_write(payload)
+        if self._session.paired and self._unidentified_watchdog_task and not self._unidentified_watchdog_task.done():
+            self._unidentified_watchdog_task.cancel()
         if self._notify_char:
             for frame in actions.notify_frames:
                 if self._session.ble_debug:

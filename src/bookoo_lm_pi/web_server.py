@@ -266,6 +266,8 @@ PORTAL_HTML = """<!doctype html>
 let nameDirty = false;
 let pairingActive = false;
 let lastLogText = '';
+let bridgeVersion = null;
+let uptimeAnchorMs = null;
 const advInput = document.getElementById('advName');
 advInput.addEventListener('input', () => { nameDirty = true; });
 
@@ -284,11 +286,43 @@ function fmtTimer(sec) {
   return `${m}:${s}.${t % 10}`;
 }
 
+function fmtUptime(totalSec) {
+  const s = Math.max(0, Math.floor(totalSec || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  if (d > 0) return `${d}d ${pad(h)}h ${pad(m)}m ${pad(r)}s`;
+  if (h > 0) return `${h}h ${pad(m)}m ${pad(r)}s`;
+  if (m > 0) return `${m}m ${pad(r)}s`;
+  return `${r}s`;
+}
+
+function renderUptime() {
+  if (bridgeVersion === null || uptimeAnchorMs === null) return;
+  const sec = Math.max(0, Math.floor((performance.now() - uptimeAnchorMs) / 1000));
+  document.getElementById('ver').textContent = `v${bridgeVersion} · up ${fmtUptime(sec)}`;
+}
+
+function syncUptime(version, uptimeSec) {
+  const verChanged = bridgeVersion !== version;
+  bridgeVersion = version;
+  const expectedAnchor = performance.now() - Math.max(0, Number(uptimeSec) || 0) * 1000;
+  const anchorChanged = uptimeAnchorMs === null || Math.abs(expectedAnchor - uptimeAnchorMs) > 2500;
+  if (anchorChanged) {
+    uptimeAnchorMs = expectedAnchor;
+  }
+  if (verChanged || anchorChanged) {
+    renderUptime();
+  }
+}
+
 async function poll() {
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
     const d = await r.json();
-    document.getElementById('ver').textContent = `v${d.version} · up ${d.uptime_s}s`;
+    syncUptime(d.version, d.uptime_s);
 
     const wEl = document.getElementById('weight');
     if (d.bookoo.connected && d.bookoo.fresh) {
@@ -311,7 +345,7 @@ async function poll() {
       : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'Auto-listening for first BOOKOO scale...');
 
     const lmDot = document.getElementById('lmDot');
-    lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : (d.mini.advertising ? 'wait' : ''));
+    lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : ((d.mini.advertising || d.mini.client_subscribed) ? 'wait' : ''));
     document.getElementById('lmTitle').textContent = `Linea Mini (${d.mini.advertise_name})`;
     const pairRem = d.mini.pairing_remaining_s || 0;
     pairingActive = pairRem > 0;
@@ -325,6 +359,8 @@ async function poll() {
       const srcTag = d.bookoo.connected && d.bookoo.fresh ? '' : ' · 0.00g Keepalive';
       document.getElementById('lmSub').textContent =
         `Connected${d.mini.lm_bbw ? ' · LM BBW' : ''}${srcTag}${d.mini.streaming ? ` · ${d.mini.stream_hz} Hz` : ''}`;
+    } else if (d.mini.client_subscribed) {
+      document.getElementById('lmSub').textContent = 'Client subscribed (awaiting IDENTIFY...)';
     } else if (d.mini.advertising) {
       document.getElementById('lmSub').textContent = pairingActive
         ? `Advertising ${d.mini.advertise_name} (Pairing/Test ${pairRem}s)`
@@ -582,6 +618,7 @@ async function clearLogs() {
 
 poll();
 setInterval(poll, 600);
+setInterval(renderUptime, 1000);
 </script>
 </body>
 </html>
@@ -815,11 +852,12 @@ class WebPortalServer:
 
         return self._json_err("404 Not Found", f"Unknown endpoint {method} {path}")
 
-    def _build_event_snapshot(self) -> dict[str, Any]:
+    def _build_event_snapshot(self, now: Optional[float] = None, include_uptime: bool = True) -> dict[str, Any]:
         raw = dict(self._cb.get_status())
         raw.pop("logs", None)
         raw["version"] = __version__
-        raw["uptime_s"] = int(time.monotonic() - self._started_at)
+        if include_uptime:
+            raw["uptime_s"] = int((time.monotonic() if now is None else now) - self._started_at)
         return raw
 
     @staticmethod
@@ -836,6 +874,7 @@ class WebPortalServer:
             bookoo.get("bound_name"),
             bool(mini.get("advertising")),
             bool(mini.get("connected")),
+            bool(mini.get("client_subscribed")),
             bool(mini.get("lm_bbw")),
             bool(mini.get("streaming")),
             int(mini.get("stream_hz", 10)),
@@ -876,11 +915,12 @@ class WebPortalServer:
 
             while not self._stopping and not writer.is_closing():
                 now = time.monotonic()
-                snap = self._build_event_snapshot()
+                snap = self._build_event_snapshot(include_uptime=False)
                 key = self._event_change_key(snap)
                 timer_running = bool((snap.get("mini") or {}).get("timer_running"))
 
                 if last_key is None or key != last_key or timer_running or (now - last_data_sent) >= 60.0:
+                    snap["uptime_s"] = int(now - self._started_at)
                     frame = f"event: status\ndata: {json.dumps(snap, separators=(',', ':'))}\n\n".encode("utf-8")
                     writer.write(frame)
                     await writer.drain()

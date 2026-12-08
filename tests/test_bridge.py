@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from bookoo_lm_pi import acaia_protocol as acaia
@@ -780,3 +782,123 @@ async def test_bookoo_client_stops_ticking_timer_before_reset_and_start() -> Non
     # Stopped timer on RESET: only RESET
     await client.send_timer(acaia.TimerAction.RESET)
     assert drain_labels() == ["TIMER_RESET"]
+
+
+@pytest.mark.asyncio
+async def test_unidentified_client_watchdog_disconnects_stale_central_and_keeps_bookoo() -> None:
+    from bookoo_lm_pi.bluez_gatt import DBUS_OM_IFACE, DEVICE_IFACE, LineaMiniBluezServer
+
+    disconnected_paths: list[str] = []
+
+    class FakeDevice:
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        async def call_disconnect(self) -> None:
+            disconnected_paths.append(self._path)
+
+    class FakeObjectManager:
+        async def call_get_managed_objects(self) -> dict:
+            return {
+                "/org/bluez/hci0/dev_48_01_C5_87_37_F6": {
+                    DEVICE_IFACE: {
+                        "Connected": True,
+                        "Address": "48:01:C5:87:37:F6",
+                        "Name": "BOOKOO_SC 8737F6",
+                    }
+                },
+                "/org/bluez/hci0/dev_63_56_9A_D8_5D_AD": {
+                    DEVICE_IFACE: {
+                        "Connected": True,
+                        "Address": "63:56:9A:D8:5D:AD",
+                        "Name": "LMZ-BOOKOO",
+                    }
+                },
+                "/org/bluez/hci0/dev_AC_67_B2_D8_7E_9E": {
+                    DEVICE_IFACE: {
+                        "Connected": False,
+                        "Address": "AC:67:B2:D8:7E:9E",
+                        "Name": "LINEA_LM026885",
+                    }
+                },
+            }
+
+    class FakeProxy:
+        def __init__(self, path: str) -> None:
+            self._path = path
+
+        def get_interface(self, iface: str):
+            if iface == DBUS_OM_IFACE:
+                return FakeObjectManager()
+            if iface == DEVICE_IFACE:
+                return FakeDevice(self._path)
+            raise KeyError(iface)
+
+    class FakeBus:
+        async def introspect(self, service: str, path: str) -> str:
+            return ""
+
+        def get_proxy_object(self, service: str, path: str, introspection: str) -> FakeProxy:
+            return FakeProxy(path)
+
+    session = BridgeSession()
+    server = LineaMiniBluezServer(
+        session=session,
+        exclude_disconnect_mac=lambda: "48:01:C5:87:37:F6",
+        unidentified_timeout_sec=0.05,
+    )
+    server._running = True
+    server._bus = FakeBus()  # type: ignore[assignment]
+
+    server._handle_start_notify()
+    assert session.subscribed is True
+    assert session.paired is False
+
+    await asyncio.sleep(0.12)
+    assert disconnected_paths == ["/org/bluez/hci0/dev_63_56_9A_D8_5D_AD"]
+
+    # Clean up background tasks
+    if server._info_task and not server._info_task.done():
+        server._info_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_unidentified_client_watchdog_cancelled_by_identify() -> None:
+    from bookoo_lm_pi.bluez_gatt import LineaMiniBluezServer
+
+    called = False
+
+    async def fail_disconnect() -> list[str]:
+        nonlocal called
+        called = True
+        return ["SHOULD_NOT_HAPPEN"]
+
+    session = BridgeSession()
+    server = LineaMiniBluezServer(session=session, unidentified_timeout_sec=0.05)
+    server._running = True
+    server._disconnect_stale_centrals = fail_disconnect  # type: ignore[method-assign]
+
+    server._handle_start_notify()
+    # Send real Linea Mini IDENTIFY frame
+    identify_frame = bytes.fromhex("EF DD 0B 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 2D 68 3B")
+    server._handle_write(identify_frame)
+    assert session.paired is True
+
+    await asyncio.sleep(0.12)
+    assert called is False
+
+    if server._info_task and not server._info_task.done():
+        server._info_task.cancel()
+
+
+def test_portal_html_offloads_dhms_uptime_and_tracks_client_subscribed() -> None:
+    from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
+
+    assert "function fmtUptime(totalSec)" in PORTAL_HTML
+    assert "syncUptime(d.version, d.uptime_s);" in PORTAL_HTML
+    assert "setInterval(renderUptime, 1000);" in PORTAL_HTML
+    assert "Client subscribed (awaiting IDENTIFY...)" in PORTAL_HTML
+
+    k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"connected": False, "client_subscribed": False}})
+    k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"connected": False, "client_subscribed": True}})
+    assert k1 != k2

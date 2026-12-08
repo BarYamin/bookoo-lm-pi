@@ -93,6 +93,7 @@ async def run_daemon(
         on_bookoo_tare=_relay_tare,
         on_bookoo_timer=bookoo_client.send_timer,
         on_mini_disconnected=lambda: bookoo_client.pause_scanning(20.0),
+        exclude_disconnect_mac=lambda: bookoo_client.bound_mac,
     )
 
     def _get_status() -> dict[str, Any]:
@@ -109,7 +110,8 @@ async def run_daemon(
             },
             "mini": {
                 "advertising": lm_server.is_advertising and not session.subscribed,
-                "connected": session.subscribed,
+                "connected": session.subscribed and session.paired,
+                "client_subscribed": session.subscribed,
                 "lm_bbw": session.lm_gateway_mode,
                 "streaming": session.subscribed and session.streaming_enabled,
                 "stream_hz": int(1000 // max(1, session.stream_interval_ms)),
