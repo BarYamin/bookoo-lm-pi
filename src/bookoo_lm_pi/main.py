@@ -214,7 +214,6 @@ async def run_daemon(
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,
             clear_logs=log_buffer.clear,
-            ota_upload=ota.install_uploaded_deb,
             ota_save_token=_ota_save_token,
             ota_github_check=_ota_github_check,
             ota_github_install=ota.install_from_github,

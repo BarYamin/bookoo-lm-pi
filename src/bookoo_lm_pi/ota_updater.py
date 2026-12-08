@@ -1,4 +1,4 @@
-"""Safe OTA updater for BOOKOO LM Pi (browser .deb upload + 1-click GitHub Actions pull)."""
+"""Safe OTA updater for BOOKOO LM Pi (1-click GitHub Actions pull)."""
 
 from __future__ import annotations
 
@@ -349,13 +349,6 @@ class OtaUpdater:
         if self._poll_wake is not None:
             self._poll_wake.set()
         return True
-
-    async def install_uploaded_deb(self, data: bytes) -> dict[str, Any]:
-        """Validates uploaded .deb bytes (or a GitHub artifact .zip) and triggers detached install."""
-        async with self._lock:
-            payload = extract_deb_from_zip(data) if data.startswith(b"PK\x03\x04") else data
-            validate_deb_bytes(payload)
-            return await self._stage_and_install(payload)
 
     async def check_github_latest(self, source: str = "manual") -> GithubArtifactInfo:
         """Checks GitHub Actions immediately (bypassing the 2-minute poll timer) and caches the version."""

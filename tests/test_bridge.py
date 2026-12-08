@@ -303,12 +303,6 @@ async def test_web_portal_http_endpoints() -> None:
     async def fake_stop_pairing() -> None:
         state["pairing_remaining_s"] = 0
 
-    async def fake_ota_upload(data: bytes) -> dict[str, object]:
-        from bookoo_lm_pi.ota_updater import OtaError, validate_deb_bytes
-
-        validate_deb_bytes(data)
-        return {"ok": True, "package": "bookoo-lm-pi", "version": "1.2.0", "status": "installing"}
-
     async def fake_ota_save_token(tok: str) -> bool:
         state["gh_tok"] = bool(tok.strip())
         return bool(state["gh_tok"])
@@ -361,7 +355,6 @@ async def test_web_portal_http_endpoints() -> None:
             start_pairing=fake_start_pairing,
             stop_pairing=fake_stop_pairing,
             clear_logs=lambda: state["logs"].clear(),
-            ota_upload=fake_ota_upload,
             ota_save_token=fake_ota_save_token,
             ota_github_check=fake_ota_check,
             ota_github_install=fake_ota_install,
@@ -440,31 +433,9 @@ async def test_web_portal_http_endpoints() -> None:
         code, _ = await http_req("POST", "/api/logs/clear")
         assert code == 200 and state["logs"] == []
 
-        # OTA endpoints (valid .deb header succeeds, invalid file rejected with 400)
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        bad_payload = b"not-a-deb"
-        writer.write(
-            f"POST /api/ota/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(bad_payload)}\r\n\r\n".encode()
-            + bad_payload
-        )
-        await writer.drain()
-        raw_resp = await reader.read()
-        writer.close()
-        await writer.wait_closed()
-        assert raw_resp.startswith(b"HTTP/1.1 400 ")
-
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        good_payload = b"!<arch>\nfake-deb-body"
-        writer.write(
-            f"POST /api/ota/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(good_payload)}\r\n\r\n".encode()
-            + good_payload
-        )
-        await writer.drain()
-        raw_resp = await reader.read()
-        writer.close()
-        await writer.wait_closed()
-        assert raw_resp.startswith(b"HTTP/1.1 200 ")
-        assert json.loads(raw_resp.partition(b"\r\n\r\n")[2])["version"] == "1.2.0"
+        # Manual upload endpoint removed (GitHub Actions OTA only)
+        code, _ = await http_req("POST", "/api/ota/upload")
+        assert code == 404
 
         code, body = await http_req("POST", "/api/ota/github/token", {"token": "github_pat_test"})
         assert code == 200 and json.loads(body)["github_token_configured"] is True
@@ -1477,7 +1448,10 @@ async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
     )
     from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
 
-    # Portal HTML starts with Pull & Install disabled and gates it on update_available
+    # Portal HTML starts with Pull & Install disabled, gates it on update_available, and omits manual upload
+    assert 'id="otaFile"' not in PORTAL_HTML
+    assert "uploadOta" not in PORTAL_HTML
+    assert "/api/ota/upload" not in PORTAL_HTML
     assert 'id="ghPullBtn" onclick="pullGithub()" disabled' in PORTAL_HTML
     assert "const updAvail = hasTok && !!d.ota.update_available;" in PORTAL_HTML
     assert "Pull & Install v${latestVer}" in PORTAL_HTML

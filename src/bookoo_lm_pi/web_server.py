@@ -11,14 +11,12 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
 from . import __version__
-from .ota_updater import MAX_DEB_BYTES, OtaError
+from .ota_updater import OtaError
 
 log = logging.getLogger(__name__)
 
 MAX_REQUEST_BYTES = 65_536
-MAX_OTA_UPLOAD_BYTES = MAX_DEB_BYTES
 HTTP_READ_TIMEOUT_SEC = 5.0
-OTA_READ_TIMEOUT_SEC = 30.0
 
 
 class LogRingBuffer(logging.Handler):
@@ -63,7 +61,6 @@ class PortalCallbacks:
     shutdown_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     release_bookoo: Optional[Callable[[float], Awaitable[int]]] = None
     resume_bookoo: Optional[Callable[[], Awaitable[None]]] = None
-    ota_upload: Optional[Callable[[bytes], Awaitable[dict[str, Any]]]] = None
     ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
     ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     ota_github_install: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
@@ -283,26 +280,17 @@ PORTAL_HTML = """<!doctype html>
 
   <div class="card">
     <h2>Software Update (OTA)</h2>
-    <div class="sub" style="margin-bottom:8px">
-      Upload a <code>.deb</code> (or GitHub <code>bookoo-lm-pi-deb.zip</code>) directly from your browser:
+    <div class="sub" style="margin-bottom:6px">
+      GitHub Actions Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">No token</strong>)
     </div>
-    <div class="inline">
-      <input type="file" id="otaFile" accept=".deb,.zip" />
-      <button class="primary" id="uploadBtn" onclick="uploadOta()">Upload</button>
+    <div class="inline" style="margin-bottom:8px">
+      <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
+      <button onclick="saveGhToken()">Save PAT</button>
     </div>
-    <div style="margin-top:12px;padding-top:10px;border-top:1px solid #242a32">
-      <div class="sub" style="margin-bottom:6px">
-        1-Click GitHub Actions Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">No token</strong>)
-      </div>
-      <div class="inline" style="margin-bottom:8px">
-        <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
-        <button onclick="saveGhToken()">Save PAT</button>
-      </div>
-      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Auto-checks every 2 min when PAT is saved</div>
-      <div class="actions" style="margin-top:0">
-        <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
-        <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
-      </div>
+    <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Auto-checks every 2 min when PAT is saved</div>
+    <div class="actions" style="margin-top:0">
+      <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
+      <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
     </div>
     <div class="ota-banner" id="otaBanner"></div>
   </div>
@@ -717,29 +705,6 @@ function watchRestart(targetVer) {
   }, 1500);
 }
 
-async function uploadOta() {
-  const inp = document.getElementById('otaFile');
-  const file = inp.files && inp.files[0];
-  if (!file) { toast('Pick a .deb or .zip file first'); return; }
-  const btn = document.getElementById('uploadBtn');
-  btn.disabled = true; btn.textContent = 'Uploading...';
-  setOtaBanner(`Uploading ${file.name}...`);
-  try {
-    const r = await fetch('/api/ota/upload', { method: 'POST', body: file });
-    const d = await r.json();
-    if (!r.ok) {
-      setOtaBanner(d.error || 'Upload failed', 'err');
-    } else {
-      inp.value = '';
-      watchRestart(d.version || 'latest');
-    }
-  } catch (e) {
-    setOtaBanner('Upload failed: ' + e.message, 'err');
-  } finally {
-    btn.disabled = false; btn.textContent = 'Upload';
-  }
-}
-
 async function saveGhToken() {
   const inp = document.getElementById('ghToken');
   const token = inp.value.trim();
@@ -971,14 +936,11 @@ class WebPortalServer:
                     content_len = int(v.strip())
                     break
 
-        is_upload = method == "POST" and path == "/api/ota/upload"
-        max_body = MAX_OTA_UPLOAD_BYTES if is_upload else MAX_REQUEST_BYTES
-        read_timeout = OTA_READ_TIMEOUT_SEC if is_upload else HTTP_READ_TIMEOUT_SEC
-        if content_len < 0 or content_len > max_body:
-            raise ValueError(f"Request body too large ({content_len} bytes; max {max_body})")
+        if content_len < 0 or content_len > MAX_REQUEST_BYTES:
+            raise ValueError(f"Request body too large ({content_len} bytes; max {MAX_REQUEST_BYTES})")
 
         body = (
-            await asyncio.wait_for(reader.readexactly(content_len), timeout=read_timeout)
+            await asyncio.wait_for(reader.readexactly(content_len), timeout=HTTP_READ_TIMEOUT_SEC)
             if content_len > 0
             else b""
         )
@@ -1119,15 +1081,6 @@ class WebPortalServer:
         if method == "POST" and path == "/api/logs/clear":
             self._cb.clear_logs()
             return self._json_ok({"ok": True})
-
-        if method == "POST" and path == "/api/ota/upload":
-            if self._cb.ota_upload is None:
-                return self._json_err("501 Not Implemented", "OTA upload unavailable")
-            try:
-                res = await self._cb.ota_upload(body)
-                return self._json_ok(res)
-            except OtaError as exc:
-                return self._json_err("400 Bad Request", str(exc))
 
         if method == "POST" and path == "/api/ota/github/token":
             if self._cb.ota_save_token is None:
