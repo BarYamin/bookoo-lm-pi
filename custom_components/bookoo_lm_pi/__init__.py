@@ -1,4 +1,4 @@
-"""Native read-only Home Assistant integration for BOOKOO LM Bridge."""
+"""Native local-push Home Assistant integration for BOOKOO LM Bridge."""
 
 from __future__ import annotations
 

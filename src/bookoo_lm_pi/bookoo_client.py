@@ -23,6 +23,8 @@ SCAN_WINDOW_SEC = 3.0
 SCAN_PAUSE_SEC = 2.0
 RECONNECT_DELAY_SEC = 1.5
 TARE_DEBOUNCE_SEC = 0.5
+DEFAULT_RELEASE_SEC = 300.0
+MAX_RELEASE_SEC = 1800.0
 
 
 def is_bookoo_advertisement(
@@ -74,6 +76,7 @@ class BookooBleClient:
         self._running = False
         self._scanning = False
         self._scan_paused_until = 0.0
+        self._released_until = 0.0
         self._scan_lock = asyncio.Lock()
         self._loop_task: Optional[asyncio.Task] = None
         self._writer_task: Optional[asyncio.Task] = None
@@ -122,6 +125,67 @@ class BookooBleClient:
             self._last_tare_tx_at = ts
         return queued
 
+    async def send_tare_and_start(self) -> bool:
+        return self._enqueue("TARE_START", bookoo.cmd_tare_and_start(), 0.0)
+
+    async def send_beep_level(self, level: int) -> bool:
+        clamped = max(0, min(5, int(level)))
+        return self._enqueue(f"BEEP({clamped})", bookoo.cmd_beep_level(clamped), 0.0)
+
+    async def send_auto_off_minutes(self, minutes: int) -> bool:
+        clamped = max(5, min(30, int(minutes)))
+        return self._enqueue(f"AUTO_OFF({clamped}m)", bookoo.cmd_auto_off_minutes(clamped), 0.0)
+
+    async def send_flow_smoothing(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        return self._enqueue(
+            f"SMOOTHING({'ON' if flag else 'OFF'})",
+            bookoo.cmd_flow_smoothing(flag),
+            0.0,
+        )
+
+    async def send_shutdown(self) -> bool:
+        # Send v1.4.3+ (0x15) first, then v1.4.2 legacy (0x11) after 80ms if still connected
+        ok = self._enqueue("SHUTDOWN(0x15)", bookoo.cmd_shutdown(), 0.0)
+        if ok:
+            self._enqueue("SHUTDOWN_V142(0x11)", bookoo.cmd_shutdown_legacy(), 0.08)
+        return ok
+
+    async def send_reset_standby(self) -> bool:
+        ok = self._enqueue("RESET_STANDBY(0x25)", bookoo.cmd_reset_standby_countdown(), 0.0)
+        if ok:
+            self._enqueue("RESET_STANDBY_V142(0x12)", bookoo.cmd_reset_standby_countdown_legacy(), 0.06)
+        return ok
+
+    def is_released(self, now: Optional[float] = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        return self._released_until > ts
+
+    def release_remaining_sec(self, now: Optional[float] = None) -> int:
+        ts = time.monotonic() if now is None else now
+        rem = self._released_until - ts
+        return int(rem) if rem > 0 else 0
+
+    async def release_scale(
+        self,
+        duration_sec: float = DEFAULT_RELEASE_SEC,
+        now: Optional[float] = None,
+    ) -> int:
+        """Disconnects BOOKOO and pauses auto-reconnect so the official BOOKOO app can connect."""
+        ts = time.monotonic() if now is None else now
+        dur = max(10.0, min(MAX_RELEASE_SEC, float(duration_sec)))
+        self._released_until = ts + dur
+        log.info("Released BOOKOO scale for %ds (official app / firmware update window)", int(dur))
+        await self._disconnect_quietly()
+        self._session.mark_bookoo_disconnected()
+        return self.release_remaining_sec(now=ts)
+
+    async def resume_scale(self) -> None:
+        """Cancels an active release pause and resumes BOOKOO auto-reconnect immediately."""
+        if self.is_released():
+            log.info("Resumed BOOKOO auto-reconnect (release window cancelled)")
+        self._released_until = 0.0
+
     async def scan_nearby(self, timeout: float = 5.0) -> list[dict[str, object]]:
         """On-demand discovery scan for the Web Portal."""
         async with self._scan_lock:
@@ -154,6 +218,7 @@ class BookooBleClient:
         changed = clean_mac != self._bound_mac
         self._bound_mac = clean_mac
         self._bound_name = clean_name
+        self._released_until = 0.0
         self._save_scale(clean_mac, clean_name)
         log.info("Bound BOOKOO scale via portal: %s (%s)", clean_name, clean_mac)
         if changed:
@@ -162,6 +227,7 @@ class BookooBleClient:
     async def forget_scale(self) -> None:
         self._bound_mac = None
         self._bound_name = None
+        self._released_until = 0.0
         self._save_scale(None, None)
         log.info("Cleared bound BOOKOO scale — auto-bind active")
         await self._disconnect_quietly()
@@ -242,7 +308,7 @@ class BookooBleClient:
         )
         while self._running:
             try:
-                pause_rem = self._scan_paused_until - time.monotonic()
+                pause_rem = max(self._scan_paused_until, self._released_until) - time.monotonic()
                 if pause_rem > 0:
                     await asyncio.sleep(min(pause_rem, 1.0))
                     continue
@@ -329,7 +395,12 @@ class BookooBleClient:
             self._client = client
             await client.start_notify(bookoo.CHAR_NOTIFY_UUID, _on_notify)
             log.info("BOOKOO connected & streaming weight (%s)", device.address)
-            while self._running and not disconnected.is_set() and client.is_connected:
+            while (
+                self._running
+                and not disconnected.is_set()
+                and not self.is_released()
+                and client.is_connected
+            ):
                 await asyncio.sleep(0.5)
             if not disconnected.is_set():
                 reason = "stopping" if not self._running else "client.is_connected=False"

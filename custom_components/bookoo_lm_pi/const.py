@@ -10,10 +10,19 @@ DEFAULT_HOST = "http://bookoo-bridge.local"
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
+    Platform.SWITCH,
+    Platform.NUMBER,
+    Platform.BUTTON,
 ]
 
 STATUS_PATH = "/api/status"
 EVENTS_PATH = "/api/events"
+BOOKOO_TARE_PATH = "/api/bookoo/tare"
+BOOKOO_TARE_START_PATH = "/api/bookoo/tare-start"
+BOOKOO_SETTINGS_PATH = "/api/bookoo/settings"
+BOOKOO_SHUTDOWN_PATH = "/api/bookoo/shutdown"
+BOOKOO_RELEASE_PATH = "/api/bookoo/release"
+BOOKOO_RESUME_PATH = "/api/bookoo/resume"
 
 HTTP_TIMEOUT_SECONDS = 10
 SSE_SOCK_READ_TIMEOUT_SECONDS = 45

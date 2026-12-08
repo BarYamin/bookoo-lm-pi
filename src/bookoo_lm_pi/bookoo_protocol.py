@@ -17,6 +17,9 @@ class BookooMeasurement:
     timer_ms: int
     battery_percent: int
     flow_gps: float | None
+    standby_minutes: int | None = None
+    buzzer_level: int | None = None
+    flow_smoothing: bool | None = None
 
 
 def xor_checksum(data: bytes, length: int | None = None) -> int:
@@ -57,11 +60,25 @@ def parse_measurement(data: bytes) -> BookooMeasurement | None:
         raw_flow = ((data[11] << 8) | data[12]) / 100.0
         flow_gps = -raw_flow if data[10] == ord("-") else raw_flow
 
+    standby_raw = (data[14] << 8) | data[15]
+    if standby_raw == 0:
+        standby_minutes: int | None = None
+    elif 5 <= standby_raw <= 30:
+        standby_minutes = standby_raw
+    else:
+        standby_minutes = max(1, round(standby_raw / 10))
+
+    buzzer_level = data[16] if 0 <= data[16] <= 5 else None
+    flow_smoothing = bool(data[17]) if data[17] in (0, 1) else None
+
     return BookooMeasurement(
         grams=grams,
         timer_ms=timer_ms,
         battery_percent=battery,
         flow_gps=flow_gps,
+        standby_minutes=standby_minutes,
+        buzzer_level=buzzer_level,
+        flow_smoothing=flow_smoothing,
     )
 
 
@@ -95,13 +112,25 @@ class BookooStreamParser:
         return out
 
 
-def _command(opcode: int) -> bytes:
-    head = bytes([0x03, 0x0A, opcode & 0xFF, 0x00, 0x00])
+def _command(opcode: int, data2: int = 0x00, data3: int = 0x00) -> bytes:
+    head = bytes([0x03, 0x0A, opcode & 0xFF, data2 & 0xFF, data3 & 0xFF])
     return head + bytes([xor_checksum(head)])
 
 
 def cmd_tare() -> bytes:
     return _command(0x01)
+
+
+def cmd_beep_level(level: int) -> bytes:
+    """Adjust beep volume: 0 = mute, 1..5 = volume gear."""
+    clamped = max(0, min(5, int(level)))
+    return _command(0x02, 0x00, clamped)
+
+
+def cmd_auto_off_minutes(minutes: int) -> bytes:
+    """Adjust auto-standby shutdown duration: 5..30 minutes."""
+    clamped = max(5, min(30, int(minutes)))
+    return _command(0x03, 0x00, clamped)
 
 
 def cmd_timer_start() -> bytes:
@@ -118,3 +147,28 @@ def cmd_timer_reset() -> bytes:
 
 def cmd_tare_and_start() -> bytes:
     return _command(0x07)
+
+
+def cmd_flow_smoothing(enabled: bool) -> bytes:
+    """Enable/disable internal flow rate smoothing (BYTE4: 00=off, 01=on)."""
+    return _command(0x08, 0x01 if enabled else 0x00, 0x00)
+
+
+def cmd_shutdown() -> bytes:
+    """Request scale sleep/power-off (BOOKOO Mini v1.4.3+ command 0x15)."""
+    return _command(0x15)
+
+
+def cmd_shutdown_legacy() -> bytes:
+    """Request scale sleep/power-off (BOOKOO Mini v1.4.2 command 0x11)."""
+    return _command(0x11)
+
+
+def cmd_reset_standby_countdown() -> bytes:
+    """Reset auto-shutdown countdown without changing configured duration (v1.4.3+ 0x25)."""
+    return _command(0x25)
+
+
+def cmd_reset_standby_countdown_legacy() -> bytes:
+    """Reset auto-shutdown countdown (v1.4.2 0x12)."""
+    return _command(0x12)

@@ -10,6 +10,7 @@ from typing import Any
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -67,6 +68,38 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not isinstance(data, dict) or "bookoo" not in data or "mini" not in data:
             raise UpdateFailed("Unexpected payload from BOOKOO LM Bridge /api/status")
         return data
+
+    async def async_post(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Sends a POST command to the bridge REST API and refreshes telemetry."""
+        url = f"{self.base_url}{path}"
+        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+        try:
+            async with self._session.post(url, json=payload, timeout=timeout) as resp:
+                body: dict[str, Any] = {}
+                try:
+                    raw = await resp.json()
+                    if isinstance(raw, dict):
+                        body = raw
+                except ValueError:
+                    pass
+                if resp.status != 200:
+                    err = body.get("error") or f"HTTP {resp.status}"
+                    raise HomeAssistantError(f"BOOKOO LM Bridge rejected {path}: {err}")
+        except HomeAssistantError:
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise HomeAssistantError(f"Cannot reach BOOKOO LM Bridge at {url}: {exc}") from exc
+
+        try:
+            fresh = await self._async_update_data()
+            self.async_set_updated_data(fresh)
+        except UpdateFailed:
+            pass
+        return body
 
     def start_sse(self) -> None:
         """Starts the persistent background SSE listener task."""

@@ -994,3 +994,257 @@ async def test_bookoo_client_debounces_duplicate_tare_and_allows_forced_tare() -
     # After >= 500 ms settle window, next TARE relays again
     assert await client.send_tare(now=10.8) is True
     assert drain_labels() == ["TARE"]
+
+
+def test_bookoo_protocol_settings_commands_and_telemetry_parsing() -> None:
+    # Exact wire hex bytes per BooKooCode/OpenSource bookoo_mini_scale/protocols.md
+    assert bookoo.cmd_beep_level(0) == bytes.fromhex("03 0A 02 00 00 0B")
+    assert bookoo.cmd_beep_level(3) == bytes.fromhex("03 0A 02 00 03 08")
+    assert bookoo.cmd_beep_level(99) == bytes.fromhex("03 0A 02 00 05 0E")  # clamped to 5
+    assert bookoo.cmd_auto_off_minutes(10) == bytes.fromhex("03 0A 03 00 0A 00")
+    assert bookoo.cmd_auto_off_minutes(1) == bytes.fromhex("03 0A 03 00 05 0F")  # clamped to 5
+    assert bookoo.cmd_auto_off_minutes(60) == bytes.fromhex("03 0A 03 00 1E 14")  # clamped to 30
+    assert bookoo.cmd_flow_smoothing(False) == bytes.fromhex("03 0A 08 00 00 01")
+    assert bookoo.cmd_flow_smoothing(True) == bytes.fromhex("03 0A 08 01 00 00")
+    assert bookoo.cmd_shutdown() == bytes.fromhex("03 0A 15 00 00 1C")
+    assert bookoo.cmd_shutdown_legacy() == bytes.fromhex("03 0A 11 00 00 18")
+    assert bookoo.cmd_reset_standby_countdown() == bytes.fromhex("03 0A 25 00 00 2C")
+
+    # 20-byte 0xFF11 packet with bytes 14..17 populated (standby=15 min -> 150, buzzer=2, smoothing=1)
+    frame = bytearray(make_bookoo_frame(grams_centi=1850, battery=74))
+    frame[14] = (150 >> 8) & 0xFF
+    frame[15] = 150 & 0xFF
+    frame[16] = 2
+    frame[17] = 1
+    frame[19] = bookoo.xor_checksum(bytes(frame), 19)
+
+    m = bookoo.parse_measurement(bytes(frame))
+    assert m is not None
+    assert m.grams == pytest.approx(18.50)
+    assert m.battery_percent == 74
+    assert m.standby_minutes == 15
+    assert m.buzzer_level == 2
+    assert m.flow_smoothing is True
+
+    session = BridgeSession()
+    session.update_bookoo_measurement(m)
+    assert session.standby_minutes == 15
+    assert session.buzzer_level == 2
+    assert session.flow_smoothing is True
+
+    session.mark_bookoo_disconnected()
+    assert session.standby_minutes is None
+    assert session.buzzer_level is None
+    assert session.flow_smoothing is None
+
+
+@pytest.mark.asyncio
+async def test_bookoo_client_scale_controls_and_release_window() -> None:
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    class FakeBleakClient:
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.disconnected = False
+
+        async def disconnect(self) -> None:
+            self.disconnected = True
+            self.is_connected = False
+
+    session = BridgeSession()
+    client = BookooBleClient(session=session)
+    fake = FakeBleakClient()
+    client._client = fake  # type: ignore[assignment]
+
+    def drain_items() -> list[tuple[str, bytes, float]]:
+        out: list[tuple[str, bytes, float]] = []
+        while not client._cmd_queue.empty():
+            out.append(client._cmd_queue.get_nowait())
+        return out
+
+    assert await client.send_beep_level(4) is True
+    assert await client.send_auto_off_minutes(15) is True
+    assert await client.send_flow_smoothing(False) is True
+    assert await client.send_tare_and_start() is True
+    assert await client.send_shutdown() is True
+
+    items = drain_items()
+    assert [label for label, _, _ in items] == [
+        "BEEP(4)",
+        "AUTO_OFF(15m)",
+        "SMOOTHING(OFF)",
+        "TARE_START",
+        "SHUTDOWN(0x15)",
+        "SHUTDOWN_V142(0x11)",
+    ]
+    assert items[0][1] == bookoo.cmd_beep_level(4)
+    assert items[1][1] == bookoo.cmd_auto_off_minutes(15)
+    assert items[2][1] == bookoo.cmd_flow_smoothing(False)
+    assert items[4][1] == bookoo.cmd_shutdown()
+    assert items[5][1] == bookoo.cmd_shutdown_legacy()
+    assert items[5][2] == pytest.approx(0.08)
+
+    # Release BOOKOO for 5 minutes -> disconnects cleanly and reports remaining time
+    rem = await client.release_scale(300.0, now=1000.0)
+    assert rem == 300
+    assert fake.disconnected is True
+    assert client.is_released(now=1100.0) is True
+    assert client.release_remaining_sec(now=1100.0) == 200
+    assert client.is_released(now=1301.0) is False
+
+    # Manual resume cancels release immediately
+    await client.resume_scale()
+    assert client.is_released(now=1100.0) is False
+    assert client.release_remaining_sec(now=1100.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_web_portal_bookoo_controls_endpoints_and_ui() -> None:
+    import json
+    import socket
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    assert "BOOKOO Scale Controls" in PORTAL_HTML
+    assert "Release BOOKOO (5 min)" in PORTAL_HTML
+    assert "/api/bookoo/settings" in PORTAL_HTML
+    assert "/api/bookoo/shutdown" in PORTAL_HTML
+    assert "/api/bookoo/release" in PORTAL_HTML
+
+    events: list[tuple[str, object]] = []
+
+    async def fake_scan() -> list[dict[str, object]]:
+        return []
+
+    async def fake_bind(_a: str, _n: str) -> None:
+        return None
+
+    async def fake_forget() -> None:
+        return None
+
+    async def fake_tare() -> bool:
+        return True
+
+    async def fake_tare_start() -> bool:
+        events.append(("tare_start", True))
+        return True
+
+    async def fake_beep(level: int) -> bool:
+        events.append(("beep", level))
+        return True
+
+    async def fake_auto_off(minutes: int) -> bool:
+        events.append(("auto_off", minutes))
+        return True
+
+    async def fake_smoothing(enabled: bool) -> bool:
+        events.append(("smoothing", enabled))
+        return True
+
+    async def fake_shutdown() -> bool:
+        events.append(("shutdown", True))
+        return True
+
+    async def fake_release(dur: float) -> int:
+        events.append(("release", int(dur)))
+        return int(dur)
+
+    async def fake_resume() -> None:
+        events.append(("resume", True))
+
+    async def fake_set_name(n: str) -> str:
+        return n
+
+    async def fake_set_keepalive(v: bool) -> bool:
+        return v
+
+    async def fake_start_pairing() -> int:
+        return 180
+
+    async def fake_stop_pairing() -> None:
+        return None
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    server = WebPortalServer(
+        callbacks=PortalCallbacks(
+            get_status=lambda: {"bookoo": {"connected": True}, "mini": {}, "logs": []},
+            scan_bookoo=fake_scan,
+            bind_bookoo=fake_bind,
+            forget_bookoo=fake_forget,
+            tare_bookoo=fake_tare,
+            tare_start_bookoo=fake_tare_start,
+            set_bookoo_beep=fake_beep,
+            set_bookoo_auto_off=fake_auto_off,
+            set_bookoo_smoothing=fake_smoothing,
+            shutdown_bookoo=fake_shutdown,
+            release_bookoo=fake_release,
+            resume_bookoo=fake_resume,
+            set_advertise_name=fake_set_name,
+            set_keepalive_when_off=fake_set_keepalive,
+            start_pairing=fake_start_pairing,
+            stop_pairing=fake_stop_pairing,
+            clear_logs=lambda: None,
+        ),
+        host="127.0.0.1",
+        port=free_port,
+    )
+    port = await server.start()
+    assert port is not None
+
+    async def post_json(path: str, payload: dict[str, object] | None = None) -> tuple[str, dict[str, object]]:
+        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        req = (
+            f"POST {path} HTTP/1.1\r\nHost: localhost\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii") + body
+        writer.write(req)
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(), timeout=3.0)
+        writer.close()
+        await writer.wait_closed()
+        head, resp_body = raw.split(b"\r\n\r\n", 1)
+        status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+        return status_line, json.loads(resp_body.decode("utf-8"))
+
+    try:
+        st, d = await post_json(
+            "/api/bookoo/settings",
+            {"flow_smoothing": False, "buzzer_level": 2, "standby_minutes": 15},
+        )
+        assert "200 OK" in st and d["ok"] is True
+
+        st, d = await post_json("/api/bookoo/settings", {})
+        assert "400 Bad Request" in st
+
+        st, d = await post_json("/api/bookoo/tare-start")
+        assert "200 OK" in st and d["ok"] is True
+
+        st, d = await post_json("/api/bookoo/shutdown")
+        assert "200 OK" in st and d["ok"] is True
+
+        st, d = await post_json("/api/bookoo/release", {"duration_s": 300})
+        assert "200 OK" in st and d["released_remaining_s"] == 300
+
+        st, d = await post_json("/api/bookoo/resume")
+        assert "200 OK" in st and d["released_remaining_s"] == 0
+
+        assert events == [
+            ("smoothing", False),
+            ("beep", 2),
+            ("auto_off", 15),
+            ("tare_start", True),
+            ("shutdown", True),
+            ("release", 300),
+            ("resume", True),
+        ]
+
+        # SSE change key reacts to scale setting & release state transitions
+        k1 = WebPortalServer._event_change_key({"bookoo": {"flow_smoothing": True, "released_remaining_s": 0}, "mini": {}})
+        k2 = WebPortalServer._event_change_key({"bookoo": {"flow_smoothing": False, "released_remaining_s": 0}, "mini": {}})
+        k3 = WebPortalServer._event_change_key({"bookoo": {"flow_smoothing": False, "released_remaining_s": 299}, "mini": {}})
+        assert k1 != k2 and k2 != k3
+    finally:
+        await server.stop()

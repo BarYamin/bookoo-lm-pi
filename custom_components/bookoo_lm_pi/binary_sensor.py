@@ -78,6 +78,15 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[BookooBinarySensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         is_on_fn=lambda d: bool(_mini(d).get("advertising")),
     ),
+    BookooBinarySensorDescription(
+        key="bookoo_released",
+        translation_key="bookoo_released",
+        name="Scale released for official app",
+        icon="mdi:bluetooth-off",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        is_on_fn=lambda d: int(_bookoo(d).get("released_remaining_s") or 0) > 0,
+        attrs_fn=lambda d: {"remaining_s": int(_bookoo(d).get("released_remaining_s") or 0)},
+    ),
 )
 
 

@@ -53,6 +53,9 @@ class BridgeSession:
         self.weight_grams = 0.0
         self.flow_gps = 0.0
         self.battery_percent = 95
+        self.standby_minutes: int | None = None
+        self.buzzer_level: int | None = None
+        self.flow_smoothing: bool | None = None
         self.is_stable = True
         self._last_sample_at: float | None = None
         self._tare_hold_until = 0.0
@@ -100,6 +103,12 @@ class BridgeSession:
     def update_bookoo_measurement(self, m: BookooMeasurement) -> None:
         now = self._clock()
         self.battery_percent = max(0, min(100, m.battery_percent))
+        if m.standby_minutes is not None:
+            self.standby_minutes = m.standby_minutes
+        if m.buzzer_level is not None:
+            self.buzzer_level = m.buzzer_level
+        if m.flow_smoothing is not None:
+            self.flow_smoothing = m.flow_smoothing
         self._last_sample_at = now
         if self._tare_hold_until > 0.0:
             if abs(m.grams) <= TARE_SETTLE_THRESHOLD_G or now >= self._tare_hold_until:
@@ -118,6 +127,9 @@ class BridgeSession:
         self.flow_gps = 0.0
         self._last_sample_at = None
         self._tare_hold_until = 0.0
+        self.standby_minutes = None
+        self.buzzer_level = None
+        self.flow_smoothing = None
 
     def on_mini_subscribed(self) -> None:
         self.subscribed = True

@@ -55,6 +55,13 @@ class PortalCallbacks:
     stop_pairing: Callable[[], Awaitable[None]]
     clear_logs: Callable[[], None]
     set_ble_debug: Optional[Callable[[bool], Awaitable[bool]]] = None
+    tare_start_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
+    set_bookoo_beep: Optional[Callable[[int], Awaitable[bool]]] = None
+    set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
+    set_bookoo_smoothing: Optional[Callable[[bool], Awaitable[bool]]] = None
+    shutdown_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
+    release_bookoo: Optional[Callable[[float], Awaitable[int]]] = None
+    resume_bookoo: Optional[Callable[[], Awaitable[None]]] = None
     ota_upload: Optional[Callable[[bytes], Awaitable[dict[str, Any]]]] = None
     ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
     ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
@@ -121,11 +128,21 @@ PORTAL_HTML = """<!doctype html>
   button.primary { background: #1976d2; border-color: #2196f3; }
   button.primary:hover { background: #1e88e5; }
   button.danger { background: #4a2325; border-color: #7a3438; }
-  input[type=text], input[type=password] {
+  input[type=text], input[type=password], input[type=number], select {
     width: 100%; background: #11151a; color: var(--text);
     border: 1px solid #333c48; border-radius: 9px; padding: 9px 11px;
     font-size: 0.9rem; font-family: ui-monospace, SFMono-Regular, monospace;
   }
+  select:disabled, input:disabled { opacity: 0.5; }
+  .ctl-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 0; border-top: 1px solid #242a32; font-size: 0.85rem;
+  }
+  .ctl-row:first-of-type { border-top: none; padding-top: 2px; }
+  .ctl-right { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  .ctl-right select { width: 132px; padding: 7px 9px; font-size: 0.84rem; }
+  .ctl-right input[type=number] { width: 76px; padding: 7px 9px; font-size: 0.84rem; text-align: center; }
+  .ctl-right button { flex: 0 0 auto; min-width: 60px; padding: 7px 11px; font-size: 0.8rem; }
   input[type=file] { width: 100%; font-size: 0.82rem; color: var(--muted); }
   .ota-banner {
     display: none; margin-top: 10px; padding: 9px 12px; border-radius: 9px;
@@ -204,6 +221,46 @@ PORTAL_HTML = """<!doctype html>
   </div>
 
   <div class="card">
+    <h2>BOOKOO Scale Controls</h2>
+    <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
+      <input type="checkbox" id="smoothCheck" onchange="toggleSmoothing(this.checked)" disabled />
+      <span>Flow rate smoothing <span class="sub">(turn OFF for lowest BBW lag)</span></span>
+    </label>
+    <div class="ctl-row">
+      <span>Buzzer volume</span>
+      <div class="ctl-right">
+        <select id="beepSelect" onchange="setBeepLevel(this.value)" disabled>
+          <option value="0">0 · Mute</option>
+          <option value="1">1 · Quiet</option>
+          <option value="2">2 · Low</option>
+          <option value="3">3 · Medium</option>
+          <option value="4">4 · Loud</option>
+          <option value="5">5 · Max</option>
+        </select>
+      </div>
+    </div>
+    <div class="ctl-row">
+      <span>Auto-standby <span class="sub">(5–30 min)</span></span>
+      <div class="ctl-right">
+        <input type="number" id="standbyInput" min="5" max="30" placeholder="10" disabled />
+        <button id="standbyBtn" onclick="setStandbyMinutes()" disabled>Set</button>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="tareStartBtn" onclick="tareStartScale()" disabled>Tare + Start</button>
+      <button class="danger" id="shutdownBtn" onclick="shutdownScale()" disabled>Power Off Scale</button>
+    </div>
+    <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
+      <div class="sub" style="margin-bottom:6px">
+        Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
+      </div>
+      <div class="actions" style="margin-top:0">
+        <button id="releaseBtn" onclick="toggleRelease()">Release BOOKOO (5 min)</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Bridge Identity &amp; Standby</h2>
     <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
     <div class="inline">
@@ -264,12 +321,16 @@ PORTAL_HTML = """<!doctype html>
 
 <script>
 let nameDirty = false;
+let standbyDirty = false;
 let pairingActive = false;
+let releaseActive = false;
 let lastLogText = '';
 let bridgeVersion = null;
 let uptimeAnchorMs = null;
 const advInput = document.getElementById('advName');
 advInput.addEventListener('input', () => { nameDirty = true; });
+const standbyInput = document.getElementById('standbyInput');
+standbyInput.addEventListener('input', () => { standbyDirty = true; });
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -284,6 +345,13 @@ function fmtTimer(sec) {
   const m = String(Math.floor(t / 600) % 60).padStart(2, '0');
   const s = String(Math.floor(t / 10) % 60).padStart(2, '0');
   return `${m}:${s}.${t % 10}`;
+}
+
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${m}m ${String(r).padStart(2, '0')}s` : `${r}s`;
 }
 
 function fmtUptime(totalSec) {
@@ -337,12 +405,39 @@ async function poll() {
     document.getElementById('batt').textContent = d.bookoo.connected ? `${d.bookoo.battery}%` : '--%';
     document.getElementById('tareBtn').disabled = !d.bookoo.connected;
 
+    const bkConn = !!d.bookoo.connected;
+    const relRem = d.bookoo.released_remaining_s || 0;
+    releaseActive = relRem > 0;
+    document.getElementById('smoothCheck').disabled = !bkConn;
+    if (bkConn && d.bookoo.flow_smoothing !== null && d.bookoo.flow_smoothing !== undefined) {
+      document.getElementById('smoothCheck').checked = !!d.bookoo.flow_smoothing;
+    }
+    const beepSel = document.getElementById('beepSelect');
+    beepSel.disabled = !bkConn;
+    if (bkConn && d.bookoo.buzzer_level !== null && d.bookoo.buzzer_level !== undefined && document.activeElement !== beepSel) {
+      beepSel.value = String(d.bookoo.buzzer_level);
+    }
+    standbyInput.disabled = !bkConn;
+    document.getElementById('standbyBtn').disabled = !bkConn;
+    if (bkConn && d.bookoo.standby_minutes !== null && d.bookoo.standby_minutes !== undefined && !standbyDirty && document.activeElement !== standbyInput) {
+      standbyInput.value = String(d.bookoo.standby_minutes);
+    }
+    document.getElementById('tareStartBtn').disabled = !bkConn;
+    document.getElementById('shutdownBtn').disabled = !bkConn;
+    const relBtn = document.getElementById('releaseBtn');
+    relBtn.textContent = releaseActive
+      ? `Resume Auto-Reconnect (${fmtCountdown(relRem)})`
+      : 'Release BOOKOO (5 min)';
+    relBtn.className = releaseActive ? 'primary' : '';
+
     const bkDot = document.getElementById('bkDot');
-    bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : 'wait');
+    bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : (releaseActive ? '' : 'wait'));
     document.getElementById('bkTitle').textContent = d.bookoo.bound_name ? `BOOKOO · ${d.bookoo.bound_name}` : 'BOOKOO Scale';
-    document.getElementById('bkSub').textContent = d.bookoo.connected
-      ? `Connected (${d.bookoo.battery}%) · ${d.bookoo.bound_mac || ''}`
-      : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'Auto-listening for first BOOKOO scale...');
+    document.getElementById('bkSub').textContent = releaseActive
+      ? `Released for official BOOKOO app (${fmtCountdown(relRem)} left)`
+      : (d.bookoo.connected
+        ? `Connected (${d.bookoo.battery}%) · ${d.bookoo.bound_mac || ''}`
+        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'Auto-listening for first BOOKOO scale...'));
 
     const lmDot = document.getElementById('lmDot');
     lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : ((d.mini.advertising || d.mini.client_subscribed) ? 'wait' : ''));
@@ -400,6 +495,70 @@ async function tareScale() {
   const r = await fetch('/api/bookoo/tare', { method: 'POST' });
   const d = await r.json();
   toast(d.ok ? 'Sent TARE to BOOKOO' : 'BOOKOO not connected');
+}
+
+async function tareStartScale() {
+  const r = await fetch('/api/bookoo/tare-start', { method: 'POST' });
+  const d = await r.json();
+  toast(d.ok ? 'Sent TARE + START to BOOKOO' : 'BOOKOO not connected');
+}
+
+async function toggleSmoothing(enabled) {
+  const r = await fetch('/api/bookoo/settings', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ flow_smoothing: enabled })
+  });
+  const d = await r.json();
+  toast(d.ok ? (enabled ? 'Flow smoothing ON' : 'Flow smoothing OFF') : 'BOOKOO not connected');
+  poll();
+}
+
+async function setBeepLevel(rawVal) {
+  const level = Math.max(0, Math.min(5, parseInt(rawVal, 10) || 0));
+  const r = await fetch('/api/bookoo/settings', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ buzzer_level: level })
+  });
+  const d = await r.json();
+  toast(d.ok ? (level === 0 ? 'Buzzer muted (0)' : `Buzzer volume set to ${level}`) : 'BOOKOO not connected');
+  poll();
+}
+
+async function setStandbyMinutes() {
+  const val = parseInt(standbyInput.value, 10);
+  if (isNaN(val) || val < 5 || val > 30) {
+    toast('Enter an auto-standby value between 5 and 30 min');
+    return;
+  }
+  const r = await fetch('/api/bookoo/settings', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ standby_minutes: val })
+  });
+  const d = await r.json();
+  standbyDirty = false;
+  toast(d.ok ? `Auto-standby set to ${val} min` : 'BOOKOO not connected');
+  poll();
+}
+
+async function shutdownScale() {
+  if (!confirm('Power off the BOOKOO scale now? (Requires firmware v1.4.2+)')) return;
+  const r = await fetch('/api/bookoo/shutdown', { method: 'POST' });
+  const d = await r.json();
+  toast(d.ok ? 'Sent power-off command to BOOKOO' : 'BOOKOO not connected');
+  poll();
+}
+
+async function toggleRelease() {
+  const url = releaseActive ? '/api/bookoo/resume' : '/api/bookoo/release';
+  const opts = releaseActive
+    ? { method: 'POST' }
+    : { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ duration_s: 300 }) };
+  const r = await fetch(url, opts);
+  const d = await r.json();
+  toast(d.released_remaining_s > 0
+    ? 'Released BOOKOO for 5 min — connect with official app'
+    : 'Resumed BOOKOO auto-reconnect');
+  poll();
 }
 
 async function scanScales() {
@@ -791,6 +950,77 @@ class WebPortalServer:
             ok = await self._cb.tare_bookoo()
             return self._json_ok({"ok": ok})
 
+        if method == "POST" and path == "/api/bookoo/tare-start":
+            if self._cb.tare_start_bookoo is None:
+                return self._json_err("501 Not Implemented", "Tare + start unavailable")
+            ok = await self._cb.tare_start_bookoo()
+            return self._json_ok({"ok": ok})
+
+        if method == "POST" and path == "/api/bookoo/settings":
+            req = self._parse_json(body)
+            resp: dict[str, Any] = {"ok": True}
+            applied = False
+            if "flow_smoothing" in req:
+                if self._cb.set_bookoo_smoothing is None:
+                    return self._json_err("501 Not Implemented", "Flow smoothing control unavailable")
+                flag = bool(req.get("flow_smoothing"))
+                ok = await self._cb.set_bookoo_smoothing(flag)
+                resp["flow_smoothing"] = flag
+                resp["ok"] = resp["ok"] and ok
+                applied = True
+            if "buzzer_level" in req:
+                if self._cb.set_bookoo_beep is None:
+                    return self._json_err("501 Not Implemented", "Buzzer control unavailable")
+                try:
+                    level = max(0, min(5, int(req.get("buzzer_level"))))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "buzzer_level must be an integer 0..5")
+                ok = await self._cb.set_bookoo_beep(level)
+                resp["buzzer_level"] = level
+                resp["ok"] = resp["ok"] and ok
+                applied = True
+            if "standby_minutes" in req:
+                if self._cb.set_bookoo_auto_off is None:
+                    return self._json_err("501 Not Implemented", "Standby control unavailable")
+                try:
+                    minutes = max(5, min(30, int(req.get("standby_minutes"))))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "standby_minutes must be an integer 5..30")
+                ok = await self._cb.set_bookoo_auto_off(minutes)
+                resp["standby_minutes"] = minutes
+                resp["ok"] = resp["ok"] and ok
+                applied = True
+            if not applied:
+                return self._json_err(
+                    "400 Bad Request",
+                    "Specify at least one of flow_smoothing, buzzer_level, or standby_minutes",
+                )
+            return self._json_ok(resp)
+
+        if method == "POST" and path == "/api/bookoo/shutdown":
+            if self._cb.shutdown_bookoo is None:
+                return self._json_err("501 Not Implemented", "Shutdown control unavailable")
+            ok = await self._cb.shutdown_bookoo()
+            return self._json_ok({"ok": ok})
+
+        if method == "POST" and path == "/api/bookoo/release":
+            if self._cb.release_bookoo is None:
+                return self._json_err("501 Not Implemented", "Release control unavailable")
+            req = self._parse_json(body)
+            raw_dur = req.get("duration_s", 300)
+            try:
+                dur = float(raw_dur)
+            except (TypeError, ValueError):
+                return self._json_err("400 Bad Request", "duration_s must be numeric")
+            rem = await self._cb.release_bookoo(dur)
+            return self._json_ok({"ok": True, "released_remaining_s": rem})
+
+        if method == "POST" and path == "/api/bookoo/resume":
+            if self._cb.resume_bookoo is None:
+                return self._json_err("501 Not Implemented", "Resume control unavailable")
+            await self._cb.resume_bookoo()
+            return self._json_ok({"ok": True, "released_remaining_s": 0})
+
         if method == "POST" and path == "/api/pairing/start":
             rem = await self._cb.start_pairing()
             return self._json_ok({"ok": True, "pairing_remaining_s": rem})
@@ -872,6 +1102,10 @@ class WebPortalServer:
             int(bookoo.get("battery", 0)),
             bookoo.get("bound_mac"),
             bookoo.get("bound_name"),
+            bookoo.get("standby_minutes"),
+            bookoo.get("buzzer_level"),
+            bookoo.get("flow_smoothing"),
+            bool((bookoo.get("released_remaining_s") or 0) > 0),
             bool(mini.get("advertising")),
             bool(mini.get("connected")),
             bool(mini.get("client_subscribed")),
