@@ -298,9 +298,10 @@ PORTAL_HTML = """<!doctype html>
         <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
         <button onclick="saveGhToken()">Save PAT</button>
       </div>
+      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Auto-checks every 2 min when PAT is saved</div>
       <div class="actions" style="margin-top:0">
         <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
-        <button class="primary" id="ghPullBtn" onclick="pullGithub()">Pull &amp; Install</button>
+        <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
       </div>
     </div>
     <div class="ota-banner" id="otaBanner"></div>
@@ -332,6 +333,7 @@ let releaseActive = false;
 let lastLogText = '';
 let bridgeVersion = null;
 let uptimeAnchorMs = null;
+let ghBusy = '';
 const advInput = document.getElementById('advName');
 advInput.addEventListener('input', () => { nameDirty = true; });
 const standbyInput = document.getElementById('standbyInput');
@@ -481,8 +483,46 @@ async function poll() {
       const st = document.getElementById('ghTokState');
       st.textContent = hasTok ? 'Token saved' : 'No token';
       st.style.color = hasTok ? '#66bb6a' : '#90a4ae';
-      document.getElementById('ghCheckBtn').disabled = !hasTok;
-      document.getElementById('ghPullBtn').disabled = !hasTok;
+
+      const checking = !!d.ota.checking || ghBusy === 'check';
+      const updAvail = hasTok && !!d.ota.update_available;
+      const latestVer = d.ota.latest_version || null;
+      const curVer = d.ota.current_version || d.version || '';
+      const pollMin = Math.max(1, Math.round((d.ota.poll_interval_s || 120) / 60));
+      const agoTxt = (d.ota.last_checked_ago_s !== null && d.ota.last_checked_ago_s !== undefined)
+        ? ` · checked ${fmtCountdown(d.ota.last_checked_ago_s)} ago`
+        : '';
+      const shaTxt = (d.ota.artifact && d.ota.artifact.head_sha) ? ` · ${d.ota.artifact.head_sha}` : '';
+
+      const updEl = document.getElementById('ghUpdateStatus');
+      if (!hasTok) {
+        updEl.textContent = `Save a GitHub PAT (Actions: Read) to auto-check every ${pollMin} min`;
+        updEl.style.color = '#90a4ae';
+      } else if (checking) {
+        updEl.textContent = 'Checking GitHub Actions for latest version...';
+        updEl.style.color = '#ffa726';
+      } else if (updAvail && latestVer) {
+        updEl.textContent = `Update available: v${latestVer} (installed v${curVer}${shaTxt}${agoTxt})`;
+        updEl.style.color = '#66bb6a';
+      } else if (latestVer) {
+        updEl.textContent = `Up to date — latest is v${latestVer}${shaTxt}${agoTxt} (auto-checks every ${pollMin}m)`;
+        updEl.style.color = '#90a4ae';
+      } else if (d.ota.last_error) {
+        updEl.textContent = `Last check failed: ${d.ota.last_error}${agoTxt}`;
+        updEl.style.color = '#ef9a9a';
+      } else {
+        updEl.textContent = `Auto-checks every ${pollMin} min — click Check Latest to check now`;
+        updEl.style.color = '#90a4ae';
+      }
+
+      const checkBtn = document.getElementById('ghCheckBtn');
+      const pullBtn = document.getElementById('ghPullBtn');
+      checkBtn.disabled = !hasTok || checking || ghBusy === 'pull';
+      checkBtn.textContent = checking ? 'Checking...' : 'Check Latest';
+      pullBtn.disabled = !updAvail || checking || !!ghBusy;
+      pullBtn.textContent = ghBusy === 'pull'
+        ? 'Installing...'
+        : (updAvail && latestVer ? `Pull & Install v${latestVer}` : 'Pull & Install');
     }
 
     const lb = document.getElementById('logBox');
@@ -714,6 +754,9 @@ async function saveGhToken() {
 }
 
 async function checkGithub() {
+  ghBusy = 'check';
+  document.getElementById('ghCheckBtn').disabled = true;
+  document.getElementById('ghPullBtn').disabled = true;
   setOtaBanner('Checking GitHub Actions for latest .deb build...');
   try {
     const r = await fetch('/api/ota/github/check', { method: 'POST' });
@@ -721,17 +764,28 @@ async function checkGithub() {
     if (!r.ok) {
       setOtaBanner(d.error || 'GitHub check failed', 'err');
     } else {
-      const a = d.artifact;
-      setOtaBanner(`Latest CI build: commit ${a.head_sha} (${a.created_at}, ${(a.size_bytes/1024).toFixed(1)} KB)`, 'ok');
+      const a = d.artifact || {};
+      const verLabel = a.version ? `v${a.version}` : 'unknown version';
+      const curLabel = a.current_version ? `v${a.current_version}` : (bridgeVersion ? `v${bridgeVersion}` : '');
+      const kb = ((a.size_bytes || 0) / 1024).toFixed(1);
+      if (a.update_available) {
+        setOtaBanner(`Update available: ${verLabel} (installed ${curLabel} · commit ${a.head_sha}, ${kb} KB) — Pull & Install enabled.`, 'ok');
+      } else {
+        setOtaBanner(`Up to date: latest CI build is ${verLabel} (installed ${curLabel} · commit ${a.head_sha}).`, 'ok');
+      }
     }
   } catch (e) {
     setOtaBanner('GitHub check error', 'err');
+  } finally {
+    ghBusy = '';
+    poll();
   }
 }
 
 async function pullGithub() {
-  const btn = document.getElementById('ghPullBtn');
-  btn.disabled = true;
+  ghBusy = 'pull';
+  document.getElementById('ghPullBtn').disabled = true;
+  document.getElementById('ghCheckBtn').disabled = true;
   setOtaBanner('Downloading latest .deb from GitHub Actions...');
   try {
     const r = await fetch('/api/ota/github/install', { method: 'POST' });
@@ -744,7 +798,8 @@ async function pullGithub() {
   } catch (e) {
     setOtaBanner('GitHub OTA error: ' + e.message, 'err');
   } finally {
-    btn.disabled = false;
+    ghBusy = '';
+    poll();
   }
 }
 
@@ -1113,6 +1168,7 @@ class WebPortalServer:
     def _event_change_key(snap: dict[str, Any]) -> tuple[Any, ...]:
         bookoo = snap.get("bookoo") or {}
         mini = snap.get("mini") or {}
+        ota = snap.get("ota") or {}
         return (
             bool(bookoo.get("connected")),
             bool(bookoo.get("fresh")),
@@ -1135,6 +1191,8 @@ class WebPortalServer:
             mini.get("static_mac"),
             round(float(mini.get("timer_s", 0.0)), 1),
             bool(mini.get("timer_running")),
+            ota.get("latest_version"),
+            bool(ota.get("update_available")),
             snap.get("version"),
         )
 

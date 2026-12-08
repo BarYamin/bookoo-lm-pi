@@ -140,10 +140,7 @@ async def run_daemon(
                 "ble_debug": session.ble_debug,
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
-            "ota": {
-                "github_repo": ota.github_repo,
-                "github_token_configured": ota.has_github_token(),
-            },
+            "ota": ota.get_cached_status(),
             "logs": log_buffer.snapshot(),
         }
 
@@ -236,12 +233,14 @@ async def run_daemon(
     await lm_server.start()
     bookoo_client.start()
     await web_server.start()
+    ota.start_polling()
     log.info("BOOKOO <-> Linea Mini bridge running (adapter=%s, name=%s)", adapter, lm_server.advertise_name)
 
     try:
         await stop_event.wait()
     finally:
         log.info("Shutting down bridge...")
+        await ota.stop_polling()
         await web_server.stop()
         await bookoo_client.stop()
         await lm_server.stop()

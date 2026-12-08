@@ -1424,3 +1424,124 @@ async def test_priority_tx_queue_paces_tare_ack_and_yields_weight_stream() -> No
         for t in (server._info_task, server._priority_tx_task):
             if t and not t.done():
                 t.cancel()
+
+
+def test_ota_version_comparison_and_extraction() -> None:
+    import io
+    import zipfile
+    from bookoo_lm_pi.ota_updater import (
+        OtaUpdater,
+        extract_version_from_zip,
+        is_newer_version,
+        parse_version_tuple,
+    )
+
+    assert parse_version_tuple("v1.3.5") == (1, 3, 5)
+    assert parse_version_tuple("1.10.2-rc1") == (1, 10, 2)
+    assert is_newer_version("1.3.6", "1.3.5") is True
+    assert is_newer_version("1.10.0", "1.9.9") is True
+    assert is_newer_version("1.3.5", "1.3.5") is False
+    assert is_newer_version("1.3.4", "1.3.5") is False
+    assert is_newer_version(None, "1.3.5") is False
+
+    # Extracts tag version directly when latest artifact ran on a version tag
+    tag_art = {
+        "id": 100,
+        "expired": False,
+        "workflow_run": {"head_sha": "aaaa1111", "head_branch": "v1.3.6"},
+    }
+    assert OtaUpdater._extract_version_from_artifacts([tag_art], tag_art) == "1.3.6"
+
+    # Also resolves tag version when 'main' artifact finished slightly after tag artifact for same head_sha
+    main_art = {
+        "id": 101,
+        "expired": False,
+        "workflow_run": {"head_sha": "aaaa1111", "head_branch": "main"},
+    }
+    assert OtaUpdater._extract_version_from_artifacts([tag_art, main_art], main_art) == "1.3.6"
+
+    # Untagged main commit falls back to inspecting .deb filename inside artifact zip
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("bookoo-lm-pi_1.3.7_all.deb", b"!<arch>\nfake")
+    assert extract_version_from_zip(buf.getvalue()) == "1.3.7"
+
+
+@pytest.mark.asyncio
+async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
+    from bookoo_lm_pi.ota_updater import (
+        DEFAULT_POLL_INTERVAL_SEC,
+        GithubArtifactInfo,
+        OtaError,
+        OtaUpdater,
+    )
+    from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
+
+    # Portal HTML starts with Pull & Install disabled and gates it on update_available
+    assert 'id="ghPullBtn" onclick="pullGithub()" disabled' in PORTAL_HTML
+    assert "const updAvail = hasTok && !!d.ota.update_available;" in PORTAL_HTML
+    assert "Pull & Install v${latestVer}" in PORTAL_HTML
+    assert "id=\"ghUpdateStatus\"" in PORTAL_HTML
+    assert DEFAULT_POLL_INTERVAL_SEC == pytest.approx(120.0)
+
+    k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"latest_version": "1.3.5", "update_available": False}})
+    k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"latest_version": "1.3.6", "update_available": True}})
+    assert k1 != k2
+
+    # Background polling detects updates and manual check bypasses poll interval
+    fetch_calls = 0
+    current_remote = {"version": "1.3.5", "artifact_id": 500}
+
+    def fake_fetch(repo: str, token: str, current_version: str = "1.3.5", cached_versions=None) -> GithubArtifactInfo:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        ver = str(current_remote["version"])
+        return GithubArtifactInfo(
+            artifact_id=int(current_remote["artifact_id"]),
+            name="bookoo-lm-pi-deb",
+            created_at="2026-12-08T18:00:00Z",
+            size_bytes=45000,
+            head_sha="abc1234",
+            download_url="https://example.invalid/art.zip",
+            version=ver,
+            update_available=(ver != current_version),
+            current_version=current_version,
+        )
+
+    updater = OtaUpdater(
+        state_dir=tmp_path,
+        env_token="ghp_test_token",
+        current_version="1.3.5",
+        poll_interval_sec=0.08,
+        initial_poll_delay_sec=0.01,
+    )
+    updater._fetch_latest_artifact_meta_sync = fake_fetch  # type: ignore[method-assign]
+    updater.start_polling()
+    try:
+        # Wait for initial automatic poll
+        await asyncio.sleep(0.05)
+        assert fetch_calls >= 1
+        st = updater.get_cached_status()
+        assert st["latest_version"] == "1.3.5"
+        assert st["update_available"] is False
+
+        # Installing when already up to date must be refused
+        with pytest.raises(OtaError, match="Already up to date"):
+            await updater.install_from_github()
+
+        # Simulate a newer release published; manual check bypasses the poll timer immediately
+        current_remote["version"] = "1.3.6"
+        current_remote["artifact_id"] = 501
+        info = await updater.check_github_latest(source="manual")
+        assert info.version == "1.3.6"
+        assert info.update_available is True
+        st2 = updater.get_cached_status()
+        assert st2["latest_version"] == "1.3.6"
+        assert st2["update_available"] is True
+
+        # Wait for next scheduled poll cycle to confirm continuous polling works
+        calls_before = fetch_calls
+        await asyncio.sleep(0.12)
+        assert fetch_calls > calls_before
+    finally:
+        await updater.stop_polling()
