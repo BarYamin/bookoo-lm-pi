@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import socket
 import time
 from typing import Awaitable, Callable, Optional
 
@@ -32,6 +33,10 @@ UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC = 75.0
 STANDBY_SHUTDOWN_DELAY_SEC = 5.0
 PRIORITY_TX_HOLD_SEC = 0.12
 PRIORITY_FRAME_GAP_SEC = 0.035
+NOTIFY_SOCK_SNDBUF_BYTES = 4096
+NOTIFY_PEER_CLOSE_DELAY_SEC = 0.5
+PRIORITY_EAGAIN_RETRIES = 2
+PRIORITY_EAGAIN_BACKOFF_SEC = 0.025
 
 
 class GattService(ServiceInterface):
@@ -154,14 +159,27 @@ class GattCharacteristic(ServiceInterface):
         if self._stop_notify_cb:
             self._stop_notify_cb()
 
-    def send_notification(self, data: bytes) -> None:
+    def send_notification(self, data: bytes, *, priority: bool = False) -> bool:
         if not self._notifying:
-            return
+            return False
         self._value = data
         try:
             self.emit_properties_changed({"Value": data})
+            return True
         except Exception as exc:
             log.debug("Notification emit skipped: %s", exc)
+            return False
+
+    @property
+    def notify_transport(self) -> str:
+        return "dbus-prop" if self._notifying else "idle"
+
+    @property
+    def notify_eagain_count(self) -> int:
+        return 0
+
+    def close_notify_channel(self) -> None:
+        return None
 
     def get_properties(self) -> dict:
         return {
@@ -172,6 +190,162 @@ class GattCharacteristic(ServiceInterface):
                 "Notifying": Variant("b", self._notifying),
             }
         }
+
+
+class NotifyGattCharacteristic(GattCharacteristic):
+    """GATT characteristic supporting BlueZ AcquireNotify (direct SOCK_SEQPACKET fd) with StartNotify fallback."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._notify_sock: Optional[socket.socket] = None
+        self._notify_reader_fd: Optional[int] = None
+        self._notify_mtu: int = 23
+        self._eagain_count: int = 0
+        self._last_eagain_log: float = 0.0
+        self._pending_peer_socks: set[socket.socket] = set()
+
+    @property
+    def notify_transport(self) -> str:
+        if self._notify_sock is not None:
+            return "direct-fd"
+        return "dbus-prop" if self._notifying else "idle"
+
+    @property
+    def notify_eagain_count(self) -> int:
+        return self._eagain_count
+
+    @dbus_property(access=PropertyAccess.READ)
+    def NotifyAcquired(self) -> "b":
+        return self._notify_sock is not None
+
+    @method()
+    def AcquireNotify(self, options: "a{sv}") -> "hq":
+        return self.acquire_notify(options)
+
+    def acquire_notify(self, options: dict) -> list[int]:
+        raw_mtu = options.get("mtu") if isinstance(options, dict) else None
+        try:
+            mtu_val = int(raw_mtu.value if hasattr(raw_mtu, "value") else (raw_mtu or 23))
+        except (TypeError, ValueError):
+            mtu_val = 23
+        mtu = max(23, min(517, mtu_val))
+
+        if self._notify_sock is not None or self._notifying:
+            self._release_notify_sock(notify_stop=True)
+
+        local_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        local_sock.setblocking(False)
+        peer_sock.setblocking(False)
+        try:
+            local_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, NOTIFY_SOCK_SNDBUF_BYTES)
+        except OSError:
+            pass
+
+        self._notify_sock = local_sock
+        self._notify_mtu = mtu
+        self._notifying = True
+        self._eagain_count = 0
+        self._pending_peer_socks.add(peer_sock)
+
+        try:
+            loop = asyncio.get_running_loop()
+            fd_num = local_sock.fileno()
+            loop.add_reader(fd_num, self._on_notify_sock_readable)
+            self._notify_reader_fd = fd_num
+            loop.call_later(NOTIFY_PEER_CLOSE_DELAY_SEC, self._close_peer_sock, peer_sock)
+        except RuntimeError:
+            pass
+
+        log.info("BLE 1E4D AcquireNotify granted (MTU=%d, direct SOCK_SEQPACKET fd)", mtu)
+        if self._start_notify_cb:
+            self._start_notify_cb()
+        return [peer_sock.fileno(), mtu]
+
+    def _close_peer_sock(self, peer_sock: socket.socket) -> None:
+        self._pending_peer_socks.discard(peer_sock)
+        try:
+            peer_sock.close()
+        except OSError:
+            pass
+
+    def _on_notify_sock_readable(self) -> None:
+        sock = self._notify_sock
+        if sock is None:
+            return
+        try:
+            data = sock.recv(1)
+            if not data:
+                self._release_notify_sock(notify_stop=True)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._release_notify_sock(notify_stop=True)
+
+    def _release_notify_sock(self, *, notify_stop: bool) -> None:
+        if self._notify_reader_fd is not None:
+            try:
+                asyncio.get_running_loop().remove_reader(self._notify_reader_fd)
+            except (RuntimeError, ValueError, OSError):
+                pass
+            self._notify_reader_fd = None
+        sock = self._notify_sock
+        self._notify_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        was_notifying = self._notifying
+        self._notifying = False
+        if notify_stop and was_notifying and self._stop_notify_cb:
+            self._stop_notify_cb()
+
+    def close_notify_channel(self) -> None:
+        self._release_notify_sock(notify_stop=False)
+        for sock in list(self._pending_peer_socks):
+            self._close_peer_sock(sock)
+
+    def start_notify(self) -> None:
+        if self._notify_sock is not None:
+            raise DBusError("org.bluez.Error.NotPermitted", "Notify already acquired")
+        super().start_notify()
+
+    def stop_notify(self) -> None:
+        if self._notify_sock is not None:
+            self._release_notify_sock(notify_stop=True)
+            return
+        super().stop_notify()
+
+    def send_notification(self, data: bytes, *, priority: bool = False) -> bool:
+        if not self._notifying:
+            return False
+        sock = self._notify_sock
+        if sock is not None:
+            self._value = data
+            try:
+                sock.send(data)
+                return True
+            except BlockingIOError:
+                self._eagain_count += 1
+                now = time.monotonic()
+                if priority or (now - self._last_eagain_log) >= 2.0:
+                    self._last_eagain_log = now
+                    log.warning(
+                        "BLE 1E4D direct socket full (EAGAIN #%d, priority=%s) — dropping stale frame",
+                        self._eagain_count,
+                        priority,
+                    )
+                return False
+            except OSError as exc:
+                log.info("BLE 1E4D direct notify socket closed by BlueZ: %s", exc)
+                self._release_notify_sock(notify_stop=True)
+                return False
+        return super().send_notification(data, priority=priority)
+
+    def get_properties(self) -> dict:
+        props = super().get_properties()
+        props[GATT_CHAR_IFACE]["NotifyAcquired"] = Variant("b", self._notify_sock is not None)
+        return props
 
 
 class GattApplication(ServiceInterface):
@@ -362,7 +536,7 @@ def build_lunar_gatt_app(
     # 2) ISSC Transparent UART Service (1E4D notify/read/write, 8841 write, 4C8A control point)
     uart_svc = app.add_service(GattService(f"{APP_ROOT_PATH}/service1", acaia.SERVICE_UUID))
     notify_char = uart_svc.add_characteristic(
-        GattCharacteristic(
+        NotifyGattCharacteristic(
             path=f"{APP_ROOT_PATH}/service1/char0",
             service_path=uart_svc.path,
             uuid=acaia.CHAR_NOTIFY_UUID,
@@ -465,6 +639,9 @@ class LineaMiniBluezServer:
         self._priority_tx_task: Optional[asyncio.Task] = None
         self._priority_tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         self._priority_tx_until: float = 0.0
+        self._last_rx_payload: bytes = b""
+        self._last_rx_repeat_count: int = 0
+        self._last_rx_window_start: float = 0.0
         self._info_task: Optional[asyncio.Task] = None
         self._unidentified_watchdog_task: Optional[asyncio.Task] = None
         self._standby_shutdown_task: Optional[asyncio.Task] = None
@@ -483,6 +660,12 @@ class LineaMiniBluezServer:
     @property
     def is_advertising(self) -> bool:
         return self._adv_registered
+
+    @property
+    def notify_transport(self) -> str:
+        if self._notify_char is None:
+            return "idle"
+        return self._notify_char.notify_transport
 
     async def set_advertise_name(self, new_name: str) -> str:
         clean = new_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
@@ -523,7 +706,11 @@ class LineaMiniBluezServer:
 
     async def start(self) -> None:
         self._running = True
-        self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        try:
+            self._bus = await MessageBus(bus_type=BusType.SYSTEM, negotiate_unix_fd=True).connect()
+        except Exception as exc:
+            log.warning("System D-Bus unix FD negotiation failed (%s) — falling back to PropertiesChanged", exc)
+            self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
 
         introspection = await self._bus.introspect(BLUEZ_SERVICE, self._adapter_path)
         adapter_obj = self._bus.get_proxy_object(BLUEZ_SERVICE, self._adapter_path, introspection)
@@ -750,6 +937,8 @@ class LineaMiniBluezServer:
         ):
             if task and not task.done():
                 task.cancel()
+        if self._notify_char is not None:
+            self._notify_char.close_notify_channel()
         if self._mgmt_adv_active:
             await self._unregister_mgmt_adv()
         if self._bus is not None:
@@ -931,7 +1120,7 @@ class LineaMiniBluezServer:
             self._priority_tx_until = max(self._priority_tx_until, time.monotonic() + PRIORITY_TX_HOLD_SEC)
             if self._session.ble_debug:
                 log.info("BLE TX 1E4D INFO [%dB]: %s", len(frame), frame.hex(" ").upper())
-            self._notify_char.send_notification(frame)
+            self._notify_char.send_notification(frame, priority=True)
 
     def _enqueue_priority_frames(self, frames: list[bytes]) -> None:
         if not frames or self._notify_char is None:
@@ -946,7 +1135,7 @@ class LineaMiniBluezServer:
                 for frame in frames:
                     if self._session.ble_debug:
                         log.info("BLE TX 1E4D [%dB]: %s", len(frame), frame.hex(" ").upper())
-                    self._notify_char.send_notification(frame)
+                    self._notify_char.send_notification(frame, priority=True)
                 return
             if self._running:
                 self._priority_tx_task = asyncio.create_task(self._priority_tx_loop(), name="lm-priority-tx")
@@ -970,11 +1159,39 @@ class LineaMiniBluezServer:
             )
             if self._session.ble_debug:
                 log.info("BLE TX 1E4D [%dB]: %s", len(frame), frame.hex(" ").upper())
-            self._notify_char.send_notification(frame)
+            sent = self._notify_char.send_notification(frame, priority=True)
+            retries = 0
+            while not sent and retries < PRIORITY_EAGAIN_RETRIES and self._running and self._session.subscribed:
+                retries += 1
+                await asyncio.sleep(PRIORITY_EAGAIN_BACKOFF_SEC)
+                if self._notify_char is None:
+                    break
+                sent = self._notify_char.send_notification(frame, priority=True)
             if not self._priority_tx_queue.empty():
                 await asyncio.sleep(PRIORITY_FRAME_GAP_SEC)
 
+    def _track_rx_retries(self, payload: bytes) -> None:
+        now = time.monotonic()
+        if payload and payload == self._last_rx_payload and (now - self._last_rx_window_start) <= 4.0:
+            self._last_rx_repeat_count += 1
+            if self._last_rx_repeat_count in (3, 5):
+                transport = self.notify_transport
+                eagain = self._notify_char.notify_eagain_count if self._notify_char else 0
+                log.warning(
+                    "Linea Mini retried command [%s] %dx in %.1fs (1E4D transport=%s, eagain=%d) — notifications may be delayed",
+                    payload.hex(" ").upper(),
+                    self._last_rx_repeat_count,
+                    now - self._last_rx_window_start,
+                    transport,
+                    eagain,
+                )
+        else:
+            self._last_rx_payload = payload
+            self._last_rx_repeat_count = 1
+            self._last_rx_window_start = now
+
     def _handle_write(self, payload: bytes) -> None:
+        self._track_rx_retries(payload)
         actions = self._session.on_mini_write(payload)
         if self._session.paired and self._unidentified_watchdog_task and not self._unidentified_watchdog_task.done():
             self._unidentified_watchdog_task.cancel()
@@ -996,4 +1213,4 @@ class LineaMiniBluezServer:
             if self._notify_char and not self._should_yield_stream_to_priority():
                 for frame in self._session.next_stream_frames():
                     self._notify_char.send_notification(frame)
-            await asyncio.sleep(self._session.stream_interval_ms / 1000.0)
+            await asyncio.sleep(self._session.effective_stream_interval_ms() / 1000.0)

@@ -1368,8 +1368,9 @@ async def test_priority_tx_queue_paces_tare_ack_and_yields_weight_stream() -> No
     sent: list[tuple[float, bytes]] = []
 
     class FakeNotifyChar:
-        def send_notification(self, data: bytes) -> None:
+        def send_notification(self, data: bytes, *, priority: bool = False) -> bool:
             sent.append((_time.monotonic(), data))
+            return True
 
     session = BridgeSession()
     session.keepalive_when_off = True
@@ -1519,3 +1520,74 @@ async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
         assert fetch_calls > calls_before
     finally:
         await updater.stop_polling()
+
+
+@pytest.mark.asyncio
+async def test_acquire_notify_direct_socket_delivers_frames_and_cleans_up_on_hup() -> None:
+    import os
+    from pathlib import Path
+    from dbus_fast import Variant
+    from bookoo_lm_pi.bluez_gatt import NotifyGattCharacteristic
+
+    events: list[str] = []
+    ch = NotifyGattCharacteristic(
+        path="/com/bookoolm/bridge/service1/char0",
+        service_path="/com/bookoolm/bridge/service1",
+        uuid=acaia.CHAR_NOTIFY_UUID,
+        flags=["notify", "read", "write"],
+        start_notify_cb=lambda: events.append("start"),
+        stop_notify_cb=lambda: events.append("stop"),
+    )
+    assert ch.notify_transport == "idle"
+    assert ch.get_properties()["org.bluez.GattCharacteristic1"]["NotifyAcquired"].value is False
+
+    peer_fd, mtu = ch.acquire_notify({"mtu": Variant("q", 247)})
+    assert mtu == 247
+    assert ch.notify_transport == "direct-fd"
+    assert ch.NotifyAcquired is True
+    assert events == ["start"]
+
+    # Duplicate the returned fd the way D-Bus SCM_RIGHTS hands a separate fd to bluetoothd
+    bluez_fd = os.dup(peer_fd)
+    try:
+        frame = acaia.build_ack(0x00)
+        assert ch.send_notification(frame, priority=True) is True
+        received = os.read(bluez_fd, 64)
+        assert received == frame
+
+        # Closing all peer references (after delayed peer_sock close) triggers stop_notify_cb via EPOLLHUP
+        for sock in list(ch._pending_peer_socks):
+            ch._close_peer_sock(sock)
+        os.close(bluez_fd)
+        bluez_fd = -1
+        await asyncio.sleep(0.05)
+        assert events == ["start", "stop"]
+        assert ch.notify_transport == "idle"
+        assert ch.NotifyAcquired is False
+    finally:
+        if bluez_fd >= 0:
+            os.close(bluez_fd)
+        ch.close_notify_channel()
+
+
+def test_idle_keepalive_throttles_to_5hz_and_jumps_to_20hz_with_live_bookoo() -> None:
+    from pathlib import Path
+
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"123456789012345"))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EVENT, bytes([5, 0, 1, 1, 2])))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, bytes([7, 3, 50])))
+    assert session.stream_interval_ms == 50
+
+    # BOOKOO offline -> 0.00g idle keepalive throttles to 200 ms (5 Hz)
+    assert session.effective_stream_interval_ms() == 200
+
+    # BOOKOO live -> immediately runs at full 50 ms (20 Hz)
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(18.5, 0, 80, 0.0))
+    assert session.effective_stream_interval_ms() == 50
+
+    # Service unit disables Wi-Fi power_save on Pi Zero 2 W combo radio
+    svc_text = (Path(__file__).resolve().parents[1] / "systemd" / "bookoo-lm-bridge.service").read_text()
+    assert "iw dev wlan0 set power_save off" in svc_text

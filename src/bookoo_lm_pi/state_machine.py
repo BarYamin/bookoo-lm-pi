@@ -15,6 +15,7 @@ log = logging.getLogger(__name__)
 FRESH_TIMEOUT_SEC = 1.5
 TARE_HOLD_TIMEOUT_SEC = 0.6
 TARE_SETTLE_THRESHOLD_G = 0.3
+IDLE_KEEPALIVE_INTERVAL_MS = 200
 
 
 @dataclass
@@ -277,6 +278,12 @@ class BridgeSession:
                 )
 
         return actions
+
+    def effective_stream_interval_ms(self) -> int:
+        """Uses full requested rate (e.g. 20 Hz) with live BOOKOO, 5 Hz during 0.00g idle keepalive."""
+        if self.is_weight_fresh():
+            return self.stream_interval_ms
+        return max(self.stream_interval_ms, IDLE_KEEPALIVE_INTERVAL_MS)
 
     def next_stream_frames(self) -> list[bytes]:
         """Called every stream_interval_ms to emit fresh weight (and optional timer) notifications."""
