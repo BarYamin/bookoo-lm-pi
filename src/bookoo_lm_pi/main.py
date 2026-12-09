@@ -71,11 +71,23 @@ async def run_daemon(
         if "auto_shutdown_on_standby" in saved
         else True
     )
+    effective_first_drop = (
+        bool(saved["timer_start_on_first_drop"])
+        if "timer_start_on_first_drop" in saved
+        else False
+    )
+    effective_first_drop_threshold = saved.get("first_drop_threshold_g")
 
     session = BridgeSession()
     session.keepalive_when_off = effective_keepalive
     session.ble_debug = effective_ble_debug
     session.auto_shutdown_on_standby = effective_auto_shutdown
+    session.timer_start_on_first_drop = effective_first_drop
+    if effective_first_drop_threshold is not None:
+        try:
+            session.set_first_drop_threshold(float(effective_first_drop_threshold))
+        except (TypeError, ValueError):
+            pass
     ota = OtaUpdater(
         state_dir=state_file.parent,
         github_repo=github_repo,
@@ -138,6 +150,9 @@ async def run_daemon(
                 "timer_running": session.timer_running,
                 "keepalive_when_off": session.keepalive_when_off,
                 "auto_shutdown_on_standby": session.auto_shutdown_on_standby,
+                "timer_start_on_first_drop": session.timer_start_on_first_drop,
+                "first_drop_threshold_g": round(session.first_drop_threshold_g, 1),
+                "awaiting_first_drop": session.awaiting_first_drop,
                 "ble_debug": session.ble_debug,
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
@@ -175,6 +190,21 @@ async def run_daemon(
         )
         return enabled
 
+    async def _set_timer_start_on_first_drop(enabled: bool) -> bool:
+        session.timer_start_on_first_drop = enabled
+        _update_state(state_file, {"timer_start_on_first_drop": enabled})
+        log.info(
+            "Scale timer start trigger set to: %s",
+            f"1st drop (>= {session.first_drop_threshold_g:.1f}g)" if enabled else "In sync with machine valve",
+        )
+        return enabled
+
+    async def _set_first_drop_threshold_g(grams: float) -> float:
+        clamped = session.set_first_drop_threshold(grams)
+        _update_state(state_file, {"first_drop_threshold_g": clamped})
+        log.info("1st-drop timer threshold set to %.1f g", clamped)
+        return clamped
+
     async def _start_pairing() -> int:
         session.start_pairing(180.0)
         await lm_server.sync_advertising()
@@ -211,6 +241,8 @@ async def run_daemon(
             set_advertise_name=_set_name,
             set_keepalive_when_off=_set_keepalive,
             set_auto_shutdown_on_standby=_set_auto_shutdown,
+            set_timer_start_on_first_drop=_set_timer_start_on_first_drop,
+            set_first_drop_threshold_g=_set_first_drop_threshold_g,
             set_ble_debug=_set_ble_debug,
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,

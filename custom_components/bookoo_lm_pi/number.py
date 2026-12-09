@@ -5,18 +5,23 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.const import EntityCategory, UnitOfTime
+from homeassistant.const import EntityCategory, UnitOfMass, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import BookooLmPiConfigEntry
-from .const import BOOKOO_SETTINGS_PATH
+from .const import BOOKOO_SETTINGS_PATH, CONFIG_PATH
 from .coordinator import BookooLmPiCoordinator
 
 
 def _bookoo(data: dict[str, Any] | None) -> dict[str, Any]:
     val = (data or {}).get("bookoo")
+    return val if isinstance(val, dict) else {}
+
+
+def _mini(data: dict[str, Any] | None) -> dict[str, Any]:
+    val = (data or {}).get("mini")
     return val if isinstance(val, dict) else {}
 
 
@@ -31,6 +36,7 @@ async def async_setup_entry(
         [
             BookooBuzzerLevelNumber(coordinator, entry),
             BookooStandbyMinutesNumber(coordinator, entry),
+            BookooFirstDropThresholdNumber(coordinator, entry),
         ]
     )
 
@@ -103,3 +109,31 @@ class BookooStandbyMinutesNumber(_BookooBaseNumber):
     async def async_set_native_value(self, value: float) -> None:
         minutes = max(5, min(30, int(round(value))))
         await self.coordinator.async_post(BOOKOO_SETTINGS_PATH, {"standby_minutes": minutes})
+
+
+class BookooFirstDropThresholdNumber(_BookooBaseNumber):
+    """Weight threshold (0.1..2.0 g) that triggers 1st-drop timer start."""
+
+    _attr_name = "1st-drop timer threshold"
+    _attr_icon = "mdi:water-check-outline"
+    _attr_native_min_value = 0.1
+    _attr_native_max_value = 2.0
+    _attr_native_step = 0.1
+    _attr_native_unit_of_measurement = UnitOfMass.GRAMS
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "first_drop_threshold_g")
+
+    @property
+    def available(self) -> bool:
+        return super(_BookooBaseNumber, self).available
+
+    @property
+    def native_value(self) -> float | None:
+        val = _mini(self.coordinator.data).get("first_drop_threshold_g")
+        return round(float(val), 1) if val is not None else None
+
+    async def async_set_native_value(self, value: float) -> None:
+        grams = round(max(0.1, min(2.0, float(value))), 1)
+        await self.coordinator.async_post(CONFIG_PATH, {"first_drop_threshold_g": grams})

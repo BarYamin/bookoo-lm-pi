@@ -16,6 +16,9 @@ FRESH_TIMEOUT_SEC = 1.5
 TARE_HOLD_TIMEOUT_SEC = 0.6
 TARE_SETTLE_THRESHOLD_G = 0.3
 IDLE_KEEPALIVE_INTERVAL_MS = 200
+DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
+MIN_FIRST_DROP_THRESHOLD_G = 0.1
+MAX_FIRST_DROP_THRESHOLD_G = 2.0
 
 
 @dataclass
@@ -63,6 +66,10 @@ class BridgeSession:
         self._tare_hold_until = 0.0
         self.keepalive_when_off = True
         self.auto_shutdown_on_standby = True
+        self.timer_start_on_first_drop = False
+        self.first_drop_threshold_g = DEFAULT_FIRST_DROP_THRESHOLD_G
+        self._awaiting_first_drop = False
+        self._first_drop_saw_zero = False
         self.ble_debug = False
         self._pairing_until = 0.0
 
@@ -92,6 +99,15 @@ class BridgeSession:
     def timer_running(self) -> bool:
         return self._timer_running
 
+    @property
+    def awaiting_first_drop(self) -> bool:
+        return self._awaiting_first_drop
+
+    def set_first_drop_threshold(self, grams: float) -> float:
+        clamped = round(max(MIN_FIRST_DROP_THRESHOLD_G, min(MAX_FIRST_DROP_THRESHOLD_G, float(grams))), 1)
+        self.first_drop_threshold_g = clamped
+        return clamped
+
     def timer_elapsed_sec(self) -> float:
         total = self._timer_accumulated_sec
         if self._timer_running:
@@ -103,7 +119,8 @@ class BridgeSession:
             return False
         return (self._clock() - self._last_sample_at) <= FRESH_TIMEOUT_SEC
 
-    def update_bookoo_measurement(self, m: BookooMeasurement) -> None:
+    def update_bookoo_measurement(self, m: BookooMeasurement) -> bool:
+        """Updates live BOOKOO state; returns True when armed 1st-drop detection triggers timer start."""
         now = self._clock()
         self.battery_percent = max(0, min(100, m.battery_percent))
         if m.standby_minutes is not None:
@@ -120,16 +137,35 @@ class BridgeSession:
                 self.weight_grams = 0.0
                 self.flow_gps = 0.0
                 self.is_stable = True
-                return
+                return False
         self.weight_grams = m.grams
         if m.flow_gps is not None:
             self.flow_gps = m.flow_gps
         self.is_stable = abs(m.flow_gps or 0.0) < 0.05
 
+        if self._awaiting_first_drop:
+            zero_band = min(0.2, max(0.05, self.first_drop_threshold_g - 0.05))
+            if not self._first_drop_saw_zero:
+                if abs(m.grams) <= zero_band:
+                    self._first_drop_saw_zero = True
+            elif m.grams >= self.first_drop_threshold_g:
+                self._awaiting_first_drop = False
+                self._first_drop_saw_zero = False
+                self._apply_timer(acaia.TimerAction.START)
+                log.info(
+                    "First drop detected (%.2fg >= %.1fg) -> starting BOOKOO timer",
+                    m.grams,
+                    self.first_drop_threshold_g,
+                )
+                return True
+        return False
+
     def mark_bookoo_disconnected(self) -> None:
         self.flow_gps = 0.0
         self._last_sample_at = None
         self._tare_hold_until = 0.0
+        self._awaiting_first_drop = False
+        self._first_drop_saw_zero = False
         self.standby_minutes = None
         self.buzzer_level = None
         self.flow_smoothing = None
@@ -144,6 +180,8 @@ class BridgeSession:
         self.timer_events_enabled = False
         self._timer_tick_counter = 0
         self._tare_hold_until = 0.0
+        self._awaiting_first_drop = False
+        self._first_drop_saw_zero = False
         self._decoder.reset()
 
     def on_mini_unsubscribed(self) -> None:
@@ -156,6 +194,8 @@ class BridgeSession:
         self.timer_events_enabled = False
         self._timer_tick_counter = 0
         self._tare_hold_until = 0.0
+        self._awaiting_first_drop = False
+        self._first_drop_saw_zero = False
         self._decoder.reset()
 
     def unsolicited_info_if_needed(self) -> bytes | None:
@@ -228,17 +268,33 @@ class BridgeSession:
             elif isinstance(cmd, acaia.CmdTimer):
                 if cmd.source.startswith("0x26"):
                     self.lm_gateway_mode = True
-                if cmd.reset_before_start:
-                    self._apply_timer(acaia.TimerAction.RESET)
-                self._apply_timer(cmd.action)
-                log.info(
-                    "Relay: Linea Mini TIMER %s (%s) -> BOOKOO",
-                    cmd.action.label,
-                    cmd.source,
-                )
-                actions.send_bookoo_timer = cmd.action
-                actions.reset_before_start = cmd.reset_before_start
-                actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
+                if cmd.action == acaia.TimerAction.START and self.timer_start_on_first_drop:
+                    if not self._awaiting_first_drop and not self._timer_running:
+                        self._apply_timer(acaia.TimerAction.RESET)
+                        self._awaiting_first_drop = True
+                        self._first_drop_saw_zero = False
+                        actions.send_bookoo_timer = acaia.TimerAction.RESET
+                        actions.reset_before_start = False
+                        log.info(
+                            "Relay: Linea Mini TIMER START (%s) -> armed 1st-drop timer (>= %.1fg)",
+                            cmd.source,
+                            self.first_drop_threshold_g,
+                        )
+                    actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
+                else:
+                    self._awaiting_first_drop = False
+                    self._first_drop_saw_zero = False
+                    if cmd.reset_before_start:
+                        self._apply_timer(acaia.TimerAction.RESET)
+                    self._apply_timer(cmd.action)
+                    log.info(
+                        "Relay: Linea Mini TIMER %s (%s) -> BOOKOO",
+                        cmd.action.label,
+                        cmd.source,
+                    )
+                    actions.send_bookoo_timer = cmd.action
+                    actions.reset_before_start = cmd.reset_before_start
+                    actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
 
             elif isinstance(cmd, acaia.CmdLmExtended):
                 self.lm_gateway_mode = True

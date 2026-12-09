@@ -54,6 +54,8 @@ class PortalCallbacks:
     clear_logs: Callable[[], None]
     set_ble_debug: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_auto_shutdown_on_standby: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_timer_start_on_first_drop: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_first_drop_threshold_g: Optional[Callable[[float], Awaitable[float]]] = None
     tare_start_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     set_bookoo_beep: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
@@ -252,6 +254,17 @@ PORTAL_HTML = """<!doctype html>
       <input type="checkbox" id="autoShutdownCheck" onchange="toggleAutoShutdown(this.checked)" />
       <span>Auto power-off BOOKOO when Linea Mini enters standby</span>
     </label>
+    <label class="toggle-row">
+      <input type="checkbox" id="firstDropCheck" onchange="toggleFirstDrop(this.checked)" />
+      <span>Start scale timer on 1st drop <span class="sub">(OFF = sync with machine valve)</span></span>
+    </label>
+    <div class="ctl-row">
+      <span>1st-drop weight threshold <span class="sub">(0.1–2.0 g)</span></span>
+      <div class="ctl-right">
+        <input type="number" id="firstDropInput" min="0.1" max="2.0" step="0.1" placeholder="0.3" />
+        <button id="firstDropBtn" onclick="setFirstDropThreshold()">Set</button>
+      </div>
+    </div>
     <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
       <div class="sub" style="margin-bottom:6px">
         Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
@@ -316,6 +329,7 @@ PORTAL_HTML = """<!doctype html>
 <script>
 let nameDirty = false;
 let standbyDirty = false;
+let firstDropDirty = false;
 let pairingActive = false;
 let releaseActive = false;
 let lastLogText = '';
@@ -326,6 +340,8 @@ const advInput = document.getElementById('advName');
 advInput.addEventListener('input', () => { nameDirty = true; });
 const standbyInput = document.getElementById('standbyInput');
 standbyInput.addEventListener('input', () => { standbyDirty = true; });
+const firstDropInput = document.getElementById('firstDropInput');
+firstDropInput.addEventListener('input', () => { firstDropDirty = true; });
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -444,6 +460,10 @@ async function poll() {
       : 'Pairing / Test Mode (3m)';
     document.getElementById('keepaliveCheck').checked = !!d.mini.keepalive_when_off;
     document.getElementById('autoShutdownCheck').checked = d.mini.auto_shutdown_on_standby !== false;
+    document.getElementById('firstDropCheck').checked = !!d.mini.timer_start_on_first_drop;
+    if (d.mini.first_drop_threshold_g !== null && d.mini.first_drop_threshold_g !== undefined && !firstDropDirty && document.activeElement !== firstDropInput) {
+      firstDropInput.value = Number(d.mini.first_drop_threshold_g).toFixed(1);
+    }
     document.getElementById('bleDebugCheck').checked = !!d.mini.ble_debug;
 
     if (d.mini.connected) {
@@ -672,6 +692,32 @@ async function toggleAutoShutdown(enabled) {
     body: JSON.stringify({ auto_shutdown_on_standby: enabled })
   });
   toast(enabled ? 'Auto power-off on Mini standby ON' : 'Auto power-off on Mini standby OFF');
+  poll();
+}
+
+async function toggleFirstDrop(enabled) {
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ timer_start_on_first_drop: enabled })
+  });
+  toast(enabled ? 'Scale timer will start on 1st drop' : 'Scale timer synced with machine valve');
+  poll();
+}
+
+async function setFirstDropThreshold() {
+  const val = parseFloat(firstDropInput.value);
+  if (isNaN(val) || val < 0.1 || val > 2.0) {
+    toast('Enter a 1st-drop threshold between 0.1 and 2.0 g');
+    return;
+  }
+  const rounded = Math.round(val * 10) / 10;
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ first_drop_threshold_g: rounded })
+  });
+  firstDropDirty = false;
+  firstDropInput.value = rounded.toFixed(1);
+  toast(`1st-drop threshold set to ${rounded.toFixed(1)} g`);
   poll();
 }
 
@@ -1074,6 +1120,16 @@ class WebPortalServer:
                 resp["auto_shutdown_on_standby"] = await self._cb.set_auto_shutdown_on_standby(
                     bool(req.get("auto_shutdown_on_standby"))
                 )
+            if "timer_start_on_first_drop" in req and self._cb.set_timer_start_on_first_drop is not None:
+                resp["timer_start_on_first_drop"] = await self._cb.set_timer_start_on_first_drop(
+                    bool(req.get("timer_start_on_first_drop"))
+                )
+            if "first_drop_threshold_g" in req and self._cb.set_first_drop_threshold_g is not None:
+                try:
+                    threshold = float(req.get("first_drop_threshold_g"))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "first_drop_threshold_g must be numeric (0.1..2.0)")
+                resp["first_drop_threshold_g"] = await self._cb.set_first_drop_threshold_g(threshold)
             if "ble_debug" in req and self._cb.set_ble_debug is not None:
                 resp["ble_debug"] = await self._cb.set_ble_debug(bool(req.get("ble_debug")))
             return self._json_ok(resp)
@@ -1144,6 +1200,8 @@ class WebPortalServer:
             mini.get("static_mac"),
             round(float(mini.get("timer_s", 0.0)), 1),
             bool(mini.get("timer_running")),
+            bool(mini.get("timer_start_on_first_drop")),
+            round(float(mini.get("first_drop_threshold_g", 0.3)), 1),
             ota.get("latest_version"),
             bool(ota.get("update_available")),
             snap.get("version"),

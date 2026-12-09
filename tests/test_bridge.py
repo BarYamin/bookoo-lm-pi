@@ -1591,3 +1591,86 @@ def test_idle_keepalive_throttles_to_5hz_and_jumps_to_20hz_with_live_bookoo() ->
     # Service unit disables Wi-Fi power_save on Pi Zero 2 W combo radio
     svc_text = (Path(__file__).resolve().parents[1] / "systemd" / "bookoo-lm-bridge.service").read_text()
     assert "iw dev wlan0 set power_save off" in svc_text
+
+
+def test_first_drop_timer_arms_on_valve_and_triggers_at_configured_threshold() -> None:
+    from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
+
+    assert "Start scale timer on 1st drop" in PORTAL_HTML
+    assert "firstDropInput" in PORTAL_HTML
+    assert "timer_start_on_first_drop" in PORTAL_HTML
+    assert "first_drop_threshold_g" in PORTAL_HTML
+
+    k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"timer_start_on_first_drop": False, "first_drop_threshold_g": 0.3}})
+    k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"timer_start_on_first_drop": True, "first_drop_threshold_g": 0.3}})
+    k3 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {"timer_start_on_first_drop": True, "first_drop_threshold_g": 0.8}})
+    assert k1 != k2 and k2 != k3
+
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"123456789012345"))
+    session.timer_start_on_first_drop = True
+    assert session.set_first_drop_threshold(0.01) == pytest.approx(0.1)
+    assert session.set_first_drop_threshold(9.9) == pytest.approx(2.0)
+    assert session.set_first_drop_threshold(0.3) == pytest.approx(0.3)
+
+    # 297.2 g cup sits on scale before brew
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(297.2, 0, 80, 0.0)) is False
+
+    # Linea Mini opens valve (TIMER_START) -> resets BOOKOO, arms 1st drop, does NOT start timer yet
+    act = session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    assert act.send_bookoo_timer == acaia.TimerAction.RESET
+    assert acaia.build_ack(0x00) in act.notify_frames
+    assert session.awaiting_first_drop is True
+    assert session.timer_running is False
+
+    # Pre-tare 297.2 g readings must NOT false-trigger 1st drop
+    now[0] = 100.1
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(297.2, 0, 80, 0.0)) is False
+    assert session.timer_running is False
+
+    # Linea Mini sends TARE -> zero hold activates, then real BOOKOO settles to 0.0 g
+    now[0] = 100.2
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+    now[0] = 100.4
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(297.0, 0, 80, 0.0)) is False
+    now[0] = 100.6
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0)) is False
+    assert session.awaiting_first_drop is True
+
+    # 0.1 g vibration noise stays below 0.3 g threshold -> does NOT trigger
+    now[0] = 103.5
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(0.1, 0, 80, 0.2)) is False
+    assert session.timer_running is False
+
+    # First real drop hits 0.3 g -> returns True and starts virtual timer!
+    now[0] = 103.8
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(0.3, 0, 80, 0.6)) is True
+    assert session.awaiting_first_drop is False
+    assert session.timer_running is True
+
+    # Subsequent weight frames do not re-trigger
+    now[0] = 104.0
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(1.0, 200, 80, 1.5)) is False
+
+    # Valve closes (TIMER_STOP) -> stops cleanly
+    now[0] = 128.8
+    stop_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    assert stop_act.send_bookoo_timer == acaia.TimerAction.STOP
+    assert session.timer_running is False
+    assert session.timer_elapsed_sec() == pytest.approx(25.0, abs=0.1)
+
+    # Custom 0.8 g threshold + empty flush disarm check
+    session.set_first_drop_threshold(0.8)
+    now[0] = 200.0
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    assert session.awaiting_first_drop is True
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0)) is False
+    assert session.update_bookoo_measurement(bookoo.BookooMeasurement(0.5, 0, 80, 0.3)) is False
+    assert session.timer_running is False
+    # Empty flush stops before reaching 0.8 g -> disarms cleanly
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    assert session.awaiting_first_drop is False
+    assert session.timer_running is False
+    assert session.timer_elapsed_sec() == pytest.approx(0.0)

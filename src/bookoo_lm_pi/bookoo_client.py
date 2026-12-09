@@ -420,7 +420,8 @@ class BookooBleClient:
             for m in self._parser.feed(bytes(data)):
                 rx_frames += 1
                 self._observe_scale_timer(m.timer_ms)
-                self._session.update_bookoo_measurement(m)
+                if self._session.update_bookoo_measurement(m):
+                    asyncio.create_task(self.send_timer(acaia.TimerAction.START, reset_before_start=False))
 
         self._parser.reset()
         self._last_scale_timer_ms = None
