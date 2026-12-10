@@ -2137,3 +2137,33 @@ def test_portal_html_inline_javascript_has_valid_syntax() -> None:
         pytest.skip("node not installed")
     proc = subprocess.run([node, "--check"], input=match.group(1), text=True, capture_output=True)
     assert proc.returncode == 0, f"PORTAL_HTML JS syntax error:\n{proc.stderr}"
+
+
+@pytest.mark.asyncio
+async def test_bookoo_manual_pairing_no_autobind_and_dropdown_ui(tmp_path) -> None:
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.web_server import PORTAL_HTML
+
+    session = BridgeSession()
+    state_file = tmp_path / "state.json"
+    client = BookooBleClient(session=session, state_file=state_file)
+    assert client.bound_mac is None
+
+    # Unbound client must not auto-discover or auto-bind
+    assert await client._discover_once() is None
+    assert client.bound_mac is None
+
+    # Explicit bind persists; forget clears and returns to manual unbound state
+    await client.bind_scale("AA:BB:CC:DD:EE:FF", "BOOKOO_SC TEST")
+    assert client.bound_mac == "AA:BB:CC:DD:EE:FF"
+    assert client.bound_name == "BOOKOO_SC TEST"
+
+    await client.forget_scale()
+    assert client.bound_mac is None
+    assert await client._discover_once() is None
+
+    # Portal exposes scan dropdown + explicit Pair Scale + Forget Scale controls
+    assert 'id="scanSelect"' in PORTAL_HTML
+    assert "bindSelectedScale()" in PORTAL_HTML
+    assert 'id="forgetBtn"' in PORTAL_HTML
+    assert "No scale paired — click Scan BOOKOO to choose one" in PORTAL_HTML

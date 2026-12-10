@@ -286,9 +286,15 @@ PORTAL_HTML = """<!doctype html>
     <div class="actions">
       <button class="primary" id="tareBtn" onclick="tareScale()">Tare BOOKOO</button>
       <button id="scanBtn" onclick="scanScales()">Scan BOOKOO</button>
-      <button class="danger" onclick="forgetScale()">Forget Scale</button>
+      <button class="danger" id="forgetBtn" onclick="forgetScale()" disabled>Forget Scale</button>
     </div>
-    <div class="scan-list" id="scanList"></div>
+    <div id="scanPicker" style="display:none;margin-top:10px">
+      <div class="inline">
+        <select id="scanSelect"></select>
+        <button class="primary" id="bindSelBtn" onclick="bindSelectedScale()">Pair Scale</button>
+      </div>
+    </div>
+    <div class="sub" id="scanMsg" style="margin-top:6px"></div>
   </div>
 
   <div class="card">
@@ -440,6 +446,7 @@ const standbyInput = document.getElementById('standbyInput');
 standbyInput.addEventListener('input', () => { standbyDirty = true; });
 const firstDropInput = document.getElementById('firstDropInput');
 firstDropInput.addEventListener('input', () => { firstDropDirty = true; });
+let scannedScales = [];
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -540,13 +547,14 @@ async function poll() {
     relBtn.className = releaseActive ? 'primary' : '';
 
     const bkDot = document.getElementById('bkDot');
-    bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : (releaseActive ? '' : 'wait'));
+    bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : ((d.bookoo.bound_mac && !releaseActive) ? 'wait' : ''));
+    document.getElementById('forgetBtn').disabled = !d.bookoo.bound_mac;
     document.getElementById('bkTitle').textContent = d.bookoo.bound_name ? `BOOKOO · ${d.bookoo.bound_name}` : 'BOOKOO Scale';
     document.getElementById('bkSub').textContent = releaseActive
       ? `Released for official BOOKOO app (${fmtCountdown(relRem)} left)`
       : (d.bookoo.connected
         ? `Connected (${d.bookoo.battery}%) · ${d.bookoo.bound_mac || ''}`
-        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'Auto-listening for first BOOKOO scale...'));
+        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired — click Scan BOOKOO to choose one'));
 
     const lmDot = document.getElementById('lmDot');
     lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : ((d.mini.advertising || d.mini.client_subscribed) ? 'wait' : ''));
@@ -897,27 +905,42 @@ async function toggleRelease() {
 
 async function scanScales() {
   const btn = document.getElementById('scanBtn');
-  const list = document.getElementById('scanList');
+  const picker = document.getElementById('scanPicker');
+  const sel = document.getElementById('scanSelect');
+  const msg = document.getElementById('scanMsg');
   btn.disabled = true; btn.textContent = 'Scanning...';
-  list.innerHTML = '<div class="sub">Scanning 5s — make sure your BOOKOO scale is ON...</div>';
+  picker.style.display = 'none';
+  msg.textContent = 'Scanning 5s — make sure your BOOKOO scale is ON...';
   try {
     const r = await fetch('/api/bookoo/scan', { method: 'POST' });
     const d = await r.json();
-    const scales = d.scales || [];
-    if (!scales.length) {
-      list.innerHTML = '<div class="sub">No BOOKOO scales found nearby.</div>';
+    scannedScales = d.scales || [];
+    sel.innerHTML = '';
+    if (!scannedScales.length) {
+      msg.textContent = 'No BOOKOO scales found nearby.';
     } else {
-      list.innerHTML = scales.map(s => `
-        <div class="scan-item">
-          <div class="info"><strong>${s.name}</strong><div class="sub">${s.address} · ${s.rssi} dBm</div></div>
-          <button class="primary" onclick="bindScale('${s.address}','${s.name.replace(/'/g, '')}')">Bind</button>
-        </div>`).join('');
+      scannedScales.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = s.address;
+        opt.textContent = `${s.name} · ${s.address} (${s.rssi} dBm)`;
+        sel.appendChild(opt);
+      });
+      picker.style.display = 'block';
+      msg.textContent = `Found ${scannedScales.length} BOOKOO scale${scannedScales.length === 1 ? '' : 's'} — choose one and click Pair Scale.`;
     }
   } catch (e) {
-    list.innerHTML = '<div class="sub">Scan failed.</div>';
+    msg.textContent = 'Scan failed.';
   } finally {
     btn.disabled = false; btn.textContent = 'Scan BOOKOO';
   }
+}
+
+async function bindSelectedScale() {
+  const sel = document.getElementById('scanSelect');
+  const addr = sel.value;
+  if (!addr) { toast('Select a BOOKOO scale first'); return; }
+  const match = scannedScales.find(s => s.address === addr);
+  await bindScale(addr, match ? match.name : 'BOOKOO Scale');
 }
 
 async function bindScale(address, name) {
@@ -925,14 +948,17 @@ async function bindScale(address, name) {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ address, name })
   });
-  document.getElementById('scanList').innerHTML = '';
-  toast(`Bound ${name} (${address})`);
+  document.getElementById('scanPicker').style.display = 'none';
+  document.getElementById('scanMsg').textContent = '';
+  toast(`Paired ${name} (${address})`);
   poll();
 }
 
 async function forgetScale() {
   await fetch('/api/bookoo/forget', { method: 'POST' });
-  toast('Cleared bound BOOKOO (auto-bind active)');
+  document.getElementById('scanPicker').style.display = 'none';
+  document.getElementById('scanMsg').textContent = '';
+  toast('Forgot BOOKOO scale — click Scan BOOKOO to pair a scale');
   poll();
 }
 

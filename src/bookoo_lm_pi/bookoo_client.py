@@ -245,7 +245,7 @@ class BookooBleClient:
         self._persisted_battery = None
         self._save_scale(None, None)
         self._session.reset_battery_percent()
-        log.info("Cleared bound BOOKOO scale — auto-bind active")
+        log.info("Cleared bound BOOKOO scale — use Scan BOOKOO in portal to pair")
         await self._disconnect_quietly()
 
     def _observe_scale_timer(self, timer_ms: int, now: Optional[float] = None) -> None:
@@ -354,10 +354,14 @@ class BookooBleClient:
     async def _connection_loop(self) -> None:
         log.info(
             "BOOKOO listener active (%s)",
-            f"bound={self._bound_mac}" if self._bound_mac else "auto-discovering first BOOKOO scale",
+            f"bound={self._bound_mac}" if self._bound_mac else "manual pairing — waiting for portal selection",
         )
         while self._running:
             try:
+                if not self._bound_mac:
+                    await asyncio.sleep(0.5)
+                    continue
+
                 pause_rem = max(self._scan_paused_until, self._released_until) - time.monotonic()
                 if pause_rem > 0:
                     await asyncio.sleep(min(pause_rem, 1.0))
@@ -367,12 +371,6 @@ class BookooBleClient:
                 if device is None:
                     await asyncio.sleep(SCAN_PAUSE_SEC)
                     continue
-
-                if not self._bound_mac:
-                    self._bound_mac = device.address.upper()
-                    self._bound_name = device.name or "BOOKOO"
-                    self._save_scale(self._bound_mac, self._bound_name)
-                    log.info("Auto-bound BOOKOO scale: %s (%s)", self._bound_name, self._bound_mac)
 
                 await self._connect_and_stream(device)
             except asyncio.CancelledError:
@@ -386,6 +384,8 @@ class BookooBleClient:
                 await asyncio.sleep(RECONNECT_DELAY_SEC)
 
     async def _discover_once(self) -> Optional[BLEDevice]:
+        if not self._bound_mac:
+            return None
         async with self._scan_lock:
             self._scanning = True
             try:
