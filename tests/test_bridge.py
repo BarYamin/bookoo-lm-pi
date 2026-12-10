@@ -1994,7 +1994,7 @@ async def test_experimental_bbt_gate_target_dose_parsing_and_reference_curve(tmp
     session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
     session.on_mini_subscribed()
     session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
-    session.on_mini_write(acaia.encode_frame(acaia.MSG_NOTIFICATION_REQUEST, b"\x09\x00\x01\x01\x02\x02\x05\x03\x04"))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EVENT, b"\x09\x00\x01\x01\x02\x02\x05\x03\x04"))
 
     # 1) LM_DISPLAY_CONFIG [5, 1, 104] -> 0x0168 = 36.0 g; LM_MODE_CONFIG [2,0,0] clears it
     session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, bytes([5, 1, 104])))
