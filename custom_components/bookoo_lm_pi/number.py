@@ -37,6 +37,7 @@ async def async_setup_entry(
             BookooBuzzerLevelNumber(coordinator, entry),
             BookooStandbyMinutesNumber(coordinator, entry),
             BookooFirstDropThresholdNumber(coordinator, entry),
+            BookooBrewByTimeTargetNumber(coordinator, entry),
         ]
     )
 
@@ -137,3 +138,31 @@ class BookooFirstDropThresholdNumber(_BookooBaseNumber):
     async def async_set_native_value(self, value: float) -> None:
         grams = round(max(0.1, min(2.0, float(value))), 1)
         await self.coordinator.async_post(CONFIG_PATH, {"first_drop_threshold_g": grams})
+
+
+class BookooBrewByTimeTargetNumber(_BookooBaseNumber):
+    """Experimental Brew-by-Time target duration (5.0..60.0 s)."""
+
+    _attr_name = "Brew-by-Time target (Experimental)"
+    _attr_icon = "mdi:timer-edit-outline"
+    _attr_native_min_value = 5.0
+    _attr_native_max_value = 60.0
+    _attr_native_step = 0.5
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "brew_by_time_sec")
+
+    @property
+    def available(self) -> bool:
+        return super(_BookooBaseNumber, self).available
+
+    @property
+    def native_value(self) -> float | None:
+        val = _mini(self.coordinator.data).get("brew_by_time_sec")
+        return round(float(val), 1) if val is not None else None
+
+    async def async_set_native_value(self, value: float) -> None:
+        sec = round(max(5.0, min(60.0, float(value))), 1)
+        await self.coordinator.async_post(CONFIG_PATH, {"brew_by_time_sec": sec})

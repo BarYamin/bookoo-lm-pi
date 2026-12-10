@@ -78,6 +78,9 @@ async def run_daemon(
         else False
     )
     effective_first_drop_threshold = saved.get("first_drop_threshold_g")
+    effective_bbt_sec = saved.get("brew_by_time_sec")
+    effective_bbt_from_first_drop = bool(saved.get("brew_by_time_from_first_drop", False))
+    effective_bbt_enabled = bool(saved.get("brew_by_time_enabled", False))
 
     shot_tracker = ShotTracker(shots_file=state_file.parent / "shots.json")
     session = BridgeSession(shot_tracker=shot_tracker)
@@ -90,6 +93,18 @@ async def run_daemon(
             session.set_first_drop_threshold(float(effective_first_drop_threshold))
         except (TypeError, ValueError):
             pass
+    if effective_bbt_sec is not None:
+        try:
+            session.set_brew_by_time_sec(float(effective_bbt_sec))
+        except (TypeError, ValueError):
+            pass
+    session.brew_by_time_from_first_drop = effective_bbt_from_first_drop
+    if effective_bbt_enabled:
+        try:
+            session.set_brew_by_time_enabled(True)
+        except ValueError:
+            session.brew_by_time_enabled = False
+            _update_state(state_file, {"brew_by_time_enabled": False})
     ota = OtaUpdater(
         state_dir=state_file.parent,
         github_repo=github_repo,
@@ -125,6 +140,7 @@ async def run_daemon(
 
     def _get_status() -> dict[str, Any]:
         shot_tracker.tick()
+        bbt_ref = session.bbt_reference_profile().to_status_dict()
         return {
             "bookoo": {
                 "connected": bookoo_client.is_connected,
@@ -157,6 +173,12 @@ async def run_daemon(
                 "timer_start_on_first_drop": session.timer_start_on_first_drop,
                 "first_drop_threshold_g": round(session.first_drop_threshold_g, 1),
                 "awaiting_first_drop": session.awaiting_first_drop,
+                "target_dose_g": session.target_dose_g,
+                "brew_by_time_enabled": session.brew_by_time_enabled,
+                "brew_by_time_sec": round(session.brew_by_time_sec, 1),
+                "brew_by_time_from_first_drop": session.brew_by_time_from_first_drop,
+                "brew_by_time_active": session.brew_by_time_active,
+                "brew_by_time": bbt_ref,
                 "ble_debug": session.ble_debug,
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
@@ -210,6 +232,39 @@ async def run_daemon(
         log.info("1st-drop timer threshold set to %.1f g", clamped)
         return clamped
 
+    async def _set_brew_by_time_enabled(enabled: bool) -> bool:
+        updated = session.set_brew_by_time_enabled(enabled)
+        _update_state(state_file, {"brew_by_time_enabled": updated})
+        log.info(
+            "Brew-by-Time (Experimental): %s (target=%.1fs, from_first_drop=%s)",
+            "ENABLED" if updated else "DISABLED",
+            session.brew_by_time_sec,
+            session.brew_by_time_from_first_drop,
+        )
+        return updated
+
+    async def _set_brew_by_time_sec(seconds: float) -> float:
+        clamped = session.set_brew_by_time_sec(seconds)
+        _update_state(state_file, {"brew_by_time_sec": clamped})
+        log.info("Brew-by-Time (Experimental) target set to %.1f s", clamped)
+        return clamped
+
+    async def _set_brew_by_time_from_first_drop(enabled: bool) -> bool:
+        session.brew_by_time_from_first_drop = bool(enabled)
+        _update_state(state_file, {"brew_by_time_from_first_drop": session.brew_by_time_from_first_drop})
+        log.info(
+            "Brew-by-Time (Experimental) start reference set to: %s",
+            "1st drop" if session.brew_by_time_from_first_drop else "valve open",
+        )
+        return session.brew_by_time_from_first_drop
+
+    def _clear_shots() -> None:
+        shot_tracker.clear_history()
+        if session.brew_by_time_enabled:
+            session.set_brew_by_time_enabled(False)
+            _update_state(state_file, {"brew_by_time_enabled": False})
+            log.info("Disabled Brew-by-Time because BBW reference shot history was cleared")
+
     async def _start_pairing() -> int:
         session.start_pairing(180.0)
         await lm_server.sync_advertising()
@@ -248,12 +303,15 @@ async def run_daemon(
             set_auto_shutdown_on_standby=_set_auto_shutdown,
             set_timer_start_on_first_drop=_set_timer_start_on_first_drop,
             set_first_drop_threshold_g=_set_first_drop_threshold_g,
+            set_brew_by_time_enabled=_set_brew_by_time_enabled,
+            set_brew_by_time_sec=_set_brew_by_time_sec,
+            set_brew_by_time_from_first_drop=_set_brew_by_time_from_first_drop,
             set_ble_debug=_set_ble_debug,
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,
             clear_logs=log_buffer.clear,
             get_shots=shot_tracker.get_history,
-            clear_shots=shot_tracker.clear_history,
+            clear_shots=_clear_shots,
             ota_save_token=_ota_save_token,
             ota_github_check=_ota_github_check,
             ota_github_install=ota.install_from_github,

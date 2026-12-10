@@ -56,6 +56,9 @@ class PortalCallbacks:
     set_auto_shutdown_on_standby: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_timer_start_on_first_drop: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_first_drop_threshold_g: Optional[Callable[[float], Awaitable[float]]] = None
+    set_brew_by_time_enabled: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_brew_by_time_sec: Optional[Callable[[float], Awaitable[float]]] = None
+    set_brew_by_time_from_first_drop: Optional[Callable[[bool], Awaitable[bool]]] = None
     tare_start_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     set_bookoo_beep: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
@@ -211,6 +214,16 @@ PORTAL_HTML = """<!doctype html>
   }
   .shot-row.active { border-color: #2196f3; background: #17212b; }
   .shot-row code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #fff; }
+  .exp-box {
+    background: #231e12; border: 1px solid #6b551c; border-radius: 10px;
+    padding: 9px 11px; margin-bottom: 10px; font-size: 0.77rem; color: #ffe082; line-height: 1.4;
+  }
+  .exp-prog {
+    height: 7px; border-radius: 999px; background: #11151a; border: 1px solid #2b313a;
+    overflow: hidden; margin: 6px 0 8px;
+  }
+  .exp-prog > div { height: 100%; background: #4fc3f7; transition: width 0.25s; }
+  .exp-prog.ready > div { background: var(--green); }
 </style>
 </head>
 <body>
@@ -331,6 +344,33 @@ PORTAL_HTML = """<!doctype html>
         <button id="releaseBtn" onclick="toggleRelease()">Release BOOKOO (5 min)</button>
       </div>
     </div>
+  </div>
+
+  <div class="card">
+    <div class="shot-hdr">
+      <h2>Brew-by-Time</h2>
+      <span class="badge fast">EXPERIMENTAL</span>
+    </div>
+    <div class="exp-box">
+      <strong>Experimental disclaimer:</strong> Streams a synthetic weight curve shaped from your real BBW shots so the Linea Mini closes its valve at your target time while landing on your active Dose target (0.0 g error). Requires <strong>Dose 1</strong> or <strong>Dose 2</strong> mode (not Continuous). Although shaped to preserve La Marzocco's adaptive drip predictor, synthetic curves may still affect drip prediction over time — monitor your next BBW shot after switching back.
+    </div>
+    <div class="sub" id="bbtStatusText">Checking BBW reference data...</div>
+    <div class="exp-prog" id="bbtProg"><div id="bbtProgBar" style="width:0%"></div></div>
+    <label class="toggle-row" style="margin-top:6px">
+      <input type="checkbox" id="bbtEnableCheck" onchange="toggleBbtEnabled(this.checked)" disabled />
+      <span>Enable Brew-by-Time (Experimental) <span class="sub" id="bbtDoseHint"></span></span>
+    </label>
+    <div class="ctl-row">
+      <span>Target brew time <span class="sub">(5–60 s)</span></span>
+      <div class="ctl-right">
+        <input type="number" id="bbtSecInput" min="5" max="60" step="0.5" placeholder="28.0" />
+        <button id="bbtSecBtn" onclick="setBbtSec()">Set</button>
+      </div>
+    </div>
+    <label class="toggle-row">
+      <input type="checkbox" id="bbtFirstDropCheck" onchange="toggleBbtFirstDrop(this.checked)" />
+      <span>Count time from 1st drop <span class="sub">(requires BOOKOO on; falls back to valve open if off)</span></span>
+    </label>
   </div>
 
   <div class="card">
@@ -522,6 +562,26 @@ async function poll() {
     if (d.mini.first_drop_threshold_g !== null && d.mini.first_drop_threshold_g !== undefined && !firstDropDirty && document.activeElement !== firstDropInput) {
       firstDropInput.value = Number(d.mini.first_drop_threshold_g).toFixed(1);
     }
+    const bbt = d.mini.brew_by_time || {};
+    const bbtReady = !!bbt.ready;
+    const bbtRefs = Number(bbt.reference_shots || 0);
+    const bbtMin = Math.max(1, Number(bbt.min_reference_shots || 3));
+    const bbtPct = Math.min(100, Math.round((bbtRefs / bbtMin) * 100));
+    document.getElementById('bbtStatusText').textContent = bbt.status_text || `Gathering BBW data (${bbtRefs}/${bbtMin} real BBW shots)`;
+    const bbtProg = document.getElementById('bbtProg');
+    bbtProg.className = 'exp-prog' + (bbtReady ? ' ready' : '');
+    document.getElementById('bbtProgBar').style.width = `${bbtPct}%`;
+    const bbtChk = document.getElementById('bbtEnableCheck');
+    bbtChk.disabled = !bbtReady;
+    bbtChk.checked = bbtReady && !!d.mini.brew_by_time_enabled;
+    const doseTxt = (d.mini.target_dose_g !== null && d.mini.target_dose_g !== undefined)
+      ? `(active Dose ${Number(d.mini.target_dose_g).toFixed(1)}g)`
+      : (d.mini.connected ? '(select Dose 1 or 2 — Continuous won\x27t auto-stop)' : '');
+    document.getElementById('bbtDoseHint').textContent = doseTxt;
+    document.getElementById('bbtFirstDropCheck').checked = !!d.mini.brew_by_time_from_first_drop;
+    if (d.mini.brew_by_time_sec !== null && d.mini.brew_by_time_sec !== undefined && !bbtSecDirty && document.activeElement !== bbtSecInput) {
+      bbtSecInput.value = Number(d.mini.brew_by_time_sec).toFixed(1);
+    }
     document.getElementById('bleDebugCheck').checked = !!d.mini.ble_debug;
 
     if (d.mini.connected) {
@@ -607,6 +667,48 @@ async function poll() {
 let cachedShots = [];
 let lastShotIdSeen = '__init__';
 let selectedShotId = null;
+let bbtSecDirty = false;
+const bbtSecInput = document.getElementById('bbtSecInput');
+bbtSecInput.addEventListener('input', () => { bbtSecDirty = true; });
+
+async function toggleBbtEnabled(enabled) {
+  const r = await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ brew_by_time_enabled: enabled })
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    toast(d.error || 'Need more BBW shots before enabling Brew-by-Time');
+    document.getElementById('bbtEnableCheck').checked = false;
+  } else {
+    toast(d.brew_by_time_enabled ? 'Brew-by-Time (Experimental) ON' : 'Brew-by-Time OFF (standard BBW)');
+  }
+  poll();
+}
+
+async function setBbtSec() {
+  const val = parseFloat(bbtSecInput.value);
+  if (isNaN(val) || val < 5 || val > 60) { toast('Enter 5–60 s'); return; }
+  const r = await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ brew_by_time_sec: val })
+  });
+  const d = await r.json();
+  if (!r.ok) { toast(d.error || 'Failed to set target time'); return; }
+  bbtSecDirty = false;
+  bbtSecInput.value = Number(d.brew_by_time_sec).toFixed(1);
+  toast(`Brew-by-Time target set to ${Number(d.brew_by_time_sec).toFixed(1)} s`);
+  poll();
+}
+
+async function toggleBbtFirstDrop(enabled) {
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ brew_by_time_from_first_drop: enabled })
+  });
+  toast(enabled ? 'Brew-by-Time counts from 1st drop' : 'Brew-by-Time counts from valve open');
+  poll();
+}
 
 function fmtShotWhen(iso) {
   if (!iso) return '--';
@@ -666,8 +768,11 @@ function renderSelectedShot() {
   badge.className = 'badge ' + (shot.dial_in_tag || 'balanced');
   badge.textContent = shot.dial_in_label || 'Balanced';
   hint.textContent = shot.dial_in_hint || '';
+  const errTxt = (shot.target_dose_g !== null && shot.target_dose_g !== undefined && shot.yield_error_g !== null && shot.yield_error_g !== undefined)
+    ? ` · target ${Number(shot.target_dose_g).toFixed(1)}g (${shot.yield_error_g >= 0 ? '+' : ''}${Number(shot.yield_error_g).toFixed(1)}g)`
+    : '';
   document.getElementById('shotYield').textContent =
-    `${Number(shot.final_weight_g).toFixed(1)}g (${Number(shot.valve_cut_g).toFixed(1)} + ${Number(shot.drip_tail_g).toFixed(1)})`;
+    `${Number(shot.final_weight_g).toFixed(1)}g (${Number(shot.valve_cut_g).toFixed(1)} + ${Number(shot.drip_tail_g).toFixed(1)})${errTxt}`;
   const fd = (shot.first_drop_s !== null && shot.first_drop_s !== undefined) ? `${Number(shot.first_drop_s).toFixed(1)}s` : '--';
   document.getElementById('shotTime').textContent = `${fd} / ${Number(shot.extraction_time_s).toFixed(1)}s`;
   document.getElementById('shotFlow').textContent =
@@ -683,7 +788,8 @@ function renderSelectedShot() {
     row.className = 'shot-row' + (s.id === selectedShotId ? ' active' : '');
     const t = fmtShotWhen(s.started_at);
     const fdTxt = (s.first_drop_s !== null && s.first_drop_s !== undefined) ? `${Number(s.first_drop_s).toFixed(1)}s` : '--';
-    row.innerHTML = `<span><code>${Number(s.final_weight_g).toFixed(1)}g</code> in <code>${Number(s.extraction_time_s).toFixed(1)}s</code> (1st ${fdTxt}) · ${t}</span><span class="badge ${s.dial_in_tag || 'balanced'}">${s.dial_in_label || 'Balanced'}</span>`;
+    const modeTag = s.brew_mode === 'bbt' ? ' · BBT' : '';
+    row.innerHTML = `<span><code>${Number(s.final_weight_g).toFixed(1)}g</code> in <code>${Number(s.extraction_time_s).toFixed(1)}s</code> (1st ${fdTxt})${modeTag} · ${t}</span><span class="badge ${s.dial_in_tag || 'balanced'}">${s.dial_in_label || 'Balanced'}</span>`;
     row.onclick = () => { selectedShotId = s.id; renderSelectedShot(); };
     hist.appendChild(row);
   });
@@ -1304,6 +1410,23 @@ class WebPortalServer:
                 except (TypeError, ValueError):
                     return self._json_err("400 Bad Request", "first_drop_threshold_g must be numeric (0.1..2.0)")
                 resp["first_drop_threshold_g"] = await self._cb.set_first_drop_threshold_g(threshold)
+            if "brew_by_time_sec" in req and self._cb.set_brew_by_time_sec is not None:
+                try:
+                    sec = float(req.get("brew_by_time_sec"))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "brew_by_time_sec must be numeric (5..60)")
+                resp["brew_by_time_sec"] = await self._cb.set_brew_by_time_sec(sec)
+            if "brew_by_time_from_first_drop" in req and self._cb.set_brew_by_time_from_first_drop is not None:
+                resp["brew_by_time_from_first_drop"] = await self._cb.set_brew_by_time_from_first_drop(
+                    bool(req.get("brew_by_time_from_first_drop"))
+                )
+            if "brew_by_time_enabled" in req and self._cb.set_brew_by_time_enabled is not None:
+                try:
+                    resp["brew_by_time_enabled"] = await self._cb.set_brew_by_time_enabled(
+                        bool(req.get("brew_by_time_enabled"))
+                    )
+                except ValueError as exc:
+                    return self._json_err("400 Bad Request", str(exc))
             if "ble_debug" in req and self._cb.set_ble_debug is not None:
                 resp["ble_debug"] = await self._cb.set_ble_debug(bool(req.get("ble_debug")))
             return self._json_ok(resp)
@@ -1362,6 +1485,7 @@ class WebPortalServer:
         mini = snap.get("mini") or {}
         ota = snap.get("ota") or {}
         last_shot = snap.get("last_shot") or {}
+        bbt = mini.get("brew_by_time") or {}
         return (
             bool(bookoo.get("connected")),
             bool(bookoo.get("fresh")),
@@ -1386,6 +1510,12 @@ class WebPortalServer:
             bool(mini.get("timer_running")),
             bool(mini.get("timer_start_on_first_drop")),
             round(float(mini.get("first_drop_threshold_g", 0.3)), 1),
+            mini.get("target_dose_g"),
+            bool(mini.get("brew_by_time_enabled")),
+            round(float(mini.get("brew_by_time_sec", 28.0)), 1),
+            bool(mini.get("brew_by_time_from_first_drop")),
+            bool(bbt.get("ready")),
+            int(bbt.get("reference_shots") or 0),
             ota.get("latest_version"),
             bool(ota.get("update_available")),
             last_shot.get("id"),

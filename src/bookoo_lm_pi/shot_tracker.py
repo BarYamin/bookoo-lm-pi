@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import statistics
 import time
 from dataclasses import dataclass, field
@@ -20,6 +21,21 @@ CUP_LIFT_DROP_G = 10.0
 CURVE_STEP_SEC = 0.5
 MAX_CURVE_POINTS = 240
 DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
+
+BBT_MIN_REFERENCE_SHOTS = 3
+BBT_MIN_TIME_SEC = 5.0
+BBT_MAX_TIME_SEC = 60.0
+BBT_DEFAULT_TIME_SEC = 28.0
+BBT_DRIP_REPLAY_SEC = 1.5
+BBT_POST_STOP_HOLD_SEC = 4.0
+BBT_FIRST_DROP_FALLBACK_SEC = 15.0
+BBT_DISCLAIMER = (
+    "Experimental: streams a synthetic reference-shaped weight curve to the Linea Mini so it "
+    "stops at your target time while landing on your active Dose target (0.0 g error). Requires "
+    "Dose 1 or Dose 2 mode (not Continuous). Although shaped from your real BBW shots to preserve "
+    "La Marzocco's adaptive drip predictor, synthetic curves may still affect drip prediction — "
+    "monitor your next BBW shot after switching back."
+)
 
 
 @dataclass
@@ -50,6 +66,9 @@ class ShotRecord:
     dial_in_label: str
     dial_in_hint: str
     channeling_detected: bool
+    brew_mode: str = "bbw"
+    target_dose_g: Optional[float] = None
+    yield_error_g: Optional[float] = None
     curve: list[list[float]] = field(default_factory=list)
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -69,6 +88,9 @@ class ShotRecord:
             "dial_in_label": self.dial_in_label,
             "dial_in_hint": self.dial_in_hint,
             "channeling_detected": self.channeling_detected,
+            "brew_mode": self.brew_mode,
+            "target_dose_g": self.target_dose_g,
+            "yield_error_g": self.yield_error_g,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -86,6 +108,11 @@ class ShotRecord:
                 if isinstance(pt, list) and len(pt) >= 3:
                     curve.append([round(float(pt[0]), 2), round(float(pt[1]), 2), round(float(pt[2]), 2)])
             first_drop = raw.get("first_drop_s")
+            target_dose = raw.get("target_dose_g")
+            yield_err = raw.get("yield_error_g")
+            mode = str(raw.get("brew_mode") or "bbw").strip().lower()
+            if mode not in ("bbw", "bbt"):
+                mode = "bbw"
             return cls(
                 shot_id=str(raw["id"]),
                 started_at=str(raw["started_at"]),
@@ -101,10 +128,163 @@ class ShotRecord:
                 dial_in_label=str(raw.get("dial_in_label") or "Balanced"),
                 dial_in_hint=str(raw.get("dial_in_hint") or ""),
                 channeling_detected=bool(raw.get("channeling_detected", False)),
+                brew_mode=mode,
+                target_dose_g=round(float(target_dose), 1) if target_dose is not None else None,
+                yield_error_g=round(float(yield_err), 2) if yield_err is not None else None,
                 curve=curve[:MAX_CURVE_POINTS],
             )
         except Exception:
             return None
+
+
+@dataclass
+class BbtReferenceProfile:
+    """Learned extraction shape & cutoff physics from real BBW shots (never synthetic BBT)."""
+
+    reference_shots: int
+    min_required_shots: int
+    ready: bool
+    median_lead_time_s: float
+    median_cut_flow_gps: float
+    median_drip_tail_g: float
+    normalized_curve: list[tuple[float, float]]
+
+    def to_status_dict(self) -> dict[str, Any]:
+        remaining = max(0, self.min_required_shots - self.reference_shots)
+        if self.ready:
+            reason = (
+                f"Ready ({self.reference_shots} real BBW shots · "
+                f"~{self.median_lead_time_s:.2f}s lead, {self.median_cut_flow_gps:.1f} g/s cutoff)"
+            )
+        else:
+            plural = "shot" if remaining == 1 else "shots"
+            reason = (
+                f"Gathering BBW data ({self.reference_shots}/{self.min_required_shots} real BBW shots) — "
+                f"pull {remaining} more Brew-by-Weight {plural} so the bridge learns your cutoff flow & drip-tail."
+            )
+        return {
+            "ready": self.ready,
+            "reference_shots": self.reference_shots,
+            "min_reference_shots": self.min_required_shots,
+            "learned_lead_time_s": round(self.median_lead_time_s, 2) if self.ready else None,
+            "learned_cut_flow_gps": round(self.median_cut_flow_gps, 2) if self.ready else None,
+            "learned_drip_tail_g": round(self.median_drip_tail_g, 2) if self.ready else None,
+            "status_text": reason,
+            "disclaimer": BBT_DISCLAIMER,
+        }
+
+
+class BbtCurveSynthesizer:
+    """Generates a reference-shaped synthetic weight curve + 0.0g-error drip-tail for Brew-by-Time."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._state: str = "idle"  # "idle" | "waiting_first_drop" | "ramping" | "settling"
+        self._started_mono: float = 0.0
+        self._count_started_mono: float = 0.0
+        self._stop_mono: float = 0.0
+        self._target_dose_g: float = 36.0
+        self._target_time_sec: float = BBT_DEFAULT_TIME_SEC
+        self._expected_cut_g: float = 34.0
+        self._cut_flow_gps: float = 2.0
+        self._curve: list[tuple[float, float]] = [(0.0, 0.0), (1.0, 1.0)]
+        self._current_g: float = 0.0
+        self._stop_g: float = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._state != "idle"
+
+    def start(
+        self,
+        target_dose_g: float,
+        target_time_sec: float,
+        from_first_drop: bool,
+        bookoo_live: bool,
+        profile: BbtReferenceProfile,
+    ) -> None:
+        now = self._clock()
+        self._started_mono = now
+        self._count_started_mono = now
+        self._stop_mono = 0.0
+        self._target_dose_g = max(5.0, float(target_dose_g))
+        self._target_time_sec = max(BBT_MIN_TIME_SEC, min(BBT_MAX_TIME_SEC, float(target_time_sec)))
+        self._cut_flow_gps = max(0.8, min(2.8, float(profile.median_cut_flow_gps)))
+        lead_g = self._cut_flow_gps * max(0.4, min(1.8, float(profile.median_lead_time_s)))
+        self._expected_cut_g = max(5.0, min(self._target_dose_g - 0.5, self._target_dose_g - lead_g))
+        self._curve = list(profile.normalized_curve) if len(profile.normalized_curve) >= 2 else [(0.0, 0.0), (1.0, 1.0)]
+        self._current_g = 0.0
+        self._stop_g = 0.0
+        self._state = "waiting_first_drop" if (from_first_drop and bookoo_live) else "ramping"
+
+    def on_first_drop(self) -> None:
+        if self._state == "waiting_first_drop":
+            self._count_started_mono = self._clock()
+            self._state = "ramping"
+
+    def on_valve_close(self) -> None:
+        if self._state in ("waiting_first_drop", "ramping"):
+            self._stop_mono = self._clock()
+            self._stop_g = self._current_g
+            self._state = "settling"
+
+    def reset(self) -> None:
+        self._state = "idle"
+        self._current_g = 0.0
+
+    def sample(self) -> Optional[tuple[float, bool]]:
+        """Returns (synthetic_grams, is_stable) while BBT is active, else None."""
+        if self._state == "idle":
+            return None
+        now = self._clock()
+
+        if self._state == "waiting_first_drop":
+            if (now - self._started_mono) >= BBT_FIRST_DROP_FALLBACK_SEC:
+                self._count_started_mono = now
+                self._state = "ramping"
+            else:
+                self._current_g = 0.0
+                return (0.0, True)
+
+        if self._state == "ramping":
+            elapsed = max(0.0, now - self._count_started_mono)
+            if elapsed <= self._target_time_sec:
+                u = elapsed / max(0.1, self._target_time_sec)
+                w = self._interp_curve(u) * self._expected_cut_g
+            else:
+                # Gentle post-target ramp at learned cutoff flow until Linea Mini sends TIMER_STOP
+                over_s = elapsed - self._target_time_sec
+                w = min(self._target_dose_g + 1.5, self._expected_cut_g + over_s * self._cut_flow_gps)
+            self._current_g = round(max(0.0, w), 2)
+            return (self._current_g, self._current_g < 0.05)
+
+        # Settling after TIMER_STOP: replay smooth 1.5s exponential drip-tail to exact target_dose_g
+        dt = max(0.0, now - self._stop_mono)
+        if dt < BBT_DRIP_REPLAY_SEC:
+            delta = self._target_dose_g - self._stop_g
+            w = self._target_dose_g - delta * math.exp(-dt / 0.45)
+            self._current_g = round(max(0.0, w), 2)
+            return (self._current_g, False)
+        if dt < (BBT_DRIP_REPLAY_SEC + BBT_POST_STOP_HOLD_SEC):
+            self._current_g = round(self._target_dose_g, 2)
+            return (self._current_g, True)
+
+        self._state = "idle"
+        return None
+
+    def _interp_curve(self, u: float) -> float:
+        clamped_u = max(0.0, min(1.0, u))
+        pts = self._curve
+        if clamped_u <= pts[0][0]:
+            return pts[0][1]
+        for idx in range(1, len(pts)):
+            u1, y1 = pts[idx]
+            if clamped_u <= u1:
+                u0, y0 = pts[idx - 1]
+                span = max(1e-6, u1 - u0)
+                frac = (clamped_u - u0) / span
+                return max(0.0, min(1.0, y0 + frac * (y1 - y0)))
+        return pts[-1][1]
 
 
 def detect_channeling(
@@ -212,6 +392,8 @@ class ShotTracker:
         self._started_mono: float = 0.0
         self._started_utc: str = ""
         self._threshold_g: float = DEFAULT_FIRST_DROP_THRESHOLD_G
+        self._active_brew_mode: str = "bbw"
+        self._active_target_dose_g: Optional[float] = None
         self._saw_zero: bool = False
         self._first_drop_s: Optional[float] = None
         self._valve_closed_mono: float = 0.0
@@ -229,6 +411,10 @@ class ShotTracker:
         return self._state != "idle"
 
     @property
+    def first_drop_detected(self) -> bool:
+        return self._state == "brewing" and self._first_drop_s is not None
+
+    @property
     def last_shot(self) -> Optional[ShotRecord]:
         return self._history[0] if self._history else None
 
@@ -244,7 +430,74 @@ class ShotTracker:
         self._save_history()
         log.info("Cleared shot history")
 
-    def on_valve_open(self, first_drop_threshold_g: float = DEFAULT_FIRST_DROP_THRESHOLD_G) -> None:
+    def build_bbt_reference_profile(self, min_shots: int = BBT_MIN_REFERENCE_SHOTS) -> BbtReferenceProfile:
+        """Builds a reference cutoff & curve profile exclusively from real BBW shots."""
+        valid = [
+            s
+            for s in self._history
+            if s.brew_mode == "bbw"
+            and s.final_weight_g >= 10.0
+            and s.valve_cut_g >= 5.0
+            and s.valve_time_s >= 8.0
+            and len(s.curve) >= 6
+        ]
+        recent = valid[:10]
+        count = len(valid)
+        ready = count >= min_shots
+
+        lead_times: list[float] = []
+        cut_flows: list[float] = []
+        drip_tails: list[float] = []
+
+        for s in recent:
+            pre_cut_flows = [pt[2] for pt in s.curve if pt[0] <= s.valve_time_s and pt[2] > 0.2]
+            tail_flows = pre_cut_flows[-3:] if pre_cut_flows else [s.avg_flow_gps]
+            cut_f = max(0.8, min(2.8, statistics.median(tail_flows)))
+            cut_flows.append(cut_f)
+            drip_tails.append(max(0.0, s.drip_tail_g))
+            ref_target = s.target_dose_g if (s.target_dose_g is not None and s.target_dose_g > s.valve_cut_g) else s.final_weight_g
+            lead_g = max(0.5, ref_target - s.valve_cut_g)
+            lead_times.append(max(0.4, min(1.8, lead_g / cut_f)))
+
+        med_lead = statistics.median(lead_times) if lead_times else 1.0
+        med_flow = statistics.median(cut_flows) if cut_flows else 1.8
+        med_drip = statistics.median(drip_tails) if drip_tails else 1.5
+
+        # Pick the most recent balanced BBW shot (else most recent valid BBW shot) for curve shape
+        exemplar = next((s for s in recent if s.dial_in_tag == "balanced"), recent[0] if recent else None)
+        norm_curve: list[tuple[float, float]] = [(0.0, 0.0), (1.0, 1.0)]
+        if exemplar is not None and exemplar.valve_time_s > 0 and exemplar.valve_cut_g > 0:
+            pts: list[tuple[float, float]] = [(0.0, 0.0)]
+            max_y = 0.0
+            for t_s, g_val, _ in exemplar.curve:
+                if t_s <= 0.0 or t_s > exemplar.valve_time_s:
+                    continue
+                u = min(1.0, t_s / exemplar.valve_time_s)
+                y = max(max_y, min(1.0, g_val / exemplar.valve_cut_g))
+                max_y = y
+                pts.append((round(u, 4), round(y, 4)))
+            if pts[-1][0] < 1.0 or pts[-1][1] < 1.0:
+                pts.append((1.0, 1.0))
+            if len(pts) >= 4:
+                norm_curve = pts
+
+        return BbtReferenceProfile(
+            reference_shots=count,
+            min_required_shots=min_shots,
+            ready=ready,
+            median_lead_time_s=med_lead,
+            median_cut_flow_gps=med_flow,
+            median_drip_tail_g=med_drip,
+            normalized_curve=norm_curve,
+        )
+
+    def on_valve_open(
+        self,
+        first_drop_threshold_g: float = DEFAULT_FIRST_DROP_THRESHOLD_G,
+        *,
+        brew_mode: str = "bbw",
+        target_dose_g: Optional[float] = None,
+    ) -> None:
         """Called when Linea Mini opens brew valve (TIMER_START)."""
         if self._state == "brewing":
             # Ignore duplicate TIMER_START retries while brew is already underway
@@ -257,6 +510,8 @@ class ShotTracker:
         self._started_mono = now
         self._started_utc = self._wall_clock().strftime("%Y-%m-%dT%H:%M:%SZ")
         self._threshold_g = max(0.1, min(2.0, float(first_drop_threshold_g)))
+        self._active_brew_mode = "bbt" if brew_mode == "bbt" else "bbw"
+        self._active_target_dose_g = round(float(target_dose_g), 1) if target_dose_g is not None else None
         self._saw_zero = False
         self._first_drop_s = None
         self._valve_closed_mono = 0.0
@@ -394,6 +649,9 @@ class ShotTracker:
             channeling_detected=channeling,
         )
 
+        target_g = self._active_target_dose_g
+        yield_err = round(final_g - target_g, 2) if target_g is not None else None
+
         record = ShotRecord(
             shot_id=self._started_utc,
             started_at=self._started_utc,
@@ -409,6 +667,9 @@ class ShotTracker:
             dial_in_label=diag.label,
             dial_in_hint=diag.hint,
             channeling_detected=diag.channeling_detected,
+            brew_mode=self._active_brew_mode,
+            target_dose_g=target_g,
+            yield_error_g=yield_err,
             curve=list(self._curve),
         )
         self._history.insert(0, record)

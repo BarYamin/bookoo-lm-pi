@@ -37,6 +37,8 @@ async def async_setup_entry(
             BookooFlowSmoothingSwitch(coordinator, entry),
             BookooReleaseSwitch(coordinator, entry),
             BookooFirstDropTimerSwitch(coordinator, entry),
+            BookooBrewByTimeSwitch(coordinator, entry),
+            BookooBrewByTimeFromFirstDropSwitch(coordinator, entry),
         ]
     )
 
@@ -128,3 +130,70 @@ class BookooFirstDropTimerSwitch(_BookooBaseSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_post(CONFIG_PATH, {"timer_start_on_first_drop": False})
+
+
+class BookooBrewByTimeSwitch(_BookooBaseSwitch):
+    """Experimental Brew-by-Time toggle (gated until >= 3 real BBW reference shots)."""
+
+    _attr_name = "Brew-by-Time (Experimental)"
+    _attr_icon = "mdi:timer-cog-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "brew_by_time_enabled")
+
+    def _bbt(self) -> dict[str, Any]:
+        val = _mini(self.coordinator.data).get("brew_by_time")
+        return val if isinstance(val, dict) else {}
+
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self._bbt().get("ready"))
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self._bbt().get("ready")) and bool(
+            _mini(self.coordinator.data).get("brew_by_time_enabled")
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        bbt = self._bbt()
+        return {
+            "experimental": True,
+            "ready": bool(bbt.get("ready")),
+            "reference_shots": bbt.get("reference_shots", 0),
+            "min_reference_shots": bbt.get("min_reference_shots", 3),
+            "status_text": bbt.get("status_text"),
+            "learned_lead_time_s": bbt.get("learned_lead_time_s"),
+            "learned_cut_flow_gps": bbt.get("learned_cut_flow_gps"),
+            "target_dose_g": _mini(self.coordinator.data).get("target_dose_g"),
+            "disclaimer": bbt.get("disclaimer"),
+        }
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"brew_by_time_enabled": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"brew_by_time_enabled": False})
+
+
+class BookooBrewByTimeFromFirstDropSwitch(_BookooBaseSwitch):
+    """Counts Experimental Brew-by-Time duration from 1st drop instead of valve open."""
+
+    _attr_name = "Brew-by-Time from 1st drop (Experimental)"
+    _attr_icon = "mdi:water-clock"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "brew_by_time_from_first_drop")
+
+    @property
+    def is_on(self) -> bool:
+        return bool(_mini(self.coordinator.data).get("brew_by_time_from_first_drop"))
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"brew_by_time_from_first_drop": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"brew_by_time_from_first_drop": False})

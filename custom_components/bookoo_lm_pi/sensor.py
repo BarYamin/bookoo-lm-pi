@@ -71,6 +71,38 @@ def _last_shot_yield_attrs(data: dict[str, Any]) -> dict[str, Any] | None:
         "dial_in_label": shot.get("dial_in_label"),
         "dial_in_hint": shot.get("dial_in_hint"),
         "channeling_detected": shot.get("channeling_detected"),
+        "brew_mode": shot.get("brew_mode"),
+        "target_dose_g": shot.get("target_dose_g"),
+        "yield_error_g": shot.get("yield_error_g"),
+    }
+
+
+def _bbt_readiness_value(data: dict[str, Any]) -> str | None:
+    bbt = _mini(data).get("brew_by_time")
+    if not isinstance(bbt, dict):
+        return None
+    refs = int(bbt.get("reference_shots") or 0)
+    req = int(bbt.get("min_reference_shots") or 3)
+    if bbt.get("ready"):
+        return f"Ready ({refs} BBW shots)"
+    return f"Learning ({refs}/{req} BBW shots)"
+
+
+def _bbt_readiness_attrs(data: dict[str, Any]) -> dict[str, Any] | None:
+    bbt = _mini(data).get("brew_by_time")
+    if not isinstance(bbt, dict):
+        return None
+    return {
+        "experimental": True,
+        "ready": bool(bbt.get("ready")),
+        "reference_shots": bbt.get("reference_shots", 0),
+        "min_reference_shots": bbt.get("min_reference_shots", 3),
+        "learned_lead_time_s": bbt.get("learned_lead_time_s"),
+        "learned_cut_flow_gps": bbt.get("learned_cut_flow_gps"),
+        "learned_drip_tail_g": bbt.get("learned_drip_tail_g"),
+        "target_dose_g": _mini(data).get("target_dose_g"),
+        "status_text": bbt.get("status_text"),
+        "disclaimer": bbt.get("disclaimer"),
     }
 
 
@@ -210,6 +242,15 @@ SENSOR_DESCRIPTIONS: tuple[BookooSensorDescription, ...] = (
         icon="mdi:coffee-outline",
         value_fn=lambda d: _last_shot(d).get("dial_in_label"),
         attrs_fn=_last_shot_diag_attrs,
+    ),
+    BookooSensorDescription(
+        key="bbt_readiness",
+        translation_key="bbt_readiness",
+        name="Brew-by-Time readiness (Experimental)",
+        icon="mdi:flask-outline",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_bbt_readiness_value,
+        attrs_fn=_bbt_readiness_attrs,
     ),
 )
 

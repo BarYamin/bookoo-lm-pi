@@ -1947,3 +1947,162 @@ async def test_web_portal_shots_endpoints_and_sse_change_key() -> None:
     assert status_c == "200 OK"
     assert cleared[0] is True
     assert shots_store == []
+
+
+def _record_real_bbw_shot(
+    session: BridgeSession,
+    now: list[float],
+    *,
+    start_t: float,
+    target_g: float = 36.0,
+    cut_g: float = 33.8,
+    final_g: float = 35.3,
+) -> None:
+    now[0] = start_t
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    now[0] = start_t + 0.3
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+    now[0] = start_t + 0.8
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
+    for step in range(1, 24):
+        now[0] = start_t + 3.0 + step
+        g = round((cut_g / 23.0) * step, 2)
+        session.update_bookoo_measurement(bookoo.BookooMeasurement(g, step * 1000, 80, 1.9))
+    now[0] = start_t + 27.0
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    now[0] = start_t + 28.5
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(final_g, 24000, 80, 0.1))
+    now[0] = start_t + 31.5
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(final_g, 24000, 80, 0.0))
+
+
+@pytest.mark.asyncio
+async def test_experimental_bbt_gate_target_dose_parsing_and_reference_curve(tmp_path) -> None:
+    from datetime import datetime, timezone
+    from bookoo_lm_pi.shot_tracker import ShotTracker
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    now = [100.0]
+    n_wall = [0]
+
+    def wall() -> datetime:
+        n_wall[0] += 1
+        return datetime(2026, 12, 10, 8, n_wall[0], 0, tzinfo=timezone.utc)
+
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0], wall_clock=wall)
+    session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_NOTIFICATION_REQUEST, b"\x09\x00\x01\x01\x02\x02\x05\x03\x04"))
+
+    # 1) LM_DISPLAY_CONFIG [5, 1, 104] -> 0x0168 = 36.0 g; LM_MODE_CONFIG [2,0,0] clears it
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, bytes([5, 1, 104])))
+    assert session.target_dose_g == pytest.approx(36.0)
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, bytes([2, 0, 0])))
+    assert session.target_dose_g is None
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, bytes([5, 1, 104])))
+    assert session.target_dose_g == pytest.approx(36.0)
+
+    # 2) Gate blocks enabling BBT before 3 real BBW shots
+    with pytest.raises(ValueError, match="0/3 real BBW shots"):
+        session.set_brew_by_time_enabled(True)
+    assert session.brew_by_time_enabled is False
+
+    # Collect 2 real BBW shots -> still blocked (2/3)
+    _record_real_bbw_shot(session, now, start_t=100.0)
+    _record_real_bbw_shot(session, now, start_t=200.0)
+    assert tracker.last_shot is not None
+    assert tracker.last_shot.target_dose_g == pytest.approx(36.0)
+    assert tracker.last_shot.yield_error_g == pytest.approx(-0.7)
+    assert tracker.last_shot.brew_mode == "bbw"
+    with pytest.raises(ValueError, match="2/3 real BBW shots"):
+        session.set_brew_by_time_enabled(True)
+
+    # 3rd real BBW shot unlocks BBT!
+    _record_real_bbw_shot(session, now, start_t=300.0)
+    ref = session.bbt_reference_profile()
+    assert ref.ready is True
+    assert ref.reference_shots == 3
+    assert session.set_brew_by_time_enabled(True) is True
+    assert session.set_brew_by_time_sec(25.0) == pytest.approx(25.0)
+
+    # 3) Run an Experimental BBT shot (25.0s target, 36.0g active Dose):
+    #    Mini receives synthetic reference-shaped curve; BOOKOO real weight stays separate!
+    now[0] = 400.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    assert session.brew_by_time_active is True
+
+    # Midway through shot (t=12.5s): real BOOKOO says 12.0g, synthetic streams rising curve
+    now[0] = 412.5
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(12.0, 12500, 80, 1.1))
+    mid_frames = session.next_stream_frames()
+    assert len(mid_frames) == 1
+    mid_g = int.from_bytes(mid_frames[0][5:9], "little") / 100.0
+    assert 5.0 < mid_g < 34.0
+
+    # At t=25.0s: synthetic hits learned expected cutoff (~33.8g); Mini sends TIMER_STOP
+    now[0] = 425.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(29.0, 25000, 80, 1.2))
+    cut_frames = session.next_stream_frames()
+    cut_g = int.from_bytes(cut_frames[0][5:9], "little") / 100.0
+    assert 31.0 <= cut_g <= 35.5
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+
+    # 1.6s after TIMER_STOP: synthetic drip-tail lands on exact target_dose_g (36.0g, 0.0g error!)
+    now[0] = 426.6
+    settle_frames = session.next_stream_frames()
+    settle_g = int.from_bytes(settle_frames[0][5:9], "little") / 100.0
+    assert settle_g == pytest.approx(36.0, abs=0.05)
+
+    # After 4s real settle, ShotTracker records the REAL BOOKOO yield tagged brew_mode="bbt"
+    # and does NOT add it to the BBW reference pool (still 3 real BBW shots!)
+    now[0] = 429.5
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(30.4, 25000, 80, 0.0))
+    assert tracker.last_shot is not None
+    assert tracker.last_shot.brew_mode == "bbt"
+    assert tracker.last_shot.final_weight_g == pytest.approx(30.4)
+    assert session.bbt_reference_profile().reference_shots == 3
+
+    # 4) Web Portal disclaimer + HTTP 400 gate test
+    assert "EXPERIMENTAL" in PORTAL_HTML
+    assert "bbtEnableCheck" in PORTAL_HTML
+
+    async def _noop(*_a, **_kw):
+        return None
+
+    async def _ret_str(x):
+        return x
+
+    async def _ret_bool(x=True):
+        return bool(x)
+
+    async def _ret_int():
+        return 180
+
+    async def _ret_list():
+        return []
+
+    async def _reject_bbt(_enabled: bool) -> bool:
+        raise ValueError("Gathering BBW data (1/3 real BBW shots)")
+
+    server = WebPortalServer(
+        callbacks=PortalCallbacks(
+            get_status=lambda: {"bookoo": {}, "mini": {}},
+            scan_bookoo=_ret_list,
+            bind_bookoo=_noop,
+            forget_bookoo=_noop,
+            tare_bookoo=_ret_bool,
+            set_advertise_name=_ret_str,
+            set_keepalive_when_off=_ret_bool,
+            start_pairing=_ret_int,
+            stop_pairing=_noop,
+            clear_logs=lambda: None,
+            set_brew_by_time_enabled=_reject_bbt,
+        ),
+        port=0,
+    )
+    status, _, body = await server._dispatch("POST", "/api/config", b'{"brew_by_time_enabled": true}')
+    assert status == "400 Bad Request"
+    assert b"1/3 real BBW shots" in body

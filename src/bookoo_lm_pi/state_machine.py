@@ -9,7 +9,15 @@ from typing import Callable
 
 from . import acaia_protocol as acaia
 from .bookoo_protocol import BookooMeasurement
-from .shot_tracker import ShotTracker
+from .shot_tracker import (
+    BBT_DEFAULT_TIME_SEC,
+    BBT_MAX_TIME_SEC,
+    BBT_MIN_REFERENCE_SHOTS,
+    BBT_MIN_TIME_SEC,
+    BbtCurveSynthesizer,
+    BbtReferenceProfile,
+    ShotTracker,
+)
 
 log = logging.getLogger(__name__)
 
@@ -77,6 +85,11 @@ class BridgeSession:
         self.first_drop_threshold_g = DEFAULT_FIRST_DROP_THRESHOLD_G
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
+        self.target_dose_g: float | None = None
+        self.brew_by_time_enabled = False
+        self.brew_by_time_sec = BBT_DEFAULT_TIME_SEC
+        self.brew_by_time_from_first_drop = False
+        self._bbt_synth = BbtCurveSynthesizer(clock=clock)
         self.ble_debug = False
         self._pairing_until = 0.0
 
@@ -114,6 +127,39 @@ class BridgeSession:
         clamped = round(max(MIN_FIRST_DROP_THRESHOLD_G, min(MAX_FIRST_DROP_THRESHOLD_G, float(grams))), 1)
         self.first_drop_threshold_g = clamped
         return clamped
+
+    def bbt_reference_profile(self) -> BbtReferenceProfile:
+        if self.shot_tracker is not None:
+            return self.shot_tracker.build_bbt_reference_profile()
+        return BbtReferenceProfile(
+            reference_shots=0,
+            min_required_shots=BBT_MIN_REFERENCE_SHOTS,
+            ready=False,
+            median_lead_time_s=1.0,
+            median_cut_flow_gps=1.8,
+            median_drip_tail_g=1.5,
+            normalized_curve=[(0.0, 0.0), (1.0, 1.0)],
+        )
+
+    def set_brew_by_time_sec(self, seconds: float) -> float:
+        clamped = round(max(BBT_MIN_TIME_SEC, min(BBT_MAX_TIME_SEC, float(seconds))), 1)
+        self.brew_by_time_sec = clamped
+        return clamped
+
+    def set_brew_by_time_enabled(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        if flag:
+            profile = self.bbt_reference_profile()
+            if not profile.ready:
+                raise ValueError(profile.to_status_dict()["status_text"])
+        self.brew_by_time_enabled = flag
+        if not flag:
+            self._bbt_synth.reset()
+        return self.brew_by_time_enabled
+
+    @property
+    def brew_by_time_active(self) -> bool:
+        return self._bbt_synth.active
 
     def set_battery_percent(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
@@ -156,6 +202,8 @@ class BridgeSession:
         self._last_sample_at = now
         if self.shot_tracker is not None:
             self.shot_tracker.on_sample(m.grams, m.flow_gps or 0.0)
+            if self._bbt_synth.active and self.shot_tracker.first_drop_detected:
+                self._bbt_synth.on_first_drop()
         if self._tare_hold_until > 0.0:
             if abs(m.grams) <= TARE_SETTLE_THRESHOLD_G or now >= self._tare_hold_until:
                 self._tare_hold_until = 0.0
@@ -210,6 +258,8 @@ class BridgeSession:
         self._tare_hold_until = 0.0
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
+        self.target_dose_g = None
+        self._bbt_synth.reset()
         self._decoder.reset()
 
     def on_mini_unsubscribed(self) -> None:
@@ -224,6 +274,8 @@ class BridgeSession:
         self._tare_hold_until = 0.0
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
+        self.target_dose_g = None
+        self._bbt_synth.reset()
         self._decoder.reset()
 
     def unsolicited_info_if_needed(self) -> bytes | None:
@@ -298,10 +350,45 @@ class BridgeSession:
             elif isinstance(cmd, acaia.CmdTimer):
                 if cmd.source.startswith("0x26"):
                     self.lm_gateway_mode = True
-                if self.shot_tracker is not None:
-                    if cmd.action == acaia.TimerAction.START and self.is_weight_fresh():
-                        self.shot_tracker.on_valve_open(self.first_drop_threshold_g)
-                    elif cmd.action == acaia.TimerAction.STOP:
+                if cmd.action == acaia.TimerAction.START:
+                    use_bbt = False
+                    if self.brew_by_time_enabled:
+                        profile = self.bbt_reference_profile()
+                        if not profile.ready:
+                            log.warning(
+                                "Brew-by-Time skipped: need %d real BBW reference shots (have %d)",
+                                profile.min_required_shots,
+                                profile.reference_shots,
+                            )
+                        elif self.target_dose_g is None:
+                            log.warning(
+                                "Brew-by-Time skipped: Linea Mini has no active Dose target (switch from Continuous to Dose 1 or Dose 2)"
+                            )
+                        else:
+                            use_bbt = True
+                            if not self._bbt_synth.active:
+                                self._bbt_synth.start(
+                                    target_dose_g=self.target_dose_g,
+                                    target_time_sec=self.brew_by_time_sec,
+                                    from_first_drop=self.brew_by_time_from_first_drop,
+                                    bookoo_live=self.is_weight_fresh(),
+                                    profile=profile,
+                                )
+                                log.info(
+                                    "Brew-by-Time (Experimental) active: %.1fs (%s) -> reference-shaped curve to %.1fg",
+                                    self.brew_by_time_sec,
+                                    "from 1st drop" if (self.brew_by_time_from_first_drop and self.is_weight_fresh()) else "from valve open",
+                                    self.target_dose_g,
+                                )
+                    if self.shot_tracker is not None and self.is_weight_fresh():
+                        self.shot_tracker.on_valve_open(
+                            self.first_drop_threshold_g,
+                            brew_mode="bbt" if use_bbt else "bbw",
+                            target_dose_g=self.target_dose_g,
+                        )
+                elif cmd.action == acaia.TimerAction.STOP:
+                    self._bbt_synth.on_valve_close()
+                    if self.shot_tracker is not None:
                         self.shot_tracker.on_valve_close()
                 if cmd.action == acaia.TimerAction.START and self.timer_start_on_first_drop:
                     if not self._awaiting_first_drop and not self._timer_running:
@@ -337,10 +424,18 @@ class BridgeSession:
                 if cmd.kind == acaia.LmExtendedKind.STOP_STREAM:
                     self.streaming_enabled = False
                     self.stop_stream_received = True
+                    self._bbt_synth.reset()
                     log.info("Linea Mini STOP_STREAM (0x26 [6, 0, 0])")
                 elif cmd.kind == acaia.LmExtendedKind.SAMPLE_RATE_CONFIG and 50 <= cmd.p2 <= 200:
                     self.stream_interval_ms = cmd.p2
                     log.info("Linea Mini set cadence: %d ms (%d Hz)", cmd.p2, int(1000 // cmd.p2))
+                elif cmd.kind == acaia.LmExtendedKind.DISPLAY_CONFIG:
+                    raw_tenths = (cmd.p1 << 8) | cmd.p2
+                    if 50 <= raw_tenths <= 1500:
+                        self.target_dose_g = round(raw_tenths / 10.0, 1)
+                        log.info("Linea Mini active target dose: %.1fg", self.target_dose_g)
+                elif cmd.kind == acaia.LmExtendedKind.MODE_CONFIG and cmd.p1 == 0 and cmd.p2 == 0:
+                    self.target_dose_g = None
                 if self.ble_debug:
                     log.info(
                         "BLE CMD: %s [%d, %d, %d] -> ACK(0x%02X)",
@@ -371,8 +466,8 @@ class BridgeSession:
         return actions
 
     def effective_stream_interval_ms(self) -> int:
-        """Uses full requested rate (e.g. 20 Hz) with live BOOKOO, 5 Hz during 0.00g idle keepalive."""
-        if self.is_weight_fresh():
+        """Uses full requested rate (e.g. 20 Hz) with live BOOKOO or active BBT, 5 Hz during 0.00g idle keepalive."""
+        if self.is_weight_fresh() or self._bbt_synth.active:
             return self.stream_interval_ms
         return max(self.stream_interval_ms, IDLE_KEEPALIVE_INTERVAL_MS)
 
@@ -381,7 +476,10 @@ class BridgeSession:
         if not (self.subscribed and self.streaming_enabled):
             return []
         frames: list[bytes] = []
-        if self.is_weight_fresh():
+        synth = self._bbt_synth.sample() if self._bbt_synth.active else None
+        if synth is not None:
+            frames.append(acaia.build_weight_event(synth[0], synth[1]))
+        elif self.is_weight_fresh():
             frames.append(acaia.build_weight_event(self.weight_grams, self.is_stable))
         elif self.should_emit_zero_keepalive():
             frames.append(acaia.build_weight_event(0.0, True))
