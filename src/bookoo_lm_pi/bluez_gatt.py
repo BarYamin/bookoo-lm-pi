@@ -1179,6 +1179,14 @@ class LineaMiniBluezServer:
                 log.info("BLE TX 1E4D INFO [%dB]: %s", len(frame), frame.hex(" ").upper())
             self._notify_char.send_notification(frame, priority=True)
 
+    def push_status_update(self) -> bool:
+        """Pushes a priority MSG_STATUS (0x08) update (e.g. live BOOKOO battery %) to a paired Linea Mini."""
+        frame = self._session.build_status_notification_if_paired()
+        if not frame or self._notify_char is None:
+            return False
+        self._enqueue_priority_frames([frame])
+        return True
+
     def _enqueue_priority_frames(self, frames: list[bytes]) -> None:
         if not frames or self._notify_char is None:
             return

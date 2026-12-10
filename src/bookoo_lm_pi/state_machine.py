@@ -19,6 +19,7 @@ IDLE_KEEPALIVE_INTERVAL_MS = 200
 DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
 MIN_FIRST_DROP_THRESHOLD_G = 0.1
 MAX_FIRST_DROP_THRESHOLD_G = 2.0
+DEFAULT_BATTERY_PERCENT = 95
 
 
 @dataclass
@@ -57,7 +58,7 @@ class BridgeSession:
         # Live BOOKOO source state & Smart Standby controls
         self.weight_grams = 0.0
         self.flow_gps = 0.0
-        self.battery_percent = 95
+        self.battery_percent = DEFAULT_BATTERY_PERCENT
         self.standby_minutes: int | None = None
         self.buzzer_level: int | None = None
         self.flow_smoothing: bool | None = None
@@ -107,6 +108,23 @@ class BridgeSession:
         clamped = round(max(MIN_FIRST_DROP_THRESHOLD_G, min(MAX_FIRST_DROP_THRESHOLD_G, float(grams))), 1)
         self.first_drop_threshold_g = clamped
         return clamped
+
+    def set_battery_percent(self, percent: int) -> int:
+        clamped = max(0, min(100, int(percent)))
+        self.battery_percent = clamped
+        return clamped
+
+    def reset_battery_percent(self) -> None:
+        self.battery_percent = DEFAULT_BATTERY_PERCENT
+
+    def build_status_notification_if_paired(self) -> bytes | None:
+        """Returns a MSG_STATUS (0x08) frame carrying the current battery % when paired."""
+        if not (self.subscribed and self.paired):
+            return None
+        return acaia.build_gateway_status(
+            battery_percent=self.battery_percent,
+            timer_running=False if self.lm_gateway_mode else self._timer_running,
+        )
 
     def timer_elapsed_sec(self) -> float:
         total = self._timer_accumulated_sec

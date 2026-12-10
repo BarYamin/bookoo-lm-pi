@@ -119,6 +119,7 @@ async def run_daemon(
         on_standby_shutdown=_on_standby_shutdown,
         exclude_disconnect_mac=lambda: bookoo_client.bound_mac,
     )
+    bookoo_client.on_battery_changed = lambda _pct: lm_server.push_status_update()
 
     def _get_status() -> dict[str, Any]:
         return {

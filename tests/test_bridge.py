@@ -1701,3 +1701,70 @@ def test_build_hci_set_adv_data_cmd_sets_zero_dbm_tx_power() -> None:
 
     # Over-length payloads exceeding the 31-byte BLE ADV_IND limit return None safely
     assert build_hci_set_adv_data_cmd("0", bytes(29)) is None
+
+
+@pytest.mark.asyncio
+async def test_persisted_last_battery_restore_live_status_push_and_forget_wipe(tmp_path) -> None:
+    import json
+    from pathlib import Path
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.state_machine import DEFAULT_BATTERY_PERCENT
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "bookoo_mac": "E4:31:B9:1E:6A:58",
+                "bookoo_name": "BOOKOO_SC 582801",
+                "last_battery_percent": 62,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) On startup, last_battery_percent restores into BridgeSession and is sent on IDENTIFY
+    session = BridgeSession()
+    pushed: list[int] = []
+    client = BookooBleClient(
+        session=session,
+        state_file=state_file,
+        on_battery_changed=pushed.append,
+    )
+    assert session.battery_percent == 62
+    session.on_mini_subscribed()
+    id_act = session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
+    assert id_act.notify_frames == [acaia.build_gateway_status(62, timer_running=False)]
+
+    # 2) Same battery frame does not trigger redundant push; new battery persists & notifies live
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 0, 62, 0.0))
+    assert pushed == []
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 100, 58, 0.0))
+    assert pushed == [58]
+    assert session.battery_percent == 58
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["last_battery_percent"] == 58
+    assert session.build_status_notification_if_paired() == acaia.build_gateway_status(58, timer_running=False)
+
+    # 3) Binding a DIFFERENT BOOKOO MAC wipes persisted battery & resets session default
+    await client.bind_scale("AA:BB:CC:DD:EE:FF", "BOOKOO_NEW")
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "last_battery_percent" not in saved
+    assert session.battery_percent == DEFAULT_BATTERY_PERCENT
+
+    # 4) Persist new battery, then Forget Scale wipes both MAC and persisted battery
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 200, 77, 0.0))
+    assert json.loads(state_file.read_text(encoding="utf-8"))["last_battery_percent"] == 77
+    await client.forget_scale()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "bookoo_mac" not in saved
+    assert "last_battery_percent" not in saved
+    assert session.battery_percent == DEFAULT_BATTERY_PERCENT
+
+    # 5) HA Scale battery sensor still returns None (unknown) when BOOKOO is offline
+    sensor_py = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components"
+        / "bookoo_lm_pi"
+        / "sensor.py"
+    ).read_text(encoding="utf-8")
+    assert 'if not bookoo.get("connected"):\n        return None' in sensor_py

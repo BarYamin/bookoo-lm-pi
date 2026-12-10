@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
@@ -60,11 +60,13 @@ class BookooBleClient:
         adapter: str = "hci0",
         pinned_mac: Optional[str] = None,
         state_file: Optional[Path] = None,
+        on_battery_changed: Optional[Callable[[int], None]] = None,
     ) -> None:
         self._session = session
         self._adapter = adapter
         self._pinned_mac = pinned_mac.strip().upper() if pinned_mac else None
         self._state_file = state_file
+        self.on_battery_changed: Optional[Callable[[int], None]] = on_battery_changed
         saved_mac, saved_name = self._load_saved_scale()
         if saved_name and saved_name.strip().upper().startswith(("LMZ-", "LUNAR-", "ACAIA")):
             log.info("Ignoring previously auto-bound virtual scale '%s' (%s)", saved_name, saved_mac)
@@ -72,6 +74,9 @@ class BookooBleClient:
             self._save_scale(None, None)
         self._bound_mac: Optional[str] = self._pinned_mac or saved_mac
         self._bound_name: Optional[str] = saved_name
+        self._persisted_battery: Optional[int] = self._load_saved_battery() if self._bound_mac else None
+        if self._persisted_battery is not None:
+            self._session.set_battery_percent(self._persisted_battery)
 
         self._parser = bookoo.BookooStreamParser()
         self._client: Optional[BleakClient] = None
@@ -228,13 +233,18 @@ class BookooBleClient:
         self._save_scale(clean_mac, clean_name)
         log.info("Bound BOOKOO scale via portal: %s (%s)", clean_name, clean_mac)
         if changed:
+            self._persisted_battery = None
+            self._save_battery(None)
+            self._session.reset_battery_percent()
             await self._disconnect_quietly()
 
     async def forget_scale(self) -> None:
         self._bound_mac = None
         self._bound_name = None
         self._released_until = 0.0
+        self._persisted_battery = None
         self._save_scale(None, None)
+        self._session.reset_battery_percent()
         log.info("Cleared bound BOOKOO scale — auto-bind active")
         await self._disconnect_quietly()
 
@@ -396,6 +406,19 @@ class BookooBleClient:
                     best_device = device
         return best_device
 
+    def _handle_measurement(self, m: bookoo.BookooMeasurement) -> bool:
+        """Processes a decoded BOOKOO frame, persisting battery changes and returning 1st-drop trigger."""
+        self._observe_scale_timer(m.timer_ms)
+        prev_batt = self._session.battery_percent
+        triggered_first_drop = self._session.update_bookoo_measurement(m)
+        new_batt = self._session.battery_percent
+        if new_batt != self._persisted_battery:
+            self._persisted_battery = new_batt
+            self._save_battery(new_batt)
+        if new_batt != prev_batt and self.on_battery_changed is not None:
+            self.on_battery_changed(new_batt)
+        return triggered_first_drop
+
     async def _connect_and_stream(self, device: BLEDevice) -> None:
         disconnected = asyncio.Event()
         connected_ready = False
@@ -419,8 +442,7 @@ class BookooBleClient:
             nonlocal rx_frames
             for m in self._parser.feed(bytes(data)):
                 rx_frames += 1
-                self._observe_scale_timer(m.timer_ms)
-                if self._session.update_bookoo_measurement(m):
+                if self._handle_measurement(m):
                     asyncio.create_task(self.send_timer(acaia.TimerAction.START, reset_before_start=False))
 
         self._parser.reset()
@@ -474,6 +496,35 @@ class BookooBleClient:
         except Exception:
             return None, None
 
+    def _load_saved_battery(self) -> Optional[int]:
+        if not self._state_file or not self._state_file.exists():
+            return None
+        try:
+            data = json.loads(self._state_file.read_text(encoding="utf-8"))
+            raw = data.get("last_battery_percent")
+            if raw is None or isinstance(raw, bool):
+                return None
+            val = int(raw)
+            return val if 0 <= val <= 100 else None
+        except Exception:
+            return None
+
+    def _save_battery(self, percent: Optional[int]) -> None:
+        if not self._state_file:
+            return
+        try:
+            existing: dict[str, object] = {}
+            if self._state_file.exists():
+                existing = json.loads(self._state_file.read_text(encoding="utf-8"))
+            if percent is not None:
+                existing["last_battery_percent"] = max(0, min(100, int(percent)))
+            else:
+                existing.pop("last_battery_percent", None)
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            self._state_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log.debug("Could not persist last BOOKOO battery to %s: %s", self._state_file, exc)
+
     def _save_scale(self, mac: Optional[str], name: Optional[str]) -> None:
         if not self._state_file:
             return
@@ -487,6 +538,7 @@ class BookooBleClient:
             else:
                 existing.pop("bookoo_mac", None)
                 existing.pop("bookoo_name", None)
+                existing.pop("last_battery_percent", None)
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
             self._state_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
         except Exception as exc:
