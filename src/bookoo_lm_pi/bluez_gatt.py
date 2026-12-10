@@ -37,6 +37,7 @@ NOTIFY_SOCK_SNDBUF_BYTES = 4096
 NOTIFY_PEER_CLOSE_DELAY_SEC = 0.5
 PRIORITY_EAGAIN_RETRIES = 2
 PRIORITY_EAGAIN_BACKOFF_SEC = 0.025
+DEFAULT_ADV_TX_POWER_DBM = 0
 
 
 class GattService(ServiceInterface):
@@ -464,6 +465,39 @@ def build_lmz_adv_payloads(local_name: str) -> tuple[bytes, bytes]:
     return adv_ind, scan_rsp
 
 
+def build_hci_set_adv_data_cmd(
+    adapter_idx: str,
+    adv_bytes: bytes,
+    tx_power_dbm: int = DEFAULT_ADV_TX_POWER_DBM,
+) -> Optional[list[str]]:
+    """Builds an `hcitool cmd` HCI LE Set Advertising Data command with explicit TX Power (0x0A).
+
+    Linux MGMT (`btmgmt -p`) stamps Broadcom's hardware TX Power (+12 dBm on Pi Zero 2 W),
+    whereas a real Acaia Lunar / LM Connected Scale advertises ~0 dBm. Issuing raw
+    HCI_LE_Set_Advertising_Data (OGF 0x08, OCF 0x0008) immediately after MGMT registration
+    sets TX Power to `tx_power_dbm` (signed int8) while preserving MGMT's 100-150 ms schedule.
+    """
+    tx_clamped = max(-127, min(20, int(tx_power_dbm)))
+    tx_elem = bytes([0x02, 0x0A, tx_clamped & 0xFF])
+    if len(adv_bytes) >= 3 and adv_bytes[:2] == b"\x02\x01":
+        payload = adv_bytes[:3] + tx_elem + adv_bytes[3:]
+    else:
+        payload = adv_bytes + tx_elem
+    if len(payload) > 31:
+        return None
+    padded = payload + bytes(31 - len(payload))
+    return [
+        "hcitool",
+        "-i",
+        f"hci{adapter_idx}",
+        "cmd",
+        "0x08",
+        "0x0008",
+        f"0x{len(payload):02x}",
+        *[f"0x{b:02x}" for b in padded],
+    ]
+
+
 def _short_uuid(uuid: str) -> str:
     lower = uuid.lower()
     if lower.startswith("49535343-") and len(lower) >= 13:
@@ -825,11 +859,34 @@ class LineaMiniBluezServer:
                     ok = False
                     break
             if ok:
+                txp_label = "TXPower(hw)"
+                hci_cmd = build_hci_set_adv_data_cmd(idx, adv_bytes, DEFAULT_ADV_TX_POWER_DBM)
+                if hci_cmd is not None:
+                    try:
+                        hproc = await asyncio.create_subprocess_exec(
+                            *hci_cmd,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        _, herr = await hproc.communicate()
+                        if hproc.returncode == 0:
+                            txp_label = f"TXPower={DEFAULT_ADV_TX_POWER_DBM}dBm"
+                        else:
+                            log.warning(
+                                "hcitool TXPower override failed (rc=%s): %s",
+                                hproc.returncode,
+                                herr.decode(errors="replace").strip(),
+                            )
+                    except FileNotFoundError:
+                        log.debug("hcitool not installed — keeping kernel hardware TX Power")
+                    except Exception as exc:
+                        log.warning("hcitool TXPower override skipped: %s", exc)
                 self._adv_registered = True
                 self._mgmt_adv_active = True
                 log.info(
-                    "Advertising '%s' (MGMT ADV_IND=Flags+TXPower+Name+Mfg0x4242, SCAN_RSP=ISSC-UUID, interval=100ms) — ready for Linea Mini",
+                    "Advertising '%s' (MGMT ADV_IND=Flags+%s+Name+Mfg0x4242, SCAN_RSP=ISSC-UUID, interval=100ms) — ready for Linea Mini",
                     self._advertise_name,
+                    txp_label,
                 )
                 return True
         return False

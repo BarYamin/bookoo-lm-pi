@@ -1674,3 +1674,30 @@ def test_first_drop_timer_arms_on_valve_and_triggers_at_configured_threshold() -
     assert session.awaiting_first_drop is False
     assert session.timer_running is False
     assert session.timer_elapsed_sec() == pytest.approx(0.0)
+
+
+def test_build_hci_set_adv_data_cmd_sets_zero_dbm_tx_power() -> None:
+    from bookoo_lm_pi.bluez_gatt import build_hci_set_adv_data_cmd, build_lmz_adv_payloads
+
+    adv, _ = build_lmz_adv_payloads("LMZ-B00K00")
+    cmd = build_hci_set_adv_data_cmd("0", adv)
+    assert cmd is not None
+    assert cmd[:6] == ["hcitool", "-i", "hci0", "cmd", "0x08", "0x0008"]
+    # 1 length byte + 31 zero-padded payload bytes = 32 HCI parameter octets
+    assert len(cmd) == 6 + 32
+    raw = bytes(int(tok, 16) for tok in cmd[6:])
+    data_len = raw[0]
+    assert data_len == 24
+    assert raw[1 : 1 + data_len] == bytes.fromhex(
+        "020106" "020a00" "0b094c4d5a2d4230304b3030" "05ff42423031"
+    )
+    assert raw[1 + data_len :] == bytes(31 - data_len)
+
+    # Signed negative TX power encodes as two's complement int8 (e.g., -4 dBm -> 0xFC)
+    neg_cmd = build_hci_set_adv_data_cmd("1", adv, tx_power_dbm=-4)
+    assert neg_cmd is not None
+    assert neg_cmd[2] == "hci1"
+    assert neg_cmd[10:13] == ["0x02", "0x0a", "0xfc"]
+
+    # Over-length payloads exceeding the 31-byte BLE ADV_IND limit return None safely
+    assert build_hci_set_adv_data_cmd("0", bytes(29)) is None
