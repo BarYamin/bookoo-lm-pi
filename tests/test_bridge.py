@@ -1768,3 +1768,182 @@ async def test_persisted_last_battery_restore_live_status_push_and_forget_wipe(t
         / "sensor.py"
     ).read_text(encoding="utf-8")
     assert 'if not bookoo.get("connected"):\n        return None' in sensor_py
+
+
+def test_shot_tracker_captures_drip_tail_early_lift_flushes_and_persistence(tmp_path) -> None:
+    from datetime import datetime, timezone
+    from bookoo_lm_pi.shot_tracker import ShotTracker
+
+    now = [100.0]
+    wall_n = [0]
+
+    def wall() -> datetime:
+        wall_n[0] += 1
+        return datetime(2026, 12, 10, 7, 48, wall_n[0], tzinfo=timezone.utc)
+
+    shots_file = tmp_path / "shots.json"
+    tracker = ShotTracker(shots_file=shots_file, clock=lambda: now[0], wall_clock=wall)
+    session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
+    session.set_first_drop_threshold(0.1)
+
+    # Cup sits on scale before brew
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(250.0, 0, 80, 0.0))
+
+    # 1) Real balanced shot (valve open -> tare -> 1st drop at 4s -> valve cut at 33.8g @ 27.4s -> drip to 35.3g)
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    now[0] = 100.3
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_TARE, b"\x00"))
+    # Pre-tare cup weight ignored
+    now[0] = 100.5
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(250.0, 0, 80, 0.0))
+    now[0] = 100.8
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
+
+    # 1st drop at t=4.0s
+    now[0] = 104.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.3, 0, 80, 0.4))
+    # Steady ramp up to 33.8g at t=27.4s (steady ~1.5-2.1 g/s flow)
+    for step in range(1, 24):
+        now[0] = 104.0 + step
+        g = round(0.3 + step * 1.45, 2)
+        f = 1.5 if step < 18 else 2.0
+        session.update_bookoo_measurement(bookoo.BookooMeasurement(g, step * 1000, 80, f))
+    now[0] = 127.4
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(33.8, 23400, 80, 2.15))
+
+    # Valve closes (plus duplicate TIMER_STOP 0.8s later ignored)
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    now[0] = 128.2
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    # Drip tail settles at 35.3g, then cup lifted at +2.0s before 4s window ends!
+    now[0] = 128.8
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(35.3, 23400, 80, 0.2))
+    now[0] = 129.4
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(-95.0, 23400, 80, 0.0))
+
+    shot = tracker.last_shot
+    assert shot is not None
+    assert shot.final_weight_g == pytest.approx(35.3)
+    assert shot.valve_cut_g == pytest.approx(33.8)
+    assert shot.drip_tail_g == pytest.approx(1.5)
+    assert shot.first_drop_s == pytest.approx(4.0)
+    assert shot.valve_time_s == pytest.approx(27.4)
+    assert shot.extraction_time_s == pytest.approx(23.4)
+    assert shot.dial_in_tag == "balanced"
+    assert shot.channeling_detected is False
+    assert len(shot.curve) >= 10
+
+    # 2) Empty flush (< 5 g) is ignored and does NOT overwrite last_shot
+    now[0] = 200.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    now[0] = 202.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    assert len(tracker.get_history()) == 1
+    assert tracker.last_shot.shot_id == shot.shot_id
+
+    # 3) Reload from shots.json restores history cleanly
+    reloaded = ShotTracker(shots_file=shots_file)
+    assert reloaded.last_shot is not None
+    assert reloaded.last_shot.final_weight_g == pytest.approx(35.3)
+    assert reloaded.last_shot.dial_in_tag == "balanced"
+
+
+def test_shot_dial_in_and_channeling_classifications() -> None:
+    from bookoo_lm_pi.shot_tracker import classify_shot, detect_channeling
+
+    # Steady flow -> no channeling
+    steady = [(4.0 + i * 0.5, 1.5) for i in range(40)]
+    assert detect_channeling(steady, 4.0, 26.0) is False
+    assert classify_shot(36.0, 4.0, 24.0, 1.5, 1.8, False).tag == "balanced"
+
+    # Sudden mid-shot flow surge -> channeling detected
+    spiky = [(4.0 + i * 0.5, 1.3 if i < 16 else 3.4) for i in range(36)]
+    assert detect_channeling(spiky, 4.0, 24.0) is True
+    diag_ch = classify_shot(38.0, 4.0, 20.0, 1.9, 3.4, True)
+    assert diag_ch.tag == "channeling"
+    assert diag_ch.channeling_detected is True
+
+    # Fast gusher -> fast
+    assert classify_shot(40.0, 2.0, 14.0, 2.85, 3.2, False).tag == "fast"
+    # Slow extraction -> slow
+    assert classify_shot(36.0, 7.0, 39.0, 0.92, 1.2, False).tag == "slow"
+    # Choked extraction -> choked
+    assert classify_shot(22.0, 14.0, 48.0, 0.46, 0.7, False).tag == "choked"
+
+
+@pytest.mark.asyncio
+async def test_web_portal_shots_endpoints_and_sse_change_key() -> None:
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    shots_store = [
+        {
+            "id": "2026-12-10T07:48:14Z",
+            "started_at": "2026-12-10T07:48:14Z",
+            "final_weight_g": 35.3,
+            "valve_cut_g": 33.8,
+            "drip_tail_g": 1.5,
+            "first_drop_s": 3.9,
+            "valve_time_s": 27.4,
+            "extraction_time_s": 23.5,
+            "avg_flow_gps": 1.5,
+            "peak_flow_gps": 2.15,
+            "dial_in_tag": "balanced",
+            "dial_in_label": "Balanced",
+            "dial_in_hint": "Steady extraction.",
+            "channeling_detected": False,
+            "curve": [[0.0, 0.0, 0.0], [4.0, 0.3, 0.4], [27.4, 33.8, 2.15]],
+        }
+    ]
+    cleared = [False]
+
+    async def _noop(*_a, **_kw):
+        return None
+
+    async def _ret_str(x):
+        return x
+
+    async def _ret_bool(x=True):
+        return bool(x)
+
+    async def _ret_int():
+        return 180
+
+    async def _ret_list():
+        return []
+
+    server = WebPortalServer(
+        callbacks=PortalCallbacks(
+            get_status=lambda: {"bookoo": {}, "mini": {}, "last_shot": shots_store[0] if shots_store else None},
+            scan_bookoo=_ret_list,
+            bind_bookoo=_noop,
+            forget_bookoo=_noop,
+            tare_bookoo=_ret_bool,
+            set_advertise_name=_ret_str,
+            set_keepalive_when_off=_ret_bool,
+            start_pairing=_ret_int,
+            stop_pairing=_noop,
+            clear_logs=lambda: None,
+            get_shots=lambda: list(shots_store),
+            clear_shots=lambda: (shots_store.clear(), cleared.__setitem__(0, True)),
+        ),
+        port=0,
+    )
+
+    assert "Last Shot &amp; Dial-In" in PORTAL_HTML
+    assert "shotCurve" in PORTAL_HTML
+    status, _, body = await server._dispatch("GET", "/api/shots", b"")
+    assert status == "200 OK"
+    assert b'"final_weight_g": 35.3' in body
+
+    k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "last_shot": None})
+    k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "last_shot": shots_store[0]})
+    assert k1 != k2
+
+    status_c, _, _ = await server._dispatch("POST", "/api/shots/clear", b"")
+    assert status_c == "200 OK"
+    assert cleared[0] is True
+    assert shots_store == []

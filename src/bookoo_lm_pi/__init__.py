@@ -1,3 +1,3 @@
 """Headless Raspberry Pi BLE bridge between BOOKOO scale and La Marzocco Linea Mini."""
 
-__version__ = "1.3.10"
+__version__ = "1.4.0"

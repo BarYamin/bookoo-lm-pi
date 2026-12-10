@@ -15,6 +15,7 @@ from . import acaia_protocol as acaia
 from .bluez_gatt import LineaMiniBluezServer
 from .bookoo_client import BookooBleClient
 from .ota_updater import DEFAULT_GITHUB_REPO, OtaUpdater
+from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
 from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
 
@@ -78,7 +79,8 @@ async def run_daemon(
     )
     effective_first_drop_threshold = saved.get("first_drop_threshold_g")
 
-    session = BridgeSession()
+    shot_tracker = ShotTracker(shots_file=state_file.parent / "shots.json")
+    session = BridgeSession(shot_tracker=shot_tracker)
     session.keepalive_when_off = effective_keepalive
     session.ble_debug = effective_ble_debug
     session.auto_shutdown_on_standby = effective_auto_shutdown
@@ -122,6 +124,7 @@ async def run_daemon(
     bookoo_client.on_battery_changed = lambda _pct: lm_server.push_status_update()
 
     def _get_status() -> dict[str, Any]:
+        shot_tracker.tick()
         return {
             "bookoo": {
                 "connected": bookoo_client.is_connected,
@@ -158,6 +161,7 @@ async def run_daemon(
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
             "ota": ota.get_cached_status(),
+            "last_shot": shot_tracker.last_shot_summary(),
             "logs": log_buffer.snapshot(),
         }
 
@@ -248,6 +252,8 @@ async def run_daemon(
             start_pairing=_start_pairing,
             stop_pairing=_stop_pairing,
             clear_logs=log_buffer.clear,
+            get_shots=shot_tracker.get_history,
+            clear_shots=shot_tracker.clear_history,
             ota_save_token=_ota_save_token,
             ota_github_check=_ota_github_check,
             ota_github_install=ota.install_from_github,

@@ -9,6 +9,7 @@ from typing import Callable
 
 from . import acaia_protocol as acaia
 from .bookoo_protocol import BookooMeasurement
+from .shot_tracker import ShotTracker
 
 log = logging.getLogger(__name__)
 
@@ -35,9 +36,14 @@ class BridgeActions:
 class BridgeSession:
     """Manages Linea Mini Acaia protocol session + BOOKOO freshness gating."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        shot_tracker: ShotTracker | None = None,
+    ) -> None:
         self._clock = clock
         self._decoder = acaia.AcaiaStreamDecoder()
+        self.shot_tracker = shot_tracker
 
         # Linea Mini session state
         self.subscribed = False
@@ -148,6 +154,8 @@ class BridgeSession:
         if m.flow_smoothing is not None:
             self.flow_smoothing = m.flow_smoothing
         self._last_sample_at = now
+        if self.shot_tracker is not None:
+            self.shot_tracker.on_sample(m.grams, m.flow_gps or 0.0)
         if self._tare_hold_until > 0.0:
             if abs(m.grams) <= TARE_SETTLE_THRESHOLD_G or now >= self._tare_hold_until:
                 self._tare_hold_until = 0.0
@@ -187,6 +195,8 @@ class BridgeSession:
         self.standby_minutes = None
         self.buzzer_level = None
         self.flow_smoothing = None
+        if self.shot_tracker is not None:
+            self.shot_tracker.on_scale_disconnected()
 
     def on_mini_subscribed(self) -> None:
         self.subscribed = True
@@ -278,6 +288,8 @@ class BridgeSession:
                 self.flow_gps = 0.0
                 self.is_stable = True
                 self._tare_hold_until = self._clock() + TARE_HOLD_TIMEOUT_SEC
+                if self.shot_tracker is not None:
+                    self.shot_tracker.on_tare()
                 actions.send_bookoo_tare = True
                 actions.notify_frames.append(acaia.build_ack(0x80))
                 if self.is_weight_fresh() or self.should_emit_zero_keepalive():
@@ -286,6 +298,11 @@ class BridgeSession:
             elif isinstance(cmd, acaia.CmdTimer):
                 if cmd.source.startswith("0x26"):
                     self.lm_gateway_mode = True
+                if self.shot_tracker is not None:
+                    if cmd.action == acaia.TimerAction.START and self.is_weight_fresh():
+                        self.shot_tracker.on_valve_open(self.first_drop_threshold_g)
+                    elif cmd.action == acaia.TimerAction.STOP:
+                        self.shot_tracker.on_valve_close()
                 if cmd.action == acaia.TimerAction.START and self.timer_start_on_first_drop:
                     if not self._awaiting_first_drop and not self._timer_running:
                         self._apply_timer(acaia.TimerAction.RESET)

@@ -66,6 +66,8 @@ class PortalCallbacks:
     ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
     ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     ota_github_install: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
+    get_shots: Optional[Callable[[], list[dict[str, Any]]]] = None
+    clear_shots: Optional[Callable[[], None]] = None
 
 
 PORTAL_HTML = """<!doctype html>
@@ -178,6 +180,37 @@ PORTAL_HTML = """<!doctype html>
     opacity: 0; pointer-events: none; transition: opacity 0.2s;
   }
   .toast.show { opacity: 1; }
+  .shot-hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .shot-hdr h2 { margin: 0; }
+  .badge {
+    display: inline-block; padding: 3px 9px; border-radius: 999px;
+    font-size: 0.74rem; font-weight: 700; letter-spacing: 0.02em;
+    background: #24303a; color: #cfd8dc; border: 1px solid #3a4a58;
+  }
+  .badge.balanced { background: #142a1b; border-color: #2e7d32; color: #a5d6a7; }
+  .badge.fast { background: #2b2412; border-color: #8d6e1f; color: var(--amber); }
+  .badge.slow { background: #132536; border-color: #1e6ea8; color: var(--cyan); }
+  .badge.channeling, .badge.choked { background: #2d1618; border-color: #8e2c32; color: #ef9a9a; }
+  .shot-grid {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px;
+  }
+  .shot-stat {
+    background: #13171d; border: 1px solid #242a32; border-radius: 10px; padding: 8px 10px;
+  }
+  .shot-stat .m-lbl { margin-bottom: 3px; }
+  .shot-stat strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.98rem; }
+  .shot-curve {
+    width: 100%; height: 128px; display: block; background: #0f1318;
+    border: 1px solid #242a32; border-radius: 10px; margin-bottom: 8px;
+  }
+  .shot-hist { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; max-height: 170px; overflow-y: auto; }
+  .shot-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    background: #13171d; border: 1px solid #242a32; border-radius: 8px; padding: 6px 10px;
+    cursor: pointer; font-size: 0.78rem;
+  }
+  .shot-row.active { border-color: #2196f3; background: #17212b; }
+  .shot-row code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #fff; }
 </style>
 </head>
 <body>
@@ -193,6 +226,31 @@ PORTAL_HTML = """<!doctype html>
       <div><span class="m-lbl">TIMER</span><span class="timer" id="timer">00:00.0</span></div>
       <div><span class="m-lbl">FLOW</span><span class="flow" id="flow">0.00 g/s</span></div>
       <div><span class="m-lbl">BATTERY</span><span id="batt">--%</span></div>
+    </div>
+  </div>
+
+  <div class="card" id="shotCard">
+    <div class="shot-hdr">
+      <h2>Last Shot &amp; Dial-In</h2>
+      <span class="badge" id="shotBadge">No shots yet</span>
+    </div>
+    <div class="sub" id="shotHint" style="margin-bottom:8px">Pull an espresso shot (&gt;= 5 g) to record extraction curve, drip-tail, and dial-in hints.</div>
+    <div id="shotBody" style="display:none">
+      <div class="shot-grid">
+        <div class="shot-stat"><span class="m-lbl">YIELD (CUT + DRIP)</span><strong id="shotYield">--</strong></div>
+        <div class="shot-stat"><span class="m-lbl">1ST DROP / EXTRACTION</span><strong id="shotTime">--</strong></div>
+        <div class="shot-stat"><span class="m-lbl">AVG / PEAK FLOW</span><strong id="shotFlow">--</strong></div>
+        <div class="shot-stat"><span class="m-lbl">VALVE TIME / RECORDED</span><strong id="shotValve">--</strong></div>
+      </div>
+      <svg class="shot-curve" id="shotCurve" viewBox="0 0 360 120" preserveAspectRatio="none"></svg>
+      <div class="sub" style="display:flex;justify-content:space-between;margin-bottom:6px">
+        <span><span style="color:#ffd54f">■</span> Weight (g) · <span style="color:#4fc3f7">■</span> Flow (g/s)</span>
+        <span id="shotLegend"></span>
+      </div>
+      <div class="shot-hist" id="shotHist"></div>
+      <div class="actions" style="margin-top:8px">
+        <button onclick="clearShotHistory()">Clear Shot History</button>
+      </div>
     </div>
   </div>
 
@@ -542,7 +600,123 @@ async function poll() {
       lastLogText = newLogs;
       if (atBottom) lb.scrollTop = lb.scrollHeight;
     }
+    syncLastShot(d.last_shot || null);
   } catch (e) {}
+}
+
+let cachedShots = [];
+let lastShotIdSeen = '__init__';
+let selectedShotId = null;
+
+function fmtShotWhen(iso) {
+  if (!iso) return '--';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return iso;
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function renderShotCurve(shot) {
+  const svg = document.getElementById('shotCurve');
+  const curve = (shot && shot.curve) || [];
+  if (!curve.length) {
+    svg.innerHTML = '<text x="180" y="64" fill="#607d8b" font-size="11" text-anchor="middle">No curve points captured</text>';
+    document.getElementById('shotLegend').textContent = '';
+    return;
+  }
+  const W = 360, H = 120, padL = 8, padR = 8, padT = 10, padB = 14;
+  const maxT = Math.max(1, curve[curve.length - 1][0], shot.valve_time_s || 0);
+  const maxW = Math.max(10, shot.final_weight_g || 0, ...curve.map(p => p[1])) * 1.1;
+  const maxF = Math.max(2.5, shot.peak_flow_gps || 0, ...curve.map(p => p[2])) * 1.15;
+  const xOf = t => padL + (t / maxT) * (W - padL - padR);
+  const yW = g => H - padB - (g / maxW) * (H - padT - padB);
+  const yF = f => H - padB - (f / maxF) * (H - padT - padB);
+  const wPts = curve.map(p => `${xOf(p[0]).toFixed(1)},${yW(p[1]).toFixed(1)}`).join(' ');
+  const fPts = curve.map(p => `${xOf(p[0]).toFixed(1)},${yF(p[2]).toFixed(1)}`).join(' ');
+  let markers = '';
+  if (shot.first_drop_s !== null && shot.first_drop_s !== undefined) {
+    const x1 = xOf(shot.first_drop_s).toFixed(1);
+    markers += `<line x1="${x1}" y1="${padT}" x2="${x1}" y2="${H-padB}" stroke="#66bb6a" stroke-dasharray="3,3" stroke-width="1"/>`;
+  }
+  if (shot.valve_time_s) {
+    const xv = xOf(shot.valve_time_s).toFixed(1);
+    markers += `<line x1="${xv}" y1="${padT}" x2="${xv}" y2="${H-padB}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1"/>`;
+  }
+  svg.innerHTML =
+    `<line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="#263238" stroke-width="1"/>` +
+    markers +
+    `<polyline fill="none" stroke="#4fc3f7" stroke-width="1.6" opacity="0.85" points="${fPts}"/>` +
+    `<polyline fill="none" stroke="#ffd54f" stroke-width="2.1" points="${wPts}"/>`;
+  document.getElementById('shotLegend').textContent = `0–${maxT.toFixed(0)}s · max ${maxW.toFixed(0)}g / ${maxF.toFixed(1)} g/s`;
+}
+
+function renderSelectedShot() {
+  const body = document.getElementById('shotBody');
+  const badge = document.getElementById('shotBadge');
+  const hint = document.getElementById('shotHint');
+  const shot = cachedShots.find(s => s.id === selectedShotId) || cachedShots[0] || null;
+  if (!shot) {
+    body.style.display = 'none';
+    badge.className = 'badge';
+    badge.textContent = 'No shots yet';
+    hint.textContent = 'Pull an espresso shot (>= 5 g) to record extraction curve, drip-tail, and dial-in hints.';
+    return;
+  }
+  selectedShotId = shot.id;
+  body.style.display = 'block';
+  badge.className = 'badge ' + (shot.dial_in_tag || 'balanced');
+  badge.textContent = shot.dial_in_label || 'Balanced';
+  hint.textContent = shot.dial_in_hint || '';
+  document.getElementById('shotYield').textContent =
+    `${Number(shot.final_weight_g).toFixed(1)}g (${Number(shot.valve_cut_g).toFixed(1)} + ${Number(shot.drip_tail_g).toFixed(1)})`;
+  const fd = (shot.first_drop_s !== null && shot.first_drop_s !== undefined) ? `${Number(shot.first_drop_s).toFixed(1)}s` : '--';
+  document.getElementById('shotTime').textContent = `${fd} / ${Number(shot.extraction_time_s).toFixed(1)}s`;
+  document.getElementById('shotFlow').textContent =
+    `${Number(shot.avg_flow_gps).toFixed(2)} / ${Number(shot.peak_flow_gps).toFixed(2)} g/s`;
+  document.getElementById('shotValve').textContent =
+    `${Number(shot.valve_time_s).toFixed(1)}s · ${fmtShotWhen(shot.started_at)}`;
+  renderShotCurve(shot);
+
+  const hist = document.getElementById('shotHist');
+  hist.innerHTML = '';
+  cachedShots.forEach(s => {
+    const row = document.createElement('div');
+    row.className = 'shot-row' + (s.id === selectedShotId ? ' active' : '');
+    const t = fmtShotWhen(s.started_at);
+    const fdTxt = (s.first_drop_s !== null && s.first_drop_s !== undefined) ? `${Number(s.first_drop_s).toFixed(1)}s` : '--';
+    row.innerHTML = `<span><code>${Number(s.final_weight_g).toFixed(1)}g</code> in <code>${Number(s.extraction_time_s).toFixed(1)}s</code> (1st ${fdTxt}) · ${t}</span><span class="badge ${s.dial_in_tag || 'balanced'}">${s.dial_in_label || 'Balanced'}</span>`;
+    row.onclick = () => { selectedShotId = s.id; renderSelectedShot(); };
+    hist.appendChild(row);
+  });
+}
+
+async function fetchShotHistory() {
+  try {
+    const r = await fetch('/api/shots');
+    const d = await r.json();
+    cachedShots = d.shots || [];
+    if (cachedShots.length && !cachedShots.some(s => s.id === selectedShotId)) {
+      selectedShotId = cachedShots[0].id;
+    }
+    renderSelectedShot();
+  } catch (e) {}
+}
+
+function syncLastShot(summary) {
+  const sid = summary ? summary.id : null;
+  if (sid !== lastShotIdSeen) {
+    lastShotIdSeen = sid;
+    selectedShotId = sid;
+    fetchShotHistory();
+  }
+}
+
+async function clearShotHistory() {
+  await fetch('/api/shots/clear', { method: 'POST' });
+  cachedShots = [];
+  selectedShotId = null;
+  lastShotIdSeen = null;
+  renderSelectedShot();
+  toast('Shot history cleared');
 }
 
 async function tareScale() {
@@ -1138,6 +1312,15 @@ class WebPortalServer:
             self._cb.clear_logs()
             return self._json_ok({"ok": True})
 
+        if method == "GET" and path == "/api/shots":
+            shots = self._cb.get_shots() if self._cb.get_shots is not None else []
+            return self._json_ok({"shots": shots})
+
+        if method == "POST" and path == "/api/shots/clear":
+            if self._cb.clear_shots is not None:
+                self._cb.clear_shots()
+            return self._json_ok({"ok": True})
+
         if method == "POST" and path == "/api/ota/github/token":
             if self._cb.ota_save_token is None:
                 return self._json_err("501 Not Implemented", "GitHub OTA unavailable")
@@ -1178,6 +1361,7 @@ class WebPortalServer:
         bookoo = snap.get("bookoo") or {}
         mini = snap.get("mini") or {}
         ota = snap.get("ota") or {}
+        last_shot = snap.get("last_shot") or {}
         return (
             bool(bookoo.get("connected")),
             bool(bookoo.get("fresh")),
@@ -1204,6 +1388,9 @@ class WebPortalServer:
             round(float(mini.get("first_drop_threshold_g", 0.3)), 1),
             ota.get("latest_version"),
             bool(ota.get("update_available")),
+            last_shot.get("id"),
+            last_shot.get("final_weight_g"),
+            last_shot.get("dial_in_tag"),
             snap.get("version"),
         )
 

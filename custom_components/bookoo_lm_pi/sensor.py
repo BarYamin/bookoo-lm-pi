@@ -39,6 +39,69 @@ def _mini(data: dict[str, Any]) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _last_shot(data: dict[str, Any]) -> dict[str, Any]:
+    val = data.get("last_shot")
+    return val if isinstance(val, dict) else {}
+
+
+def _last_shot_float(data: dict[str, Any], field: str, digits: int = 1) -> float | None:
+    raw = _last_shot(data).get(field)
+    if raw is None:
+        return None
+    try:
+        return round(float(raw), digits)
+    except (TypeError, ValueError):
+        return None
+
+
+def _last_shot_yield_attrs(data: dict[str, Any]) -> dict[str, Any] | None:
+    shot = _last_shot(data)
+    if not shot:
+        return None
+    return {
+        "started_at": shot.get("started_at"),
+        "valve_cut_g": shot.get("valve_cut_g"),
+        "drip_tail_g": shot.get("drip_tail_g"),
+        "first_drop_s": shot.get("first_drop_s"),
+        "extraction_time_s": shot.get("extraction_time_s"),
+        "valve_time_s": shot.get("valve_time_s"),
+        "avg_flow_gps": shot.get("avg_flow_gps"),
+        "peak_flow_gps": shot.get("peak_flow_gps"),
+        "dial_in_tag": shot.get("dial_in_tag"),
+        "dial_in_label": shot.get("dial_in_label"),
+        "dial_in_hint": shot.get("dial_in_hint"),
+        "channeling_detected": shot.get("channeling_detected"),
+    }
+
+
+def _last_shot_time_attrs(data: dict[str, Any]) -> dict[str, Any] | None:
+    shot = _last_shot(data)
+    if not shot:
+        return None
+    return {
+        "started_at": shot.get("started_at"),
+        "first_drop_s": shot.get("first_drop_s"),
+        "valve_time_s": shot.get("valve_time_s"),
+    }
+
+
+def _last_shot_diag_attrs(data: dict[str, Any]) -> dict[str, Any] | None:
+    shot = _last_shot(data)
+    if not shot:
+        return None
+    return {
+        "started_at": shot.get("started_at"),
+        "tag": shot.get("dial_in_tag"),
+        "hint": shot.get("dial_in_hint"),
+        "channeling_detected": shot.get("channeling_detected"),
+        "avg_flow_gps": shot.get("avg_flow_gps"),
+        "peak_flow_gps": shot.get("peak_flow_gps"),
+        "final_weight_g": shot.get("final_weight_g"),
+        "extraction_time_s": shot.get("extraction_time_s"),
+        "first_drop_s": shot.get("first_drop_s"),
+    }
+
+
 def _battery_value(data: dict[str, Any]) -> int | None:
     bookoo = _bookoo(data)
     if not bookoo.get("connected"):
@@ -117,6 +180,36 @@ SENSOR_DESCRIPTIONS: tuple[BookooSensorDescription, ...] = (
         icon="mdi:bluetooth",
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda d: _mini(d).get("advertise_name"),
+    ),
+    BookooSensorDescription(
+        key="last_shot_yield",
+        translation_key="last_shot_yield",
+        name="Last shot yield",
+        icon="mdi:cup-water",
+        device_class=SensorDeviceClass.WEIGHT,
+        native_unit_of_measurement=UnitOfMass.GRAMS,
+        suggested_display_precision=1,
+        value_fn=lambda d: _last_shot_float(d, "final_weight_g", 1),
+        attrs_fn=_last_shot_yield_attrs,
+    ),
+    BookooSensorDescription(
+        key="last_shot_time",
+        translation_key="last_shot_time",
+        name="Last shot time",
+        icon="mdi:timer-check-outline",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        suggested_display_precision=1,
+        value_fn=lambda d: _last_shot_float(d, "extraction_time_s", 1),
+        attrs_fn=_last_shot_time_attrs,
+    ),
+    BookooSensorDescription(
+        key="last_shot_diagnosis",
+        translation_key="last_shot_diagnosis",
+        name="Last shot diagnosis",
+        icon="mdi:coffee-outline",
+        value_fn=lambda d: _last_shot(d).get("dial_in_label"),
+        attrs_fn=_last_shot_diag_attrs,
     ),
 )
 
