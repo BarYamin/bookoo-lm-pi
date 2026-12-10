@@ -2108,3 +2108,18 @@ async def test_experimental_bbt_gate_target_dose_parsing_and_reference_curve(tmp
     status, _, body = await server._dispatch("POST", "/api/config", b'{"brew_by_time_enabled": true}')
     assert status == "400 Bad Request"
     assert b"1/3 real BBW shots" in body
+
+
+def test_portal_html_inline_javascript_has_valid_syntax() -> None:
+    import re
+    import shutil
+    import subprocess
+    from bookoo_lm_pi.web_server import PORTAL_HTML
+
+    match = re.search(r"<script>(.*?)</script>", PORTAL_HTML, re.S)
+    assert match is not None
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    proc = subprocess.run([node, "--check"], input=match.group(1), text=True, capture_output=True)
+    assert proc.returncode == 0, f"PORTAL_HTML JS syntax error:\n{proc.stderr}"

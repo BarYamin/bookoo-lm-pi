@@ -576,7 +576,7 @@ async function poll() {
     bbtChk.checked = bbtReady && !!d.mini.brew_by_time_enabled;
     const doseTxt = (d.mini.target_dose_g !== null && d.mini.target_dose_g !== undefined)
       ? `(active Dose ${Number(d.mini.target_dose_g).toFixed(1)}g)`
-      : (d.mini.connected ? '(select Dose 1 or 2 — Continuous won\x27t auto-stop)' : '');
+      : (d.mini.connected ? "(select Dose 1 or 2 — Continuous won't auto-stop)" : '');
     document.getElementById('bbtDoseHint').textContent = doseTxt;
     document.getElementById('bbtFirstDropCheck').checked = !!d.mini.brew_by_time_from_first_drop;
     if (d.mini.brew_by_time_sec !== null && d.mini.brew_by_time_sec !== undefined && !bbtSecDirty && document.activeElement !== bbtSecInput) {
