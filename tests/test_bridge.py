@@ -2033,6 +2033,8 @@ async def test_experimental_bbt_gate_target_dose_parsing_and_reference_curve(tmp
     session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
     session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
     assert session.brew_by_time_active is True
+    now[0] = 400.5
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0))
 
     # Midway through shot (t=12.5s): real BOOKOO says 12.0g, synthetic streams rising curve
     now[0] = 412.5
