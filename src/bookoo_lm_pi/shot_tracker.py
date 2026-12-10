@@ -195,6 +195,14 @@ class BbtCurveSynthesizer:
     def active(self) -> bool:
         return self._state != "idle"
 
+    @property
+    def expected_cut_g(self) -> float:
+        return self._expected_cut_g
+
+    @property
+    def cut_flow_gps(self) -> float:
+        return self._cut_flow_gps
+
     def start(
         self,
         target_dose_g: float,
@@ -209,10 +217,21 @@ class BbtCurveSynthesizer:
         self._stop_mono = 0.0
         self._target_dose_g = max(5.0, float(target_dose_g))
         self._target_time_sec = max(BBT_MIN_TIME_SEC, min(BBT_MAX_TIME_SEC, float(target_time_sec)))
-        self._cut_flow_gps = max(0.8, min(2.8, float(profile.median_cut_flow_gps)))
-        lead_g = self._cut_flow_gps * max(0.4, min(1.8, float(profile.median_lead_time_s)))
-        self._expected_cut_g = max(5.0, min(self._target_dose_g - 0.5, self._target_dose_g - lead_g))
         self._curve = list(profile.normalized_curve) if len(profile.normalized_curve) >= 2 else [(0.0, 0.0), (1.0, 1.0)]
+
+        # Solve expected_cut_g against the curve's actual synthetic end-slope at target_time_sec so
+        # target_dose_g - expected_cut_g == lead_time_s * synthetic_end_flow across short & long shots.
+        lead_time_s = max(0.4, min(1.8, float(profile.median_lead_time_s)))
+        end_slope = self._normalized_end_slope()
+        denom = 1.0 + (lead_time_s * end_slope) / max(1.0, self._target_time_sec)
+        raw_cut_g = self._target_dose_g / denom
+        max_lead_g = min(4.5, max(1.0, self._target_dose_g * 0.25))
+        self._expected_cut_g = max(
+            5.0,
+            min(self._target_dose_g - 0.5, max(self._target_dose_g - max_lead_g, raw_cut_g)),
+        )
+        synth_end_flow = end_slope * (self._expected_cut_g / max(1.0, self._target_time_sec))
+        self._cut_flow_gps = max(0.6, min(3.5, synth_end_flow))
         self._current_g = 0.0
         self._stop_g = 0.0
         self._state = "waiting_first_drop" if (from_first_drop and bookoo_live) else "ramping"
@@ -271,6 +290,12 @@ class BbtCurveSynthesizer:
 
         self._state = "idle"
         return None
+
+    def _normalized_end_slope(self) -> float:
+        """Dimensionless end slope dY/dU over the final 15% of the normalized curve."""
+        y_end = self._interp_curve(1.0)
+        y_prev = self._interp_curve(0.85)
+        return max(0.5, min(2.5, (y_end - y_prev) / 0.15))
 
     def _interp_curve(self, u: float) -> float:
         clamped_u = max(0.0, min(1.0, u))

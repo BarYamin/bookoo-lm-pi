@@ -375,10 +375,12 @@ class BridgeSession:
                                     profile=profile,
                                 )
                                 log.info(
-                                    "Brew-by-Time (Experimental) active: %.1fs (%s) -> reference-shaped curve to %.1fg",
+                                    "Brew-by-Time (Experimental) active: %.1fs (%s) -> reference-shaped curve to %.1fg (cut %.1fg @ %.2f g/s)",
                                     self.brew_by_time_sec,
                                     "from 1st drop" if (self.brew_by_time_from_first_drop and self.is_weight_fresh()) else "from valve open",
                                     self.target_dose_g,
+                                    self._bbt_synth.expected_cut_g,
+                                    self._bbt_synth.cut_flow_gps,
                                 )
                     if self.shot_tracker is not None and self.is_weight_fresh():
                         self.shot_tracker.on_valve_open(

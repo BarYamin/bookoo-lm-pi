@@ -2024,6 +2024,20 @@ async def test_experimental_bbt_gate_target_dose_parsing_and_reference_curve(tmp
     ref = session.bbt_reference_profile()
     assert ref.ready is True
     assert ref.reference_shots == 3
+
+    # Flow-slope-aware cutoff adapts cleanly between short (16s) and long (40s) target times
+    from bookoo_lm_pi.shot_tracker import BbtCurveSynthesizer
+
+    synth_fast = BbtCurveSynthesizer(clock=lambda: now[0])
+    synth_fast.start(36.0, 16.0, False, True, ref)
+    synth_slow = BbtCurveSynthesizer(clock=lambda: now[0])
+    synth_slow.start(36.0, 40.0, False, True, ref)
+    assert synth_fast.expected_cut_g < synth_slow.expected_cut_g
+    assert synth_fast.cut_flow_gps > synth_slow.cut_flow_gps
+    assert (36.0 - synth_slow.expected_cut_g) == pytest.approx(
+        ref.median_lead_time_s * synth_slow.cut_flow_gps, abs=0.15
+    )
+
     assert session.set_brew_by_time_enabled(True) is True
     assert session.set_brew_by_time_sec(25.0) == pytest.approx(25.0)
 
