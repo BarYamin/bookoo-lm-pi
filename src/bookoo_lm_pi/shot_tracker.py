@@ -428,6 +428,8 @@ class ShotTracker:
         self._max_grams: float = 0.0
         self._peak_flow_gps: float = 0.0
         self._last_curve_t: float = -CURVE_STEP_SEC
+        self._curve_flow_sum: float = 0.0
+        self._curve_flow_count: int = 0
         self._curve: list[list[float]] = []
         self._flow_series: list[tuple[float, float]] = []
 
@@ -546,6 +548,8 @@ class ShotTracker:
         self._max_grams = 0.0
         self._peak_flow_gps = 0.0
         self._last_curve_t = -CURVE_STEP_SEC
+        self._curve_flow_sum = 0.0
+        self._curve_flow_count = 0
         self._curve = []
         self._flow_series = []
 
@@ -559,6 +563,8 @@ class ShotTracker:
             self._curve = []
             self._flow_series = []
             self._last_curve_t = -CURVE_STEP_SEC
+            self._curve_flow_sum = 0.0
+            self._curve_flow_count = 0
 
     def on_sample(self, grams: float, flow_gps: float) -> Optional[ShotRecord]:
         """Feeds a live BOOKOO sample (10 Hz). Returns ShotRecord if a shot just finalized."""
@@ -643,9 +649,14 @@ class ShotTracker:
     def _append_curve(self, elapsed: float, grams: float, flow_gps: float) -> None:
         if len(self._curve) >= MAX_CURVE_POINTS:
             return
+        self._curve_flow_sum += flow_gps
+        self._curve_flow_count += 1
         if (elapsed - self._last_curve_t) >= CURVE_STEP_SEC or not self._curve:
             self._last_curve_t = elapsed
-            self._curve.append([round(elapsed, 2), round(grams, 2), round(flow_gps, 2)])
+            avg_flow = self._curve_flow_sum / max(1, self._curve_flow_count)
+            self._curve_flow_sum = 0.0
+            self._curve_flow_count = 0
+            self._curve.append([round(elapsed, 2), round(grams, 2), round(avg_flow, 2)])
 
     def _finalize(self, settled_grams: float) -> Optional[ShotRecord]:
         self._state = "idle"

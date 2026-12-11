@@ -203,7 +203,7 @@ PORTAL_HTML = """<!doctype html>
   .shot-stat .m-lbl { margin-bottom: 3px; }
   .shot-stat strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.98rem; }
   .shot-curve {
-    width: 100%; height: 128px; display: block; background: #0f1318;
+    width: 100%; height: auto; display: block; background: #0d1117;
     border: 1px solid #242a32; border-radius: 10px; margin-bottom: 8px;
   }
   .shot-hist { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; max-height: 170px; overflow-y: auto; }
@@ -255,7 +255,7 @@ PORTAL_HTML = """<!doctype html>
         <div class="shot-stat"><span class="m-lbl">AVG / PEAK FLOW</span><strong id="shotFlow">--</strong></div>
         <div class="shot-stat"><span class="m-lbl">VALVE TIME / RECORDED</span><strong id="shotValve">--</strong></div>
       </div>
-      <svg class="shot-curve" id="shotCurve" viewBox="0 0 360 120" preserveAspectRatio="none"></svg>
+      <svg class="shot-curve" id="shotCurve" viewBox="0 0 480 160"></svg>
       <div class="sub" style="display:flex;justify-content:space-between;margin-bottom:6px">
         <span><span style="color:#ffd54f">■</span> Weight (g) · <span style="color:#4fc3f7">■</span> Flow (g/s)</span>
         <span id="shotLegend"></span>
@@ -725,37 +725,110 @@ function fmtShotWhen(iso) {
   return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function smoothSeries(vals, passes) {
+  let out = vals.slice();
+  const n = out.length;
+  if (n < 3) return out;
+  for (let p = 0; p < passes; p++) {
+    const next = out.slice();
+    for (let i = 1; i < n - 1; i++) {
+      next[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1];
+    }
+    out = next;
+  }
+  return out;
+}
+
+function buildSmoothPath(pts, minY, maxY) {
+  if (!pts.length) return '';
+  if (pts.length === 1) return `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  const clampY = y => Math.max(minY, Math.min(maxY, y));
+  let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1x = p1[0] + (p2[0] - p0[0]) / 6;
+    const c1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
+    const c2x = p2[0] - (p3[0] - p1[0]) / 6;
+    const c2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
+    d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  }
+  return d;
+}
+
 function renderShotCurve(shot) {
   const svg = document.getElementById('shotCurve');
   const curve = (shot && shot.curve) || [];
   if (!curve.length) {
-    svg.innerHTML = '<text x="180" y="64" fill="#607d8b" font-size="11" text-anchor="middle">No curve points captured</text>';
+    svg.innerHTML = '<text x="240" y="84" fill="#607d8b" font-size="12" text-anchor="middle">No curve points captured</text>';
     document.getElementById('shotLegend').textContent = '';
     return;
   }
-  const W = 360, H = 120, padL = 8, padR = 8, padT = 10, padB = 14;
+  const W = 480, H = 160, padL = 12, padR = 12, padT = 18, padB = 20;
+  const plotH = H - padT - padB;
+  const baseY = H - padB;
   const maxT = Math.max(1, curve[curve.length - 1][0], shot.valve_time_s || 0);
-  const maxW = Math.max(10, shot.final_weight_g || 0, ...curve.map(p => p[1])) * 1.1;
-  const maxF = Math.max(2.5, shot.peak_flow_gps || 0, ...curve.map(p => p[2])) * 1.15;
+  const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
+  const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
+  const smF = smoothSeries(rawF, 2);
+  const maxW = Math.max(10, shot.final_weight_g || 0, ...rawW) * 1.12;
+  const maxF = Math.max(2.5, ...smF) * 1.18;
   const xOf = t => padL + (t / maxT) * (W - padL - padR);
-  const yW = g => H - padB - (g / maxW) * (H - padT - padB);
-  const yF = f => H - padB - (f / maxF) * (H - padT - padB);
-  const wPts = curve.map(p => `${xOf(p[0]).toFixed(1)},${yW(p[1]).toFixed(1)}`).join(' ');
-  const fPts = curve.map(p => `${xOf(p[0]).toFixed(1)},${yF(p[2]).toFixed(1)}`).join(' ');
+  const yW = g => baseY - (g / maxW) * plotH;
+  const yF = f => baseY - (f / maxF) * plotH;
+
+  const wPts = curve.map((p, i) => [xOf(p[0]), yW(rawW[i])]);
+  const fPts = curve.map((p, i) => [xOf(p[0]), yF(smF[i])]);
+  const wLine = buildSmoothPath(wPts, padT, baseY);
+  const fLine = buildSmoothPath(fPts, padT, baseY);
+  const wArea = `${wLine} L${wPts[wPts.length - 1][0].toFixed(1)},${baseY} L${wPts[0][0].toFixed(1)},${baseY} Z`;
+  const fArea = `${fLine} L${fPts[fPts.length - 1][0].toFixed(1)},${baseY} L${fPts[0][0].toFixed(1)},${baseY} Z`;
+
+  let grid = '';
+  [0.25, 0.5, 0.75].forEach(frac => {
+    const gy = (baseY - frac * plotH).toFixed(1);
+    grid += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#1c232d" stroke-width="1"/>`;
+  });
+
   let markers = '';
   if (shot.first_drop_s !== null && shot.first_drop_s !== undefined) {
-    const x1 = xOf(shot.first_drop_s).toFixed(1);
-    markers += `<line x1="${x1}" y1="${padT}" x2="${x1}" y2="${H-padB}" stroke="#66bb6a" stroke-dasharray="3,3" stroke-width="1"/>`;
+    const x1 = xOf(shot.first_drop_s);
+    const x1s = x1.toFixed(1);
+    const lx = Math.min(W - padR - 22, Math.max(padL + 16, x1)).toFixed(1);
+    markers += `<line x1="${x1s}" y1="${padT}" x2="${x1s}" y2="${baseY}" stroke="#66bb6a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
+    markers += `<text x="${lx}" y="${padT - 5}" fill="#81c784" font-size="9.5" font-family="sans-serif" text-anchor="middle">1st</text>`;
   }
   if (shot.valve_time_s) {
-    const xv = xOf(shot.valve_time_s).toFixed(1);
-    markers += `<line x1="${xv}" y1="${padT}" x2="${xv}" y2="${H-padB}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1"/>`;
+    const xv = xOf(shot.valve_time_s);
+    const xvs = xv.toFixed(1);
+    const lx = Math.min(W - padR - 18, Math.max(padL + 18, xv)).toFixed(1);
+    markers += `<line x1="${xvs}" y1="${padT}" x2="${xvs}" y2="${baseY}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
+    markers += `<text x="${lx}" y="${padT - 5}" fill="#ef9a9a" font-size="9.5" font-family="sans-serif" text-anchor="middle">Cut</text>`;
   }
+
+  let ticks = '';
+  const stepS = maxT <= 25 ? 5 : 10;
+  for (let s = 0; s <= maxT; s += stepS) {
+    const tx = xOf(s).toFixed(1);
+    const anchor = s === 0 ? 'start' : (s + stepS > maxT ? 'end' : 'middle');
+    ticks += `<text x="${tx}" y="${H - 5}" fill="#607d8b" font-size="9.5" font-family="ui-monospace,monospace" text-anchor="${anchor}">${s}s</text>`;
+  }
+
   svg.innerHTML =
-    `<line x1="${padL}" y1="${H-padB}" x2="${W-padR}" y2="${H-padB}" stroke="#263238" stroke-width="1"/>` +
+    `<defs>` +
+      `<linearGradient id="gWeight" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffd54f" stop-opacity="0.22"/><stop offset="100%" stop-color="#ffd54f" stop-opacity="0.01"/></linearGradient>` +
+      `<linearGradient id="gFlow" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#4fc3f7" stop-opacity="0.22"/><stop offset="100%" stop-color="#4fc3f7" stop-opacity="0.01"/></linearGradient>` +
+    `</defs>` +
+    grid +
+    `<line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#2b3440" stroke-width="1"/>` +
     markers +
-    `<polyline fill="none" stroke="#4fc3f7" stroke-width="1.6" opacity="0.85" points="${fPts}"/>` +
-    `<polyline fill="none" stroke="#ffd54f" stroke-width="2.1" points="${wPts}"/>`;
+    `<path fill="url(#gFlow)" d="${fArea}"/>` +
+    `<path fill="url(#gWeight)" d="${wArea}"/>` +
+    `<path fill="none" stroke="#4fc3f7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" d="${fLine}"/>` +
+    `<path fill="none" stroke="#ffd54f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="${wLine}"/>` +
+    ticks;
   document.getElementById('shotLegend').textContent = `0–${maxT.toFixed(0)}s · max ${maxW.toFixed(0)}g / ${maxF.toFixed(1)} g/s`;
 }
 
