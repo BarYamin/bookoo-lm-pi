@@ -1,17 +1,53 @@
 /* Interactive BOOKOO LM Bridge Shot Extraction Curve Card for Home Assistant */
 
-function smoothSeries(vals, passes) {
-  let out = vals.slice();
-  const n = out.length;
-  if (n < 3) return out;
-  for (let p = 0; p < passes; p++) {
-    const next = out.slice();
-    for (let i = 1; i < n - 1; i++) {
-      next[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1];
+function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS) {
+  const n = times.length;
+  if (n < 2) return rawF.slice();
+  const out = new Array(n).fill(0);
+  const fd = (firstDropS !== null && firstDropS !== undefined) ? Number(firstDropS) : null;
+  const vc = Number(valveTimeS) || 0;
+
+  for (let i = 0; i < n; i++) {
+    const t = times[i];
+    if (rawW[i] <= 0.05 && (fd === null || t < fd)) {
+      out[i] = 0;
+      continue;
     }
-    out = next;
+    const postCut = (vc > 0 && t > vc + 0.05);
+    const halfWin = postCut ? 0.9 : 1.6;
+    const pts = [];
+    for (let j = 0; j < n; j++) {
+      const tj = times[j];
+      if (Math.abs(tj - t) > halfWin) continue;
+      if (!postCut && vc > 0 && tj > vc + 0.05) continue;
+      if (!postCut && fd !== null && tj < fd - 0.6) continue;
+      if (postCut && tj < vc - 0.1) continue;
+      pts.push([tj, rawW[j]]);
+    }
+    if (pts.length >= 2) {
+      let mt = 0, mw = 0;
+      for (const p of pts) { mt += p[0]; mw += p[1]; }
+      mt /= pts.length;
+      mw /= pts.length;
+      let num = 0, den = 0;
+      for (const p of pts) {
+        const dt = p[0] - mt;
+        num += dt * (p[1] - mw);
+        den += dt * dt;
+      }
+      out[i] = den > 1e-6 ? Math.max(0, num / den) : Math.max(0, rawF[i] || 0);
+    } else {
+      out[i] = Math.max(0, rawF[i] || 0);
+    }
   }
-  return out;
+
+  const sm = out.slice();
+  for (let i = 1; i < n - 1; i++) {
+    if (rawW[i] <= 0.05 && (fd === null || times[i] < fd)) continue;
+    if (vc > 0 && (times[i] > vc + 0.05 || times[i + 1] > vc + 0.05)) continue;
+    sm[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1];
+  }
+  return sm;
 }
 
 function buildSmoothPath(pts, minY, maxY) {
@@ -71,8 +107,7 @@ class BookooShotCard extends HTMLElement {
     return {
       columns: 12,
       min_columns: 6,
-      rows: 4,
-      min_rows: 3,
+      rows: 'auto',
     };
   }
 
@@ -85,6 +120,8 @@ class BookooShotCard extends HTMLElement {
         ha-card {
           padding: 14px 16px;
           color: var(--primary-text-color, #f0f4f8);
+          box-sizing: border-box;
+          overflow: hidden;
         }
         .hdr {
           display: flex; justify-content: space-between; align-items: center;
@@ -385,8 +422,8 @@ class BookooShotCard extends HTMLElement {
     const times = curve.map(p => Math.max(0, Number(p[0]) || 0));
     const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
     const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
-    const smF = smoothSeries(rawF, 2);
     const valveS = Number(attrs.valve_time_s) || 0;
+    const smF = deriveFlowSeries(times, rawW, rawF, fdS, valveS);
     const maxT = Math.max(1, times[times.length - 1], valveS);
     const maxW = Math.max(10, finalG, ...rawW) * 1.12;
     const maxF = Math.max(2.5, ...smF) * 1.18;

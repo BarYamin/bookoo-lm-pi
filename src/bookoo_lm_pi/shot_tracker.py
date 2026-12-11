@@ -396,18 +396,61 @@ def classify_shot(
     )
 
 
-def _smooth_series(vals: list[float], passes: int = 2) -> list[float]:
-    """Applies a light [0.25, 0.5, 0.25] weighted moving average while keeping endpoints intact."""
-    out = list(vals)
-    n = len(out)
-    if n < 3:
-        return out
-    for _ in range(max(0, passes)):
-        nxt = list(out)
-        for i in range(1, n - 1):
-            nxt[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
-        out = nxt
-    return out
+def _derive_flow_series(
+    times: list[float],
+    raw_w: list[float],
+    raw_f: list[float],
+    first_drop_s: Optional[float],
+    valve_time_s: float,
+) -> list[float]:
+    """Computes clean flow (g/s) via piecewise local linear regression of W(t), bounded at 1st drop and Cut."""
+    n = len(times)
+    if n < 2:
+        return list(raw_f)
+    out = [0.0] * n
+    fd = float(first_drop_s) if first_drop_s is not None else None
+    vc = float(valve_time_s or 0.0)
+
+    for i in range(n):
+        t = times[i]
+        if raw_w[i] <= 0.05 and (fd is None or t < fd):
+            out[i] = 0.0
+            continue
+        post_cut = vc > 0.0 and t > (vc + 0.05)
+        half_win = 0.9 if post_cut else 1.6
+        pts: list[tuple[float, float]] = []
+        for j in range(n):
+            tj = times[j]
+            if abs(tj - t) > half_win:
+                continue
+            if not post_cut and vc > 0.0 and tj > (vc + 0.05):
+                continue
+            if not post_cut and fd is not None and tj < (fd - 0.6):
+                continue
+            if post_cut and tj < (vc - 0.1):
+                continue
+            pts.append((tj, raw_w[j]))
+        if len(pts) >= 2:
+            mt = sum(p[0] for p in pts) / len(pts)
+            mw = sum(p[1] for p in pts) / len(pts)
+            den = sum((p[0] - mt) ** 2 for p in pts)
+            if den > 1e-6:
+                num = sum((p[0] - mt) * (p[1] - mw) for p in pts)
+                out[i] = max(0.0, num / den)
+            else:
+                out[i] = max(0.0, raw_f[i]) if i < len(raw_f) else 0.0
+        else:
+            out[i] = max(0.0, raw_f[i]) if i < len(raw_f) else 0.0
+
+    # Single light smoothing pass strictly inside the active extraction segment
+    sm = list(out)
+    for i in range(1, n - 1):
+        if raw_w[i] <= 0.05 and (fd is None or times[i] < fd):
+            continue
+        if vc > 0.0 and (times[i] > vc + 0.05 or times[i + 1] > vc + 0.05):
+            continue
+        sm[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
+    return sm
 
 
 def _build_smooth_svg_path(pts: list[tuple[float, float]], min_y: float, max_y: float) -> str:
@@ -475,7 +518,7 @@ def render_shot_svg(shot: Optional[dict[str, Any]]) -> str:
     times = [max(0.0, float(p[0])) for p in curve]
     raw_w = [max(0.0, float(p[1])) for p in curve]
     raw_f = [max(0.0, float(p[2])) for p in curve]
-    sm_f = _smooth_series(raw_f, passes=2)
+    sm_f = _derive_flow_series(times, raw_w, raw_f, first_drop, valve_s)
 
     max_t = max(1.0, times[-1], valve_s)
     max_w = max(10.0, final_g, max(raw_w)) * 1.12

@@ -764,6 +764,56 @@ function smoothSeries(vals, passes) {
   return out;
 }
 
+function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS) {
+  const n = times.length;
+  if (n < 2) return rawF.slice();
+  const out = new Array(n).fill(0);
+  const fd = (firstDropS !== null && firstDropS !== undefined) ? Number(firstDropS) : null;
+  const vc = Number(valveTimeS) || 0;
+
+  for (let i = 0; i < n; i++) {
+    const t = times[i];
+    if (rawW[i] <= 0.05 && (fd === null || t < fd)) {
+      out[i] = 0;
+      continue;
+    }
+    const postCut = (vc > 0 && t > vc + 0.05);
+    const halfWin = postCut ? 0.9 : 1.6;
+    const pts = [];
+    for (let j = 0; j < n; j++) {
+      const tj = times[j];
+      if (Math.abs(tj - t) > halfWin) continue;
+      if (!postCut && vc > 0 && tj > vc + 0.05) continue;
+      if (!postCut && fd !== null && tj < fd - 0.6) continue;
+      if (postCut && tj < vc - 0.1) continue;
+      pts.push([tj, rawW[j]]);
+    }
+    if (pts.length >= 2) {
+      let mt = 0, mw = 0;
+      for (const p of pts) { mt += p[0]; mw += p[1]; }
+      mt /= pts.length;
+      mw /= pts.length;
+      let num = 0, den = 0;
+      for (const p of pts) {
+        const dt = p[0] - mt;
+        num += dt * (p[1] - mw);
+        den += dt * dt;
+      }
+      out[i] = den > 1e-6 ? Math.max(0, num / den) : Math.max(0, rawF[i] || 0);
+    } else {
+      out[i] = Math.max(0, rawF[i] || 0);
+    }
+  }
+
+  const sm = out.slice();
+  for (let i = 1; i < n - 1; i++) {
+    if (rawW[i] <= 0.05 && (fd === null || times[i] < fd)) continue;
+    if (vc > 0 && (times[i] > vc + 0.05 || times[i + 1] > vc + 0.05)) continue;
+    sm[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1];
+  }
+  return sm;
+}
+
 function buildSmoothPath(pts, minY, maxY) {
   if (!pts.length) return '';
   if (pts.length === 1) return `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
@@ -1076,7 +1126,7 @@ function renderShotCurve(shot) {
   const times = curve.map(p => Math.max(0, Number(p[0]) || 0));
   const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
   const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
-  const smF = smoothSeries(rawF, 2);
+  const smF = deriveFlowSeries(times, rawW, rawF, shot.first_drop_s, shot.valve_time_s);
   const maxT = Math.max(1, times[times.length - 1], shot.valve_time_s || 0);
   const maxW = Math.max(10, shot.final_weight_g || 0, ...rawW) * 1.12;
   const maxF = Math.max(2.5, ...smF) * 1.18;
