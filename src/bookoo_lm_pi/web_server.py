@@ -815,20 +815,51 @@ function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS) {
 }
 
 function buildSmoothPath(pts, minY, maxY) {
-  if (!pts.length) return '';
-  if (pts.length === 1) return `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
+  const n = pts.length;
+  if (!n) return '';
+  if (n === 1) return `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
   const clampY = y => Math.max(minY, Math.min(maxY, y));
+  const dx = [], m = [];
+  for (let i = 0; i < n - 1; i++) {
+    const h = Math.max(1e-4, pts[i + 1][0] - pts[i][0]);
+    dx.push(h);
+    m.push((pts[i + 1][1] - pts[i][1]) / h);
+  }
+  const tangents = new Array(n).fill(0);
+  tangents[0] = m[0];
+  tangents[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      const w1 = dx[i - 1] + 2 * dx[i];
+      const w2 = 2 * dx[i - 1] + dx[i];
+      tangents[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i]);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-6) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+    } else {
+      const a = tangents[i] / m[i];
+      const b = tangents[i + 1] / m[i];
+      const s = a * a + b * b;
+      if (s > 9) {
+        const t = 3 / Math.sqrt(s);
+        tangents[i] = t * a * m[i];
+        tangents[i + 1] = t * b * m[i];
+      }
+    }
+  }
   let d = `M${pts[0][0].toFixed(1)},${pts[0][1].toFixed(1)}`;
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[Math.max(0, i - 1)];
-    const p1 = pts[i];
-    const p2 = pts[i + 1];
-    const p3 = pts[Math.min(pts.length - 1, i + 2)];
-    const c1x = p1[0] + (p2[0] - p0[0]) / 6;
-    const c1y = clampY(p1[1] + (p2[1] - p0[1]) / 6);
-    const c2x = p2[0] - (p3[0] - p1[0]) / 6;
-    const c2y = clampY(p2[1] - (p3[1] - p1[1]) / 6);
-    d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    const c1x = pts[i][0] + h;
+    const c1y = clampY(pts[i][1] + tangents[i] * h);
+    const c2x = pts[i + 1][0] - h;
+    const c2y = clampY(pts[i + 1][1] - tangents[i + 1] * h);
+    d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${pts[i + 1][0].toFixed(1)},${pts[i + 1][1].toFixed(1)}`;
   }
   return d;
 }
@@ -1127,6 +1158,19 @@ function renderShotCurve(shot) {
   const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
   const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
   const smF = deriveFlowSeries(times, rawW, rawF, shot.first_drop_s, shot.valve_time_s);
+  if (shot.first_drop_s !== null && shot.first_drop_s !== undefined) {
+    const fdVal = Number(shot.first_drop_s);
+    const firstNz = rawW.findIndex(w => w > 0.05);
+    if (firstNz > 0 && rawW[firstNz - 1] <= 0.05) {
+      const prevT = times[firstNz - 1];
+      if ((fdVal - prevT) > 0.15 && fdVal <= times[firstNz] + 0.05) {
+        const anchorT = Math.max(prevT + 0.05, Math.min(times[firstNz] - 0.05, fdVal - 0.08));
+        times.splice(firstNz, 0, anchorT);
+        rawW.splice(firstNz, 0, 0);
+        smF.splice(firstNz, 0, 0);
+      }
+    }
+  }
   const maxT = Math.max(1, times[times.length - 1], shot.valve_time_s || 0);
   const maxW = Math.max(10, shot.final_weight_g || 0, ...rawW) * 1.12;
   const maxF = Math.max(2.5, ...smF) * 1.18;

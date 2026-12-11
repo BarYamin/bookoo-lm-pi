@@ -454,27 +454,55 @@ def _derive_flow_series(
 
 
 def _build_smooth_svg_path(pts: list[tuple[float, float]], min_y: float, max_y: float) -> str:
-    """Builds a clamped Catmull-Rom cubic Bezier SVG path string."""
-    if not pts:
+    """Builds a Fritsch-Carlson monotone cubic Hermite SVG path (zero corner overshoot)."""
+    n = len(pts)
+    if n == 0:
         return ""
-    if len(pts) == 1:
+    if n == 1:
         return f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"
 
     def _clamp(y: float) -> float:
         return max(min_y, min(max_y, y))
 
-    parts = [f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"]
-    n = len(pts)
+    dx: list[float] = []
+    m: list[float] = []
     for i in range(n - 1):
-        p0 = pts[max(0, i - 1)]
-        p1 = pts[i]
-        p2 = pts[i + 1]
-        p3 = pts[min(n - 1, i + 2)]
-        c1x = p1[0] + (p2[0] - p0[0]) / 6.0
-        c1y = _clamp(p1[1] + (p2[1] - p0[1]) / 6.0)
-        c2x = p2[0] - (p3[0] - p1[0]) / 6.0
-        c2y = _clamp(p2[1] - (p3[1] - p1[1]) / 6.0)
-        parts.append(f"C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} {p2[0]:.1f},{p2[1]:.1f}")
+        h = max(1e-4, pts[i + 1][0] - pts[i][0])
+        dx.append(h)
+        m.append((pts[i + 1][1] - pts[i][1]) / h)
+
+    tangents = [0.0] * n
+    tangents[0] = m[0]
+    tangents[n - 1] = m[n - 2]
+    for i in range(1, n - 1):
+        if m[i - 1] * m[i] <= 0.0:
+            tangents[i] = 0.0
+        else:
+            w1 = dx[i - 1] + 2.0 * dx[i]
+            w2 = 2.0 * dx[i - 1] + dx[i]
+            tangents[i] = (w1 + w2) / (w1 / m[i - 1] + w2 / m[i])
+
+    for i in range(n - 1):
+        if abs(m[i]) < 1e-6:
+            tangents[i] = 0.0
+            tangents[i + 1] = 0.0
+        else:
+            a = tangents[i] / m[i]
+            b = tangents[i + 1] / m[i]
+            s = a * a + b * b
+            if s > 9.0:
+                t = 3.0 / math.sqrt(s)
+                tangents[i] = t * a * m[i]
+                tangents[i + 1] = t * b * m[i]
+
+    parts = [f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"]
+    for i in range(n - 1):
+        h = dx[i] / 3.0
+        c1x = pts[i][0] + h
+        c1y = _clamp(pts[i][1] + tangents[i] * h)
+        c2x = pts[i + 1][0] - h
+        c2y = _clamp(pts[i + 1][1] - tangents[i + 1] * h)
+        parts.append(f"C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} {pts[i + 1][0]:.1f},{pts[i + 1][1]:.1f}")
     return " ".join(parts)
 
 
@@ -519,6 +547,18 @@ def render_shot_svg(shot: Optional[dict[str, Any]]) -> str:
     raw_w = [max(0.0, float(p[1])) for p in curve]
     raw_f = [max(0.0, float(p[2])) for p in curve]
     sm_f = _derive_flow_series(times, raw_w, raw_f, first_drop, valve_s)
+
+    # Anchor zero baseline right up to 1st drop so curves lift off cleanly at the 1st marker
+    if first_drop is not None:
+        fd_val = float(first_drop)
+        first_nz = next((i for i, w in enumerate(raw_w) if w > 0.05), None)
+        if first_nz is not None and first_nz > 0 and raw_w[first_nz - 1] <= 0.05:
+            prev_t = times[first_nz - 1]
+            if (fd_val - prev_t) > 0.15 and fd_val <= times[first_nz] + 0.05:
+                anchor_t = max(prev_t + 0.05, min(times[first_nz] - 0.05, fd_val - 0.08))
+                times.insert(first_nz, anchor_t)
+                raw_w.insert(first_nz, 0.0)
+                sm_f.insert(first_nz, 0.0)
 
     max_t = max(1.0, times[-1], valve_s)
     max_w = max(10.0, final_g, max(raw_w)) * 1.12
