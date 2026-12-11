@@ -20,6 +20,7 @@ from .const import (
     EVENTS_PATH,
     FALLBACK_POLL_SECONDS,
     HTTP_TIMEOUT_SECONDS,
+    SHOTS_PATH,
     SSE_RECONNECT_MAX_SECONDS,
     SSE_RECONNECT_MIN_SECONDS,
     SSE_RETRY_AFTER_404_SECONDS,
@@ -45,6 +46,8 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._session = async_get_clientsession(hass)
         self._sse_task: asyncio.Task[None] | None = None
         self._stopping = False
+        self._curve_shot_id: str | None = None
+        self.last_shot_curve: list[list[float]] = []
         super().__init__(
             hass,
             _LOGGER,
@@ -67,7 +70,34 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if not isinstance(data, dict) or "bookoo" not in data or "mini" not in data:
             raise UpdateFailed("Unexpected payload from BOOKOO LM Bridge /api/status")
+        await self._async_attach_shot_curve(data)
         return data
+
+    async def _async_attach_shot_curve(self, data: dict[str, Any]) -> None:
+        """Fetches & caches the latest shot's [t, g, flow] curve only when last_shot.id changes."""
+        shot = data.get("last_shot")
+        if not isinstance(shot, dict) or not shot.get("id"):
+            self._curve_shot_id = None
+            self.last_shot_curve = []
+            return
+        sid = str(shot["id"])
+        if sid != self._curve_shot_id:
+            url = f"{self.base_url}{SHOTS_PATH}"
+            timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+            try:
+                async with self._session.get(url, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json()
+                        shots = payload.get("shots") if isinstance(payload, dict) else None
+                        if isinstance(shots, list) and shots and isinstance(shots[0], dict):
+                            curve = shots[0].get("curve")
+                            if isinstance(curve, list):
+                                self.last_shot_curve = curve
+                                self._curve_shot_id = sid
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
+                pass
+        if self.last_shot_curve and self._curve_shot_id == sid:
+            shot["curve"] = self.last_shot_curve
 
     async def async_post(
         self,
@@ -188,6 +218,7 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             return
                         payload = parse_sse_data_line(raw_line)
                         if payload is not None:
+                            await self._async_attach_shot_curve(payload)
                             self.async_set_updated_data(payload)
 
                     if not self._stopping:

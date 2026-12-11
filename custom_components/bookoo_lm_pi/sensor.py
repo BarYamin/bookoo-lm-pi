@@ -74,6 +74,7 @@ def _last_shot_yield_attrs(data: dict[str, Any]) -> dict[str, Any] | None:
         "brew_mode": shot.get("brew_mode"),
         "target_dose_g": shot.get("target_dose_g"),
         "yield_error_g": shot.get("yield_error_g"),
+        "curve": shot.get("curve") or [],
     }
 
 

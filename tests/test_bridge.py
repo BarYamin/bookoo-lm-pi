@@ -2143,6 +2143,13 @@ def test_portal_html_inline_javascript_has_valid_syntax() -> None:
     proc = subprocess.run([node, "--check"], input=match.group(1), text=True, capture_output=True)
     assert proc.returncode == 0, f"PORTAL_HTML JS syntax error:\n{proc.stderr}"
 
+    from pathlib import Path
+
+    card_js = Path(__file__).resolve().parent.parent / "custom_components" / "bookoo_lm_pi" / "www" / "bookoo-shot-card.js"
+    assert card_js.exists()
+    proc_card = subprocess.run([node, "--check", str(card_js)], text=True, capture_output=True)
+    assert proc_card.returncode == 0, f"bookoo-shot-card.js syntax error:\n{proc_card.stderr}"
+
 
 @pytest.mark.asyncio
 async def test_bookoo_manual_pairing_no_autobind_and_dropdown_ui(tmp_path) -> None:

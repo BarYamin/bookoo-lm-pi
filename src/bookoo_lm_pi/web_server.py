@@ -205,7 +205,23 @@ PORTAL_HTML = """<!doctype html>
   .shot-stat strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.98rem; }
   .shot-curve {
     width: 100%; height: auto; display: block; background: #0d1117;
-    border: 1px solid #242a32; border-radius: 10px; margin-bottom: 8px;
+    border: 1px solid #242a32; border-radius: 10px; margin-bottom: 6px;
+    cursor: crosshair; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .chart-bar {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    margin-bottom: 6px; flex-wrap: wrap;
+  }
+  .chart-tools { display: flex; gap: 4px; align-items: center; }
+  .chart-btn {
+    flex: 0 0 auto; min-width: 28px; padding: 3px 8px; font-size: 0.72rem;
+    border-radius: 6px; background: #161c24; border: 1px solid #2b3440; color: #cfd8dc;
+  }
+  .chart-btn:hover { background: #222b37; }
+  .chart-btn:disabled { opacity: 0.4; }
+  .chart-readout {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.76rem; color: #cfd8dc; min-height: 1.1em;
   }
   .shot-hist { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; max-height: 170px; overflow-y: auto; }
   .shot-row {
@@ -256,7 +272,15 @@ PORTAL_HTML = """<!doctype html>
         <div class="shot-stat"><span class="m-lbl">AVG / PEAK FLOW</span><strong id="shotFlow">--</strong></div>
         <div class="shot-stat"><span class="m-lbl">VALVE TIME / RECORDED</span><strong id="shotValve">--</strong></div>
       </div>
-      <svg class="shot-curve" id="shotCurve" viewBox="0 0 480 160"></svg>
+      <div class="chart-bar">
+        <div class="chart-readout" id="shotReadout">Hover or drag to inspect · scroll/pinch to zoom</div>
+        <div class="chart-tools">
+          <button class="chart-btn" id="zoomOutBtn" onclick="zoomShotChart(1.5)" title="Zoom out">−</button>
+          <button class="chart-btn" id="zoomInBtn" onclick="zoomShotChart(0.65)" title="Zoom in">+</button>
+          <button class="chart-btn" id="zoomResetBtn" onclick="resetShotZoom()" disabled>Reset</button>
+        </div>
+      </div>
+      <svg class="shot-curve" id="shotCurve" viewBox="0 0 480 175"></svg>
       <div class="sub" style="display:flex;justify-content:space-between;margin-bottom:6px">
         <span><span style="color:#ffd54f">■</span> Weight (g) · <span style="color:#4fc3f7">■</span> Flow (g/s)</span>
         <span id="shotLegend"></span>
@@ -759,29 +783,36 @@ function buildSmoothPath(pts, minY, maxY) {
   return d;
 }
 
-function renderShotCurve(shot) {
+let activeChart = null;
+let chartEventsBound = false;
+
+function drawShotChart() {
+  const st = activeChart;
   const svg = document.getElementById('shotCurve');
-  const curve = (shot && shot.curve) || [];
-  if (!curve.length) {
-    svg.innerHTML = '<text x="240" y="84" fill="#607d8b" font-size="12" text-anchor="middle">No curve points captured</text>';
+  const readout = document.getElementById('shotReadout');
+  const resetBtn = document.getElementById('zoomResetBtn');
+  if (!st || !st.times.length) {
+    svg.innerHTML = '<text x="240" y="92" fill="#607d8b" font-size="12" text-anchor="middle">No curve points captured</text>';
     document.getElementById('shotLegend').textContent = '';
+    if (readout) readout.textContent = '';
+    if (resetBtn) resetBtn.disabled = true;
     return;
   }
-  const W = 480, H = 160, padL = 12, padR = 12, padT = 18, padB = 20;
+  const { shot, times, rawW, smF, maxT, maxW, maxF, tMin, tMax, hoverIdx } = st;
+  const W = 480, H = 175, padL = 12, padR = 12, padT = 22, padB = 22;
+  const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const baseY = H - padB;
-  const maxT = Math.max(1, curve[curve.length - 1][0], shot.valve_time_s || 0);
-  const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
-  const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
-  const smF = smoothSeries(rawF, 2);
-  const maxW = Math.max(10, shot.final_weight_g || 0, ...rawW) * 1.12;
-  const maxF = Math.max(2.5, ...smF) * 1.18;
-  const xOf = t => padL + (t / maxT) * (W - padL - padR);
+  const span = Math.max(1.0, tMax - tMin);
+  const zoomed = (tMin > 0.05 || tMax < maxT - 0.05);
+  if (resetBtn) resetBtn.disabled = !zoomed;
+
+  const xOf = t => padL + ((t - tMin) / span) * plotW;
   const yW = g => baseY - (g / maxW) * plotH;
   const yF = f => baseY - (f / maxF) * plotH;
 
-  const wPts = curve.map((p, i) => [xOf(p[0]), yW(rawW[i])]);
-  const fPts = curve.map((p, i) => [xOf(p[0]), yF(smF[i])]);
+  const wPts = times.map((t, i) => [xOf(t), yW(rawW[i])]);
+  const fPts = times.map((t, i) => [xOf(t), yF(smF[i])]);
   const wLine = buildSmoothPath(wPts, padT, baseY);
   const fLine = buildSmoothPath(fPts, padT, baseY);
   const wArea = `${wLine} L${wPts[wPts.length - 1][0].toFixed(1)},${baseY} L${wPts[0][0].toFixed(1)},${baseY} Z`;
@@ -794,43 +825,263 @@ function renderShotCurve(shot) {
   });
 
   let markers = '';
-  if (shot.first_drop_s !== null && shot.first_drop_s !== undefined) {
+  if (shot.first_drop_s !== null && shot.first_drop_s !== undefined && shot.first_drop_s >= tMin && shot.first_drop_s <= tMax) {
     const x1 = xOf(shot.first_drop_s);
-    const x1s = x1.toFixed(1);
     const lx = Math.min(W - padR - 22, Math.max(padL + 16, x1)).toFixed(1);
-    markers += `<line x1="${x1s}" y1="${padT}" x2="${x1s}" y2="${baseY}" stroke="#66bb6a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
-    markers += `<text x="${lx}" y="${padT - 5}" fill="#81c784" font-size="9.5" font-family="sans-serif" text-anchor="middle">1st</text>`;
+    markers += `<line x1="${x1.toFixed(1)}" y1="${padT}" x2="${x1.toFixed(1)}" y2="${baseY}" stroke="#66bb6a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
+    markers += `<text x="${lx}" y="${padT - 6}" fill="#81c784" font-size="9.5" font-family="sans-serif" text-anchor="middle">1st</text>`;
   }
-  if (shot.valve_time_s) {
+  if (shot.valve_time_s && shot.valve_time_s >= tMin && shot.valve_time_s <= tMax) {
     const xv = xOf(shot.valve_time_s);
-    const xvs = xv.toFixed(1);
     const lx = Math.min(W - padR - 18, Math.max(padL + 18, xv)).toFixed(1);
-    markers += `<line x1="${xvs}" y1="${padT}" x2="${xvs}" y2="${baseY}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
-    markers += `<text x="${lx}" y="${padT - 5}" fill="#ef9a9a" font-size="9.5" font-family="sans-serif" text-anchor="middle">Cut</text>`;
+    markers += `<line x1="${xv.toFixed(1)}" y1="${padT}" x2="${xv.toFixed(1)}" y2="${baseY}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
+    markers += `<text x="${lx}" y="${padT - 6}" fill="#ef9a9a" font-size="9.5" font-family="sans-serif" text-anchor="middle">Cut</text>`;
   }
 
   let ticks = '';
-  const stepS = maxT <= 25 ? 5 : 10;
-  for (let s = 0; s <= maxT; s += stepS) {
-    const tx = xOf(s).toFixed(1);
-    const anchor = s === 0 ? 'start' : (s + stepS > maxT ? 'end' : 'middle');
-    ticks += `<text x="${tx}" y="${H - 5}" fill="#607d8b" font-size="9.5" font-family="ui-monospace,monospace" text-anchor="${anchor}">${s}s</text>`;
+  const stepS = span <= 6 ? 1 : (span <= 14 ? 2 : (span <= 28 ? 5 : 10));
+  const firstTick = Math.ceil(tMin / stepS) * stepS;
+  for (let s = firstTick; s <= tMax + 0.01; s += stepS) {
+    const tx = xOf(s);
+    if (tx < padL - 2 || tx > W - padR + 2) continue;
+    const anchor = tx < padL + 16 ? 'start' : (tx > W - padR - 16 ? 'end' : 'middle');
+    ticks += `<text x="${tx.toFixed(1)}" y="${H - 5}" fill="#607d8b" font-size="9.5" font-family="ui-monospace,monospace" text-anchor="${anchor}">${Number(s.toFixed(1))}s</text>`;
+  }
+
+  let cursor = '';
+  if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < times.length) {
+    const ht = times[hoverIdx];
+    const hw = rawW[hoverIdx];
+    const hf = smF[hoverIdx];
+    const cx = xOf(ht);
+    if (cx >= padL && cx <= W - padR) {
+      const cyW = yW(hw);
+      const cyF = yF(hf);
+      cursor =
+        `<line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${baseY}" stroke="#cfd8dc" stroke-dasharray="2,2" stroke-width="1" opacity="0.75"/>` +
+        `<circle cx="${cx.toFixed(1)}" cy="${cyF.toFixed(1)}" r="4" fill="#4fc3f7" stroke="#0d1117" stroke-width="1.5"/>` +
+        `<circle cx="${cx.toFixed(1)}" cy="${cyW.toFixed(1)}" r="4.3" fill="#ffd54f" stroke="#0d1117" stroke-width="1.5"/>`;
+      if (readout) {
+        readout.innerHTML = `<span style="color:#fff">${ht.toFixed(1)}s</span> · <span style="color:#ffd54f">${hw.toFixed(1)} g</span> · <span style="color:#4fc3f7">${hf.toFixed(2)} g/s</span>`;
+      }
+    }
+  } else if (readout) {
+    readout.textContent = zoomed
+      ? `Zoomed ${tMin.toFixed(1)}–${tMax.toFixed(1)}s · drag to pan · dbl-click to reset`
+      : 'Hover or drag to inspect · scroll/pinch to zoom';
   }
 
   svg.innerHTML =
     `<defs>` +
+      `<clipPath id="plotClip"><rect x="${padL}" y="${padT - 2}" width="${plotW}" height="${plotH + 4}"/></clipPath>` +
       `<linearGradient id="gWeight" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffd54f" stop-opacity="0.22"/><stop offset="100%" stop-color="#ffd54f" stop-opacity="0.01"/></linearGradient>` +
       `<linearGradient id="gFlow" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#4fc3f7" stop-opacity="0.22"/><stop offset="100%" stop-color="#4fc3f7" stop-opacity="0.01"/></linearGradient>` +
     `</defs>` +
     grid +
     `<line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="#2b3440" stroke-width="1"/>` +
     markers +
-    `<path fill="url(#gFlow)" d="${fArea}"/>` +
-    `<path fill="url(#gWeight)" d="${wArea}"/>` +
-    `<path fill="none" stroke="#4fc3f7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" d="${fLine}"/>` +
-    `<path fill="none" stroke="#ffd54f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="${wLine}"/>` +
+    `<g clip-path="url(#plotClip)">` +
+      `<path fill="url(#gFlow)" d="${fArea}"/>` +
+      `<path fill="url(#gWeight)" d="${wArea}"/>` +
+      `<path fill="none" stroke="#4fc3f7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" d="${fLine}"/>` +
+      `<path fill="none" stroke="#ffd54f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="${wLine}"/>` +
+    `</g>` +
+    cursor +
     ticks;
-  document.getElementById('shotLegend').textContent = `0–${maxT.toFixed(0)}s · max ${maxW.toFixed(0)}g / ${maxF.toFixed(1)} g/s`;
+  document.getElementById('shotLegend').textContent = `${tMin.toFixed(0)}–${tMax.toFixed(0)}s · max ${maxW.toFixed(0)}g / ${maxF.toFixed(1)} g/s`;
+}
+
+function zoomShotChart(factor, anchorFrac = 0.5) {
+  if (!activeChart) return;
+  const st = activeChart;
+  const curSpan = st.tMax - st.tMin;
+  const anchorT = st.tMin + curSpan * Math.max(0, Math.min(1, anchorFrac));
+  const minSpan = Math.min(st.maxT, 3.0);
+  const newSpan = Math.max(minSpan, Math.min(st.maxT, curSpan * factor));
+  let nMin = anchorT - newSpan * anchorFrac;
+  let nMax = nMin + newSpan;
+  if (nMin < 0) { nMin = 0; nMax = newSpan; }
+  if (nMax > st.maxT) { nMax = st.maxT; nMin = Math.max(0, st.maxT - newSpan); }
+  st.tMin = nMin;
+  st.tMax = nMax;
+  drawShotChart();
+}
+
+function resetShotZoom() {
+  if (!activeChart) return;
+  activeChart.tMin = 0;
+  activeChart.tMax = activeChart.maxT;
+  activeChart.hoverIdx = null;
+  drawShotChart();
+}
+
+function bindShotChartEvents() {
+  if (chartEventsBound) return;
+  chartEventsBound = true;
+  const svg = document.getElementById('shotCurve');
+  if (!svg) return;
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartMin = 0;
+  let dragStartMax = 0;
+  let pinchStartDist = 0;
+  let pinchStartSpan = 0;
+  let pinchMidFrac = 0.5;
+
+  const clientXToFrac = cx => {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return 0.5;
+    const padFrac = 12 / 480;
+    const raw = (cx - rect.left) / rect.width;
+    return Math.max(0, Math.min(1, (raw - padFrac) / (1 - 2 * padFrac)));
+  };
+
+  const inspectAtClientX = cx => {
+    if (!activeChart || !activeChart.times.length) return;
+    const st = activeChart;
+    const frac = clientXToFrac(cx);
+    const targetT = st.tMin + frac * (st.tMax - st.tMin);
+    let best = 0, bestDiff = Infinity;
+    for (let i = 0; i < st.times.length; i++) {
+      const diff = Math.abs(st.times[i] - targetT);
+      if (diff < bestDiff) { bestDiff = diff; best = i; }
+    }
+    if (st.hoverIdx !== best) {
+      st.hoverIdx = best;
+      drawShotChart();
+    }
+  };
+
+  svg.addEventListener('wheel', e => {
+    if (!activeChart) return;
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 1.25 : 0.8;
+    zoomShotChart(factor, clientXToFrac(e.clientX));
+  }, { passive: false });
+
+  svg.addEventListener('pointerdown', e => {
+    if (!activeChart || !e.isPrimary) return;
+    const st = activeChart;
+    const zoomed = (st.tMin > 0.05 || st.tMax < st.maxT - 0.05);
+    if (zoomed && e.pointerType === 'mouse') {
+      dragging = true;
+      dragStartX = e.clientX;
+      dragStartMin = st.tMin;
+      dragStartMax = st.tMax;
+      try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+    } else {
+      inspectAtClientX(e.clientX);
+    }
+  });
+
+  svg.addEventListener('pointermove', e => {
+    if (!activeChart) return;
+    if (dragging) {
+      const rect = svg.getBoundingClientRect();
+      const span = dragStartMax - dragStartMin;
+      const dt = -((e.clientX - dragStartX) / Math.max(1, rect.width)) * span;
+      let nMin = dragStartMin + dt;
+      let nMax = dragStartMax + dt;
+      if (nMin < 0) { nMin = 0; nMax = span; }
+      if (nMax > activeChart.maxT) { nMax = activeChart.maxT; nMin = Math.max(0, activeChart.maxT - span); }
+      activeChart.tMin = nMin;
+      activeChart.tMax = nMax;
+      drawShotChart();
+      return;
+    }
+    inspectAtClientX(e.clientX);
+  });
+
+  svg.addEventListener('pointerup', () => { dragging = false; });
+  svg.addEventListener('pointerleave', () => {
+    dragging = false;
+    if (activeChart && activeChart.hoverIdx !== null) {
+      activeChart.hoverIdx = null;
+      drawShotChart();
+    }
+  });
+  svg.addEventListener('dblclick', () => resetShotZoom());
+
+  svg.addEventListener('touchstart', e => {
+    if (!activeChart) return;
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      pinchStartDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      pinchStartSpan = activeChart.tMax - activeChart.tMin;
+      pinchMidFrac = clientXToFrac((e.touches[0].clientX + e.touches[1].clientX) / 2);
+    } else if (e.touches.length === 1) {
+      const st = activeChart;
+      const zoomed = (st.tMin > 0.05 || st.tMax < st.maxT - 0.05);
+      if (zoomed) {
+        dragging = true;
+        dragStartX = e.touches[0].clientX;
+        dragStartMin = st.tMin;
+        dragStartMax = st.tMax;
+      }
+      inspectAtClientX(e.touches[0].clientX);
+    }
+  }, { passive: false });
+
+  svg.addEventListener('touchmove', e => {
+    if (!activeChart) return;
+    if (e.touches.length === 2 && pinchStartDist > 10) {
+      e.preventDefault();
+      const dist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY
+      );
+      const scale = pinchStartDist / Math.max(10, dist);
+      const st = activeChart;
+      const minSpan = Math.min(st.maxT, 3.0);
+      const newSpan = Math.max(minSpan, Math.min(st.maxT, pinchStartSpan * scale));
+      const anchorT = st.tMin + (st.tMax - st.tMin) * pinchMidFrac;
+      let nMin = anchorT - newSpan * pinchMidFrac;
+      let nMax = nMin + newSpan;
+      if (nMin < 0) { nMin = 0; nMax = newSpan; }
+      if (nMax > st.maxT) { nMax = st.maxT; nMin = Math.max(0, st.maxT - newSpan); }
+      st.tMin = nMin;
+      st.tMax = nMax;
+      drawShotChart();
+    } else if (e.touches.length === 1) {
+      e.preventDefault();
+      if (dragging) {
+        const rect = svg.getBoundingClientRect();
+        const span = dragStartMax - dragStartMin;
+        const dt = -((e.touches[0].clientX - dragStartX) / Math.max(1, rect.width)) * span;
+        let nMin = dragStartMin + dt;
+        let nMax = dragStartMax + dt;
+        if (nMin < 0) { nMin = 0; nMax = span; }
+        if (nMax > activeChart.maxT) { nMax = activeChart.maxT; nMin = Math.max(0, activeChart.maxT - span); }
+        activeChart.tMin = nMin;
+        activeChart.tMax = nMax;
+      }
+      inspectAtClientX(e.touches[0].clientX);
+    }
+  }, { passive: false });
+
+  svg.addEventListener('touchend', () => { dragging = false; pinchStartDist = 0; });
+}
+
+function renderShotCurve(shot) {
+  bindShotChartEvents();
+  const curve = (shot && shot.curve) || [];
+  if (!curve.length) {
+    activeChart = null;
+    drawShotChart();
+    return;
+  }
+  const times = curve.map(p => Math.max(0, Number(p[0]) || 0));
+  const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
+  const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
+  const smF = smoothSeries(rawF, 2);
+  const maxT = Math.max(1, times[times.length - 1], shot.valve_time_s || 0);
+  const maxW = Math.max(10, shot.final_weight_g || 0, ...rawW) * 1.12;
+  const maxF = Math.max(2.5, ...smF) * 1.18;
+  activeChart = { shot, times, rawW, smF, maxT, maxW, maxF, tMin: 0, tMax: maxT, hoverIdx: null };
+  drawShotChart();
 }
 
 function renderSelectedShot() {
