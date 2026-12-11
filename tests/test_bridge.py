@@ -2181,3 +2181,59 @@ async def test_bookoo_manual_pairing_no_autobind_and_dropdown_ui(tmp_path) -> No
     assert "No scale paired — click Scan BOOKOO to choose one" in PORTAL_HTML
     assert "function buildSmoothPath(" in PORTAL_HTML
     assert "function smoothSeries(" in PORTAL_HTML
+
+
+def test_shot_tracker_10hz_physical_flow_regression_and_legacy_fallback(tmp_path) -> None:
+    from bookoo_lm_pi.shot_tracker import ShotTracker, _derive_flow_series, render_shot_svg
+
+    now = [0.0]
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0])
+    tracker.on_valve_open(first_drop_threshold_g=0.3)
+
+    # 3.0s pre-infusion at 0.0g (10 Hz)
+    for step in range(30):
+        now[0] = step * 0.1
+        tracker.on_sample(0.0, 0.0)
+
+    # 18.0s steady 1.8 g/s extraction with 0.1 g scale quantization & noisy raw BOOKOO flow
+    for step in range(30, 211):
+        now[0] = step * 0.1
+        t_ext = now[0] - 3.0
+        quantized_g = round(t_ext * 1.8, 1)
+        noisy_raw_flow = 0.08 if (step % 2 == 0) else 3.6
+        tracker.on_sample(quantized_g, noisy_raw_flow)
+
+    tracker.on_valve_close()
+    # 4.2s settling drip tail (+1.0 g tapering off)
+    base_g = round(18.0 * 1.8, 1)
+    for step in range(1, 43):
+        now[0] = 21.0 + step * 0.1
+        drip = round(1.0 * (1.0 - (0.5 ** (step * 0.1 / 0.5))), 1)
+        rec = tracker.on_sample(base_g + drip, 0.1)
+        if rec is not None:
+            break
+
+    shot = tracker.last_shot
+    assert shot is not None
+    assert shot.flow_source == "10hz_reg"
+    assert shot.channeling_detected is False
+    assert shot.peak_flow_gps < 2.2  # 3.6 g/s raw BOOKOO spikes must not pollute physical peak
+
+    # Mid-shot 10 Hz regression flow stays tightly centered on true 1.8 g/s despite 0.1 g quantization
+    mid_flows = [pt[2] for pt in shot.curve if 5.0 <= pt[0] <= 19.0]
+    assert len(mid_flows) >= 20
+    assert all(1.65 <= f <= 1.95 for f in mid_flows), f"unexpected mid-shot flows: {mid_flows}"
+
+    # Direct pass-through when flow_source == "10hz_reg" (no extra smoothing)
+    times = [pt[0] for pt in shot.curve]
+    raw_w = [pt[1] for pt in shot.curve]
+    raw_f = [pt[2] for pt in shot.curve]
+    assert _derive_flow_series(times, raw_w, raw_f, shot.first_drop_s, shot.valve_time_s, "10hz_reg") == raw_f
+
+    # Legacy fallback (flow_source=None) still recovers ~1.8 g/s via ±1.0s OLS without extra smoothing
+    legacy_f = _derive_flow_series(times, raw_w, [0.0] * len(times), shot.first_drop_s, shot.valve_time_s, None)
+    legacy_mid = [f for t, f in zip(times, legacy_f) if 5.0 <= t <= 19.0]
+    assert all(1.65 <= f <= 1.95 for f in legacy_mid)
+
+    svg = render_shot_svg(shot.to_dict())
+    assert "<svg" in svg and "1st" in svg and "Cut" in svg

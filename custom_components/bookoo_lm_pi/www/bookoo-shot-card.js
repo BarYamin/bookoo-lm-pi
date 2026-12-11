@@ -1,7 +1,8 @@
 /* Interactive BOOKOO LM Bridge Shot Extraction Curve Card for Home Assistant */
 
-function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS) {
+function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS, flowSource) {
   const n = times.length;
+  if (flowSource === '10hz_reg') return rawF.map(f => Math.max(0, Number(f) || 0));
   if (n < 2) return rawF.slice();
   const out = new Array(n).fill(0);
   const fd = (firstDropS !== null && firstDropS !== undefined) ? Number(firstDropS) : null;
@@ -14,13 +15,13 @@ function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS) {
       continue;
     }
     const postCut = (vc > 0 && t > vc + 0.05);
-    const halfWin = postCut ? 0.9 : 1.6;
+    const halfWin = postCut ? 0.75 : 1.0;
     const pts = [];
     for (let j = 0; j < n; j++) {
       const tj = times[j];
       if (Math.abs(tj - t) > halfWin) continue;
       if (!postCut && vc > 0 && tj > vc + 0.05) continue;
-      if (!postCut && fd !== null && tj < fd - 0.6) continue;
+      if (!postCut && fd !== null && tj < fd - 0.5) continue;
       if (postCut && tj < vc - 0.1) continue;
       pts.push([tj, rawW[j]]);
     }
@@ -40,14 +41,7 @@ function deriveFlowSeries(times, rawW, rawF, firstDropS, valveTimeS) {
       out[i] = Math.max(0, rawF[i] || 0);
     }
   }
-
-  const sm = out.slice();
-  for (let i = 1; i < n - 1; i++) {
-    if (rawW[i] <= 0.05 && (fd === null || times[i] < fd)) continue;
-    if (vc > 0 && (times[i] > vc + 0.05 || times[i + 1] > vc + 0.05)) continue;
-    sm[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1];
-  }
-  return sm;
+  return out;
 }
 
 function buildSmoothPath(pts, minY, maxY) {
@@ -408,7 +402,7 @@ class BookooShotCard extends HTMLElement {
     const stateObj = this._hass.states[this._config.entity];
     const attrs = (stateObj && stateObj.attributes) || {};
     const curve = Array.isArray(attrs.curve) ? attrs.curve : [];
-    const key = `${stateObj ? stateObj.state : 'none'}|${attrs.started_at || ''}|${curve.length}`;
+    const key = `${stateObj ? stateObj.state : 'none'}|${attrs.started_at || ''}|${attrs.flow_source || ''}|${curve.length}`;
     if (key === this._lastKey) return;
     this._lastKey = key;
 
@@ -454,7 +448,7 @@ class BookooShotCard extends HTMLElement {
     const rawW = curve.map(p => Math.max(0, Number(p[1]) || 0));
     const rawF = curve.map(p => Math.max(0, Number(p[2]) || 0));
     const valveS = Number(attrs.valve_time_s) || 0;
-    const smF = deriveFlowSeries(times, rawW, rawF, fdS, valveS);
+    const smF = deriveFlowSeries(times, rawW, rawF, fdS, valveS, attrs.flow_source);
     if (fdS != null) {
       const firstNz = rawW.findIndex(w => w > 0.05);
       if (firstNz > 0 && rawW[firstNz - 1] <= 0.05) {

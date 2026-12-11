@@ -70,6 +70,7 @@ class ShotRecord:
     brew_mode: str = "bbw"
     target_dose_g: Optional[float] = None
     yield_error_g: Optional[float] = None
+    flow_source: Optional[str] = None
     curve: list[list[float]] = field(default_factory=list)
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -92,6 +93,7 @@ class ShotRecord:
             "brew_mode": self.brew_mode,
             "target_dose_g": self.target_dose_g,
             "yield_error_g": self.yield_error_g,
+            "flow_source": self.flow_source,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -132,6 +134,7 @@ class ShotRecord:
                 brew_mode=mode,
                 target_dose_g=round(float(target_dose), 1) if target_dose is not None else None,
                 yield_error_g=round(float(yield_err), 2) if yield_err is not None else None,
+                flow_source=str(raw["flow_source"]) if raw.get("flow_source") else None,
                 curve=curve[:MAX_CURVE_POINTS],
             )
         except Exception:
@@ -396,15 +399,68 @@ def classify_shot(
     )
 
 
+def _compute_highres_flow(
+    curve_points: list[list[float]],
+    weight_series: list[tuple[float, float]],
+    first_drop_s: Optional[float],
+    valve_time_s: float,
+) -> list[float]:
+    """Computes physical flow (g/s) via centered ±0.5s OLS regression on the full 10 Hz weight stream."""
+    if not curve_points:
+        return []
+    fd = float(first_drop_s) if first_drop_s is not None else None
+    vc = float(valve_time_s or 0.0)
+    out: list[float] = []
+
+    def _window_pts(t: float, half_win: float, post_cut: bool) -> list[tuple[float, float]]:
+        pts: list[tuple[float, float]] = []
+        for tj, wj in weight_series:
+            if abs(tj - t) > half_win:
+                continue
+            if not post_cut and vc > 0.0 and tj > (vc + 0.05):
+                continue
+            if not post_cut and fd is not None and tj < (fd - 0.15):
+                continue
+            if post_cut and tj < (vc - 0.05):
+                continue
+            pts.append((tj, wj))
+        return pts
+
+    for pt in curve_points:
+        t = float(pt[0])
+        w = float(pt[1])
+        fallback = max(0.0, float(pt[2])) if len(pt) >= 3 else 0.0
+        if w <= 0.05 and (fd is None or t < fd):
+            out.append(0.0)
+            continue
+        post_cut = vc > 0.0 and t > (vc + 0.05)
+        pts = _window_pts(t, 0.5, post_cut)
+        if len(pts) < 4:
+            pts = _window_pts(t, 1.0, post_cut)
+        if len(pts) >= 2:
+            mt = sum(p[0] for p in pts) / len(pts)
+            mw = sum(p[1] for p in pts) / len(pts)
+            den = sum((p[0] - mt) ** 2 for p in pts)
+            if den > 1e-6:
+                num = sum((p[0] - mt) * (p[1] - mw) for p in pts)
+                out.append(max(0.0, num / den))
+                continue
+        out.append(fallback)
+    return out
+
+
 def _derive_flow_series(
     times: list[float],
     raw_w: list[float],
     raw_f: list[float],
     first_drop_s: Optional[float],
     valve_time_s: float,
+    flow_source: Optional[str] = None,
 ) -> list[float]:
-    """Computes clean flow (g/s) via piecewise local linear regression of W(t), bounded at 1st drop and Cut."""
+    """Returns 10 Hz regression flow directly when available; else ±1.0s OLS fallback (no extra smoothing)."""
     n = len(times)
+    if flow_source == "10hz_reg":
+        return [max(0.0, float(f)) for f in raw_f]
     if n < 2:
         return list(raw_f)
     out = [0.0] * n
@@ -417,7 +473,7 @@ def _derive_flow_series(
             out[i] = 0.0
             continue
         post_cut = vc > 0.0 and t > (vc + 0.05)
-        half_win = 0.9 if post_cut else 1.6
+        half_win = 0.75 if post_cut else 1.0
         pts: list[tuple[float, float]] = []
         for j in range(n):
             tj = times[j]
@@ -425,7 +481,7 @@ def _derive_flow_series(
                 continue
             if not post_cut and vc > 0.0 and tj > (vc + 0.05):
                 continue
-            if not post_cut and fd is not None and tj < (fd - 0.6):
+            if not post_cut and fd is not None and tj < (fd - 0.5):
                 continue
             if post_cut and tj < (vc - 0.1):
                 continue
@@ -441,16 +497,7 @@ def _derive_flow_series(
                 out[i] = max(0.0, raw_f[i]) if i < len(raw_f) else 0.0
         else:
             out[i] = max(0.0, raw_f[i]) if i < len(raw_f) else 0.0
-
-    # Single light smoothing pass strictly inside the active extraction segment
-    sm = list(out)
-    for i in range(1, n - 1):
-        if raw_w[i] <= 0.05 and (fd is None or times[i] < fd):
-            continue
-        if vc > 0.0 and (times[i] > vc + 0.05 or times[i + 1] > vc + 0.05):
-            continue
-        sm[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
-    return sm
+    return out
 
 
 def _build_smooth_svg_path(pts: list[tuple[float, float]], min_y: float, max_y: float) -> str:
@@ -546,7 +593,7 @@ def render_shot_svg(shot: Optional[dict[str, Any]]) -> str:
     times = [max(0.0, float(p[0])) for p in curve]
     raw_w = [max(0.0, float(p[1])) for p in curve]
     raw_f = [max(0.0, float(p[2])) for p in curve]
-    sm_f = _derive_flow_series(times, raw_w, raw_f, first_drop, valve_s)
+    sm_f = _derive_flow_series(times, raw_w, raw_f, first_drop, valve_s, shot.get("flow_source"))
 
     # Anchor zero baseline right up to 1st drop so curves lift off cleanly at the 1st marker
     if first_drop is not None:
@@ -685,6 +732,7 @@ class ShotTracker:
         self._curve_flow_count: int = 0
         self._curve: list[list[float]] = []
         self._flow_series: list[tuple[float, float]] = []
+        self._weight_series: list[tuple[float, float]] = []
 
     @property
     def is_active(self) -> bool:
@@ -805,6 +853,7 @@ class ShotTracker:
         self._curve_flow_count = 0
         self._curve = []
         self._flow_series = []
+        self._weight_series = []
 
     def on_tare(self) -> None:
         """Called when Linea Mini tares the scale at brew start."""
@@ -815,6 +864,7 @@ class ShotTracker:
             self._peak_flow_gps = 0.0
             self._curve = []
             self._flow_series = []
+            self._weight_series = []
             self._last_curve_t = -CURVE_STEP_SEC
             self._curve_flow_sum = 0.0
             self._curve_flow_count = 0
@@ -849,6 +899,8 @@ class ShotTracker:
                     self._peak_flow_gps = clean_flow
                 self._flow_series.append((elapsed, clean_flow))
 
+            if len(self._weight_series) < 1500:
+                self._weight_series.append((elapsed, clamped_g))
             self._append_curve(elapsed, clamped_g, clean_flow)
             return None
 
@@ -860,6 +912,8 @@ class ShotTracker:
         self._last_grams = clamped_g
         if clamped_g > self._max_grams:
             self._max_grams = clamped_g
+        if len(self._weight_series) < 1500:
+            self._weight_series.append((elapsed, clamped_g))
         self._append_curve(elapsed, clamped_g, clean_flow)
 
         if (now - self._valve_closed_mono) >= SETTLE_WINDOW_SEC:
@@ -927,8 +981,26 @@ class ShotTracker:
             extraction_s = valve_s
 
         avg_flow = round(final_g / max(0.1, extraction_s), 2)
-        peak_flow = round(max(self._peak_flow_gps, avg_flow), 2)
-        channeling = detect_channeling(self._flow_series, self._first_drop_s, valve_s)
+        curve = list(self._curve)
+        flow_source: Optional[str] = None
+        if len(self._weight_series) >= 4 and curve:
+            hi_flows = _compute_highres_flow(curve, self._weight_series, self._first_drop_s, valve_s)
+            curve = [[pt[0], pt[1], round(f, 2)] for pt, f in zip(curve, hi_flows)]
+            flow_source = "10hz_reg"
+            active_flows = [
+                (pt[0], pt[2])
+                for pt in curve
+                if (self._first_drop_s is None or pt[0] >= self._first_drop_s - 0.05) and pt[0] <= valve_s + 0.05
+            ]
+            if active_flows:
+                peak_flow = round(max(max(f for _, f in active_flows), avg_flow), 2)
+                channeling = detect_channeling(active_flows, self._first_drop_s, valve_s)
+            else:
+                peak_flow = round(max(self._peak_flow_gps, avg_flow), 2)
+                channeling = detect_channeling(self._flow_series, self._first_drop_s, valve_s)
+        else:
+            peak_flow = round(max(self._peak_flow_gps, avg_flow), 2)
+            channeling = detect_channeling(self._flow_series, self._first_drop_s, valve_s)
         diag = classify_shot(
             final_weight_g=final_g,
             first_drop_s=self._first_drop_s,
@@ -959,7 +1031,8 @@ class ShotTracker:
             brew_mode=self._active_brew_mode,
             target_dose_g=target_g,
             yield_error_g=yield_err,
-            curve=list(self._curve),
+            flow_source=flow_source,
+            curve=curve,
         )
         self._history.insert(0, record)
         if len(self._history) > self._max_history:
