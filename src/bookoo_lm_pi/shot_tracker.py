@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
@@ -392,6 +393,175 @@ def classify_shot(
         label="Balanced",
         hint=f"Steady extraction ({avg_flow_gps:.2f} g/s avg, {peak_flow_gps:.2f} g/s peak).",
         channeling_detected=False,
+    )
+
+
+def _smooth_series(vals: list[float], passes: int = 2) -> list[float]:
+    """Applies a light [0.25, 0.5, 0.25] weighted moving average while keeping endpoints intact."""
+    out = list(vals)
+    n = len(out)
+    if n < 3:
+        return out
+    for _ in range(max(0, passes)):
+        nxt = list(out)
+        for i in range(1, n - 1):
+            nxt[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
+        out = nxt
+    return out
+
+
+def _build_smooth_svg_path(pts: list[tuple[float, float]], min_y: float, max_y: float) -> str:
+    """Builds a clamped Catmull-Rom cubic Bezier SVG path string."""
+    if not pts:
+        return ""
+    if len(pts) == 1:
+        return f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"
+
+    def _clamp(y: float) -> float:
+        return max(min_y, min(max_y, y))
+
+    parts = [f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"]
+    n = len(pts)
+    for i in range(n - 1):
+        p0 = pts[max(0, i - 1)]
+        p1 = pts[i]
+        p2 = pts[i + 1]
+        p3 = pts[min(n - 1, i + 2)]
+        c1x = p1[0] + (p2[0] - p0[0]) / 6.0
+        c1y = _clamp(p1[1] + (p2[1] - p0[1]) / 6.0)
+        c2x = p2[0] - (p3[0] - p1[0]) / 6.0
+        c2y = _clamp(p2[1] - (p3[1] - p1[1]) / 6.0)
+        parts.append(f"C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} {p2[0]:.1f},{p2[1]:.1f}")
+    return " ".join(parts)
+
+
+def render_shot_svg(shot: Optional[dict[str, Any]]) -> str:
+    """Renders a self-contained dark-mode extraction curve SVG for Home Assistant Image entities."""
+    W, H = 480, 210
+    if not shot or not isinstance(shot, dict) or not (shot.get("curve") or []):
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}">'
+            f'<rect width="{W}" height="{H}" rx="12" fill="#141920"/>'
+            f'<rect x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="12" fill="none" stroke="#26303d"/>'
+            f'<text x="240" y="96" fill="#cfd8dc" font-size="14" font-weight="600" font-family="sans-serif" text-anchor="middle">Last Shot Extraction Curve</text>'
+            f'<text x="240" y="120" fill="#78909c" font-size="11.5" font-family="sans-serif" text-anchor="middle">Pull an espresso shot (&gt;= 5 g) to record your first curve</text>'
+            f"</svg>"
+        )
+
+    curve = [pt for pt in (shot.get("curve") or []) if isinstance(pt, list) and len(pt) >= 3]
+    pad_l, pad_r, pad_t, pad_b = 14.0, 14.0, 56.0, 32.0
+    plot_w = W - pad_l - pad_r
+    plot_h = H - pad_t - pad_b
+    base_y = H - pad_b
+
+    valve_s = float(shot.get("valve_time_s") or 0.0)
+    final_g = float(shot.get("final_weight_g") or 0.0)
+    ext_s = float(shot.get("extraction_time_s") or valve_s)
+    first_drop = shot.get("first_drop_s")
+    target_g = shot.get("target_dose_g")
+    yield_err = shot.get("yield_error_g")
+    tag = str(shot.get("dial_in_tag") or "balanced")
+    label = html.escape(str(shot.get("dial_in_label") or "Balanced"))
+
+    badge_colors = {
+        "balanced": ("#142a1b", "#2e7d32", "#a5d6a7"),
+        "fast": ("#2b2412", "#8d6e1f", "#ffd54f"),
+        "slow": ("#132536", "#1e6ea8", "#4fc3f7"),
+        "channeling": ("#2d1618", "#8e2c32", "#ef9a9a"),
+        "choked": ("#2d1618", "#8e2c32", "#ef9a9a"),
+    }
+    b_bg, b_stroke, b_fg = badge_colors.get(tag, ("#24303a", "#3a4a58", "#cfd8dc"))
+
+    times = [max(0.0, float(p[0])) for p in curve]
+    raw_w = [max(0.0, float(p[1])) for p in curve]
+    raw_f = [max(0.0, float(p[2])) for p in curve]
+    sm_f = _smooth_series(raw_f, passes=2)
+
+    max_t = max(1.0, times[-1], valve_s)
+    max_w = max(10.0, final_g, max(raw_w)) * 1.12
+    max_f = max(2.5, max(sm_f)) * 1.18
+
+    def x_of(t: float) -> float:
+        return pad_l + (t / max_t) * plot_w
+
+    def y_w(g: float) -> float:
+        return base_y - (g / max_w) * plot_h
+
+    def y_f(f: float) -> float:
+        return base_y - (f / max_f) * plot_h
+
+    w_pts = [(x_of(t), y_w(w)) for t, w in zip(times, raw_w)]
+    f_pts = [(x_of(t), y_f(f)) for t, f in zip(times, sm_f)]
+    w_line = _build_smooth_svg_path(w_pts, pad_t, base_y)
+    f_line = _build_smooth_svg_path(f_pts, pad_t, base_y)
+    w_area = f"{w_line} L{w_pts[-1][0]:.1f},{base_y:.1f} L{w_pts[0][0]:.1f},{base_y:.1f} Z"
+    f_area = f"{f_line} L{f_pts[-1][0]:.1f},{base_y:.1f} L{f_pts[0][0]:.1f},{base_y:.1f} Z"
+
+    grid = "".join(
+        f'<line x1="{pad_l:.1f}" y1="{base_y - frac * plot_h:.1f}" x2="{W - pad_r:.1f}" y2="{base_y - frac * plot_h:.1f}" stroke="#1c232d" stroke-width="1"/>'
+        for frac in (0.25, 0.5, 0.75)
+    )
+
+    markers = ""
+    if first_drop is not None:
+        x1 = x_of(float(first_drop))
+        lx = min(W - pad_r - 22.0, max(pad_l + 16.0, x1))
+        markers += (
+            f'<line x1="{x1:.1f}" y1="{pad_t:.1f}" x2="{x1:.1f}" y2="{base_y:.1f}" stroke="#66bb6a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>'
+            f'<text x="{lx:.1f}" y="{pad_t - 5:.1f}" fill="#81c784" font-size="9.5" font-family="sans-serif" text-anchor="middle">1st</text>'
+        )
+    if valve_s > 0:
+        xv = x_of(valve_s)
+        lx = min(W - pad_r - 18.0, max(pad_l + 18.0, xv))
+        markers += (
+            f'<line x1="{xv:.1f}" y1="{pad_t:.1f}" x2="{xv:.1f}" y2="{base_y:.1f}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>'
+            f'<text x="{lx:.1f}" y="{pad_t - 5:.1f}" fill="#ef9a9a" font-size="9.5" font-family="sans-serif" text-anchor="middle">Cut</text>'
+        )
+
+    step_s = 5 if max_t <= 25.0 else 10
+    ticks = ""
+    s_val = 0
+    while s_val <= max_t + 0.01:
+        tx = x_of(float(s_val))
+        anchor = "start" if s_val == 0 else ("end" if (s_val + step_s) > max_t else "middle")
+        ticks += f'<text x="{tx:.1f}" y="{base_y + 13:.1f}" fill="#607d8b" font-size="9.5" font-family="monospace" text-anchor="{anchor}">{s_val}s</text>'
+        s_val += step_s
+
+    err_txt = ""
+    if target_g is not None and yield_err is not None:
+        sign = "+" if float(yield_err) >= 0 else ""
+        err_txt = f" ({sign}{float(yield_err):.1f}g)"
+    fd_txt = f" · 1st {float(first_drop):.1f}s" if first_drop is not None else ""
+    hdr_main = html.escape(f"{final_g:.1f}g in {ext_s:.1f}s{err_txt}{fd_txt}")
+    legend_right = html.escape(f"max {max_w:.0f}g / {max_f:.1f} g/s")
+    badge_w = max(72, min(176, len(str(shot.get("dial_in_label") or "Balanced")) * 7 + 22))
+    badge_x = W - pad_r - badge_w
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}">'
+        f"<defs>"
+        f'<linearGradient id="gW" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#ffd54f" stop-opacity="0.22"/><stop offset="100%" stop-color="#ffd54f" stop-opacity="0.01"/></linearGradient>'
+        f'<linearGradient id="gF" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#4fc3f7" stop-opacity="0.22"/><stop offset="100%" stop-color="#4fc3f7" stop-opacity="0.01"/></linearGradient>'
+        f"</defs>"
+        f'<rect width="{W}" height="{H}" rx="12" fill="#141920"/>'
+        f'<rect x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="12" fill="none" stroke="#26303d"/>'
+        f'<text x="{pad_l:.1f}" y="26" fill="#f0f4f8" font-size="13.5" font-weight="700" font-family="sans-serif">{hdr_main}</text>'
+        f'<rect x="{badge_x:.1f}" y="11" width="{badge_w}" height="21" rx="10.5" fill="{b_bg}" stroke="{b_stroke}"/>'
+        f'<text x="{badge_x + badge_w / 2.0:.1f}" y="25" fill="{b_fg}" font-size="10.5" font-weight="700" font-family="sans-serif" text-anchor="middle">{label}</text>'
+        f"{grid}"
+        f'<line x1="{pad_l:.1f}" y1="{base_y:.1f}" x2="{W - pad_r:.1f}" y2="{base_y:.1f}" stroke="#2b3440" stroke-width="1"/>'
+        f"{markers}"
+        f'<path fill="url(#gF)" d="{f_area}"/>'
+        f'<path fill="url(#gW)" d="{w_area}"/>'
+        f'<path fill="none" stroke="#4fc3f7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92" d="{f_line}"/>'
+        f'<path fill="none" stroke="#ffd54f" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="{w_line}"/>'
+        f"{ticks}"
+        f'<rect x="{pad_l:.1f}" y="{H - 12}" width="7" height="7" rx="1.5" fill="#ffd54f"/>'
+        f'<text x="{pad_l + 11:.1f}" y="{H - 5.5}" fill="#90a4ae" font-size="9.5" font-family="sans-serif">Weight (g)</text>'
+        f'<rect x="{pad_l + 68:.1f}" y="{H - 12}" width="7" height="7" rx="1.5" fill="#4fc3f7"/>'
+        f'<text x="{pad_l + 79:.1f}" y="{H - 5.5}" fill="#90a4ae" font-size="9.5" font-family="sans-serif">Flow (g/s)</text>'
+        f'<text x="{W - pad_r:.1f}" y="{H - 5.5}" fill="#78909c" font-size="9.5" font-family="monospace" text-anchor="end">{legend_right}</text>'
+        f"</svg>"
     )
 
 

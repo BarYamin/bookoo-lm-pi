@@ -12,6 +12,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from . import __version__
 from .ota_updater import OtaError
+from .shot_tracker import render_shot_svg
 
 log = logging.getLogger(__name__)
 
@@ -1537,6 +1538,11 @@ class WebPortalServer:
         if method == "GET" and path == "/api/shots":
             shots = self._cb.get_shots() if self._cb.get_shots is not None else []
             return self._json_ok({"shots": shots})
+
+        if method == "GET" and path == "/api/shots/latest.svg":
+            shots = self._cb.get_shots() if self._cb.get_shots is not None else []
+            svg = render_shot_svg(shots[0] if shots else None)
+            return "200 OK", "image/svg+xml; charset=utf-8", svg.encode("utf-8")
 
         if method == "POST" and path == "/api/shots/clear":
             if self._cb.clear_shots is not None:

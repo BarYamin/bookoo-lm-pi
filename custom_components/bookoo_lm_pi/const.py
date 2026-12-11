@@ -13,11 +13,13 @@ PLATFORMS: list[Platform] = [
     Platform.SWITCH,
     Platform.NUMBER,
     Platform.BUTTON,
+    Platform.IMAGE,
 ]
 
 STATUS_PATH = "/api/status"
 EVENTS_PATH = "/api/events"
 CONFIG_PATH = "/api/config"
+SHOT_CURVE_SVG_PATH = "/api/shots/latest.svg"
 BOOKOO_TARE_PATH = "/api/bookoo/tare"
 BOOKOO_TARE_START_PATH = "/api/bookoo/tare-start"
 BOOKOO_SETTINGS_PATH = "/api/bookoo/settings"

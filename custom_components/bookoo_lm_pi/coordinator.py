@@ -101,6 +101,18 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             pass
         return body
 
+    async def async_fetch_bytes(self, path: str) -> bytes | None:
+        """Fetches raw bytes (e.g., SVG shot curve) from the bridge REST API."""
+        url = f"{self.base_url}{path}"
+        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+        try:
+            async with self._session.get(url, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return None
+
     def start_sse(self) -> None:
         """Starts the persistent background SSE listener task."""
         if self._sse_task is not None and not self._sse_task.done():

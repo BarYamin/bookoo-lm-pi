@@ -1939,6 +1939,11 @@ async def test_web_portal_shots_endpoints_and_sse_change_key() -> None:
     assert status == "200 OK"
     assert b'"final_weight_g": 35.3' in body
 
+    status_svg, ctype_svg, body_svg = await server._dispatch("GET", "/api/shots/latest.svg", b"")
+    assert status_svg == "200 OK"
+    assert ctype_svg.startswith("image/svg+xml")
+    assert b"<svg" in body_svg and b"35.3g" in body_svg and b"Balanced" in body_svg
+
     k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "last_shot": None})
     k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "last_shot": shots_store[0]})
     assert k1 != k2
