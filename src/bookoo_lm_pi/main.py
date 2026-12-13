@@ -8,12 +8,14 @@ import json
 import logging
 import os
 import signal
+import time
 from pathlib import Path
 from typing import Any
 
 from . import acaia_protocol as acaia
 from .bluez_gatt import LineaMiniBluezServer
 from .bookoo_client import BookooBleClient
+from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
 from .ota_updater import DEFAULT_GITHUB_REPO, OtaUpdater
 from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
@@ -54,6 +56,7 @@ async def run_daemon(
     github_token: str | None,
     log_buffer: LogRingBuffer,
 ) -> None:
+    started_at = time.monotonic()
     saved = _load_state(state_file)
     saved_name = str(saved.get("advertise_name") or "").strip()[:20]
     effective_name = saved_name or advertise_name
@@ -284,6 +287,20 @@ async def run_daemon(
     async def _portal_tare() -> bool:
         return await bookoo_client.send_tare(force=True)
 
+    async def _get_diagnostics(note: str = "") -> dict[str, Any]:
+        bt_probe = await collect_bluetooth_probe(adapter=adapter)
+        eagain = getattr(lm_server._notify_char, "notify_eagain_count", 0) if lm_server._notify_char else 0
+        return build_diagnostics_bundle(
+            status=_get_status(),
+            uptime_s=int(time.monotonic() - started_at),
+            adapter=adapter,
+            notify_eagain_count=eagain,
+            state_file_data=_load_state(state_file),
+            recent_shots=shot_tracker.get_history()[:10],
+            bluetooth_probe=bt_probe,
+            note=note,
+        )
+
     web_server = WebPortalServer(
         callbacks=PortalCallbacks(
             get_status=_get_status,
@@ -312,6 +329,7 @@ async def run_daemon(
             clear_logs=log_buffer.clear,
             get_shots=shot_tracker.get_history,
             clear_shots=_clear_shots,
+            get_diagnostics=_get_diagnostics,
             ota_save_token=_ota_save_token,
             ota_github_check=_ota_github_check,
             ota_github_install=ota.install_from_github,

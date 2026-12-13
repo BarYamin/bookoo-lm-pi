@@ -2259,3 +2259,61 @@ def test_duplicate_timer_start_retry_preserves_virtual_timer() -> None:
     now[0] = 102.5
     session.on_mini_write(start_frame)
     assert session.timer_elapsed_sec() == pytest.approx(0.0, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_export_and_log_download_ui() -> None:
+    from bookoo_lm_pi.diagnostics import build_diagnostics_bundle
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    bundle = build_diagnostics_bundle(
+        status={
+            "bookoo": {"connected": True, "grams": 0.0, "battery": 80},
+            "mini": {"connected": True, "advertise_name": "LMZ-112233", "notify_transport": "direct-fd"},
+            "logs": ["12:00:00 [INFO] Bridge running"],
+        },
+        uptime_s=420,
+        adapter="hci0",
+        notify_eagain_count=0,
+        state_file_data={"advertise_name": "LMZ-112233", "github_token": "ghp_secret_test", "mqtt_password": "pw"},
+        recent_shots=[],
+        bluetooth_probe={"adapter": "hci0", "bluetoothd_version": "5.66"},
+        note="Testing diagnostics export",
+    )
+    serialized = json.dumps(bundle)
+    assert "ghp_secret_test" not in serialized
+    assert bundle["state_file"]["github_token"] == "[REDACTED]"
+    assert bundle["state_file"]["mqtt_password"] == "[REDACTED]"
+    assert bundle["tester_note"] == "Testing diagnostics export"
+
+    assert "Diagnostics Export" in PORTAL_HTML
+    assert "downloadDiagnostics()" in PORTAL_HTML
+    assert "downloadLogs()" in PORTAL_HTML
+
+    seen_notes: list[str] = []
+
+    async def _fake_diag(note: str) -> dict[str, object]:
+        seen_notes.append(note)
+        return {"ok": True, "tester_note": note}
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {}, "mini": {}, "logs": ["line1", "line2"]},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+        get_diagnostics=_fake_diag,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    st, _, raw = await srv._dispatch("GET", "/api/diagnostics?note=pi%20dump", b"")
+    assert st == "200 OK"
+    assert json.loads(raw.decode("utf-8"))["tester_note"] == "pi dump"
+    assert seen_notes == ["pi dump"]

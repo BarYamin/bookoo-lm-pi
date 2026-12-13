@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+import urllib.parse
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
@@ -72,6 +73,7 @@ class PortalCallbacks:
     ota_github_install: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     get_shots: Optional[Callable[[], list[dict[str, Any]]]] = None
     clear_shots: Optional[Callable[[], None]] = None
+    get_diagnostics: Optional[Callable[[str], Awaitable[dict[str, Any]]]] = None
 
 
 PORTAL_HTML = """<!doctype html>
@@ -438,12 +440,26 @@ PORTAL_HTML = """<!doctype html>
   </div>
 
   <div class="card">
+    <h2>Diagnostics Export</h2>
+    <div class="sub" style="margin-bottom:8px">
+      Download a scrubbed JSON diagnostics bundle (logs, BlueZ info, recent shots — zero PATs/tokens) to attach to a bug report.
+    </div>
+    <div class="inline" style="margin-bottom:8px">
+      <input type="text" id="diagNote" maxlength="200" placeholder="Optional note (e.g. shot stopped early at 28g)" />
+    </div>
+    <div class="actions" style="margin-top:0">
+      <button class="primary" onclick="downloadDiagnostics()">Download Diagnostics JSON</button>
+    </div>
+  </div>
+
+  <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
       <h2 style="margin:0">Live Bridge Log</h2>
-      <div style="display:flex;gap:6px">
-        <button style="flex:0 0 auto;min-width:56px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
-        <button style="flex:0 0 auto;min-width:52px;padding:5px 10px;font-size:0.75rem" onclick="window.open('/api/logs.txt','_blank')">Raw</button>
-        <button style="flex:0 0 auto;min-width:56px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button style="flex:0 0 auto;min-width:54px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
+        <button style="flex:0 0 auto;min-width:68px;padding:5px 10px;font-size:0.75rem" onclick="downloadLogs()">Download</button>
+        <button style="flex:0 0 auto;min-width:50px;padding:5px 10px;font-size:0.75rem" onclick="window.open('/api/logs.txt','_blank')">Raw</button>
+        <button style="flex:0 0 auto;min-width:54px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
       </div>
     </div>
     <label class="toggle-row" style="margin-top:0;margin-bottom:8px;padding-top:0;border-top:none">
@@ -1569,6 +1585,46 @@ async function copyLogs() {
   window.open('/api/logs.txt', '_blank');
 }
 
+async function downloadLogs() {
+  try {
+    const r = await fetch('/api/logs.txt', { cache: 'no-store' });
+    if (!r.ok) { toast('Log download failed'); return; }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `bookoo-lm-pi-logs-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast('Downloaded bridge log');
+  } catch (e) {
+    toast('Download error');
+  }
+}
+
+async function downloadDiagnostics() {
+  const note = (document.getElementById('diagNote').value || '').trim();
+  const qs = note ? `?note=${encodeURIComponent(note)}` : '';
+  try {
+    const r = await fetch('/api/diagnostics' + qs, { cache: 'no-store' });
+    if (!r.ok) { toast('Diagnostics download failed'); return; }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `bookoo-lm-pi-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast('Downloaded diagnostics JSON');
+  } catch (e) {
+    toast('Download error');
+  }
+}
+
 async function clearLogs() {
   await fetch('/api/logs/clear', { method: 'POST' });
   lastLogText = '';
@@ -1647,7 +1703,7 @@ class WebPortalServer:
             method, path, body = await self._read_request(reader)
             if not method:
                 return
-            if method == "GET" and path == "/api/events":
+            if method == "GET" and path.split("?", 1)[0] == "/api/events":
                 await self._stream_events(writer)
                 return
             status, content_type, payload = await self._dispatch(method, path, body)
@@ -1691,7 +1747,7 @@ class WebPortalServer:
         if len(parts) < 2:
             return "", "", b""
         method = parts[0].upper()
-        path = parts[1].split("?", 1)[0]
+        path = parts[1]
 
         content_len = 0
         for line in lines[1:]:
@@ -1711,7 +1767,8 @@ class WebPortalServer:
         )
         return method, path, body
 
-    async def _dispatch(self, method: str, path: str, body: bytes) -> tuple[str, str, bytes]:
+    async def _dispatch(self, method: str, raw_path: str, body: bytes) -> tuple[str, str, bytes]:
+        path, _, query = raw_path.partition("?")
         if method == "GET" and path in ("/", "/index.html"):
             return "200 OK", "text/html; charset=utf-8", PORTAL_HTML.encode("utf-8")
 
@@ -1873,6 +1930,14 @@ class WebPortalServer:
         if method == "POST" and path == "/api/logs/clear":
             self._cb.clear_logs()
             return self._json_ok({"ok": True})
+
+        if method == "GET" and path == "/api/diagnostics":
+            if self._cb.get_diagnostics is None:
+                return self._json_err("501 Not Implemented", "Diagnostics unavailable")
+            qs = urllib.parse.parse_qs(query)
+            note = (qs.get("note") or [""])[0]
+            bundle = await self._cb.get_diagnostics(note)
+            return self._json_ok(bundle)
 
         if method == "GET" and path == "/api/shots":
             shots = self._cb.get_shots() if self._cb.get_shots is not None else []
