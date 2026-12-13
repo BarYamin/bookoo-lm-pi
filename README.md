@@ -1,5 +1,10 @@
 # BOOKOO ↔ Linea Mini Bridge for Raspberry Pi Zero 2 W
 
+> [!IMPORTANT]
+> **Unofficial Community Project:** This is an independent, clean-room open-source interoperability project and is **not affiliated with, endorsed by, or supported by La Marzocco, Acaia, or BOOKOO**. All product names and trademarks belong to their respective owners.
+>
+> **Safety & Warranty:** Provided **"AS-IS"** under the MIT License without warranty of any kind. Never leave your espresso machine unattended while brewing — especially when testing experimental modes such as Brew-by-Time.
+
 An always-on, headless Raspberry Pi Zero 2 W BLE bridge that connects a **BOOKOO Mini / Ultra** scale to a **La Marzocco Linea Mini** Brew-by-Weight (BBW) gateway.
 
 ### Why a Raspberry Pi Zero 2 W?

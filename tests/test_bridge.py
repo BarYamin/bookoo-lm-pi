@@ -239,9 +239,9 @@ def test_bluez_gatt_application_and_advertisement_schema() -> None:
     assert fast_adv.MinInterval == 100
     assert fast_adv.MaxInterval == 150
 
-    adv_ind, scan_rsp = build_lmz_adv_payloads("LMZ-C977B3")
+    adv_ind, scan_rsp = build_lmz_adv_payloads("LMZ-112233")
     assert adv_ind.startswith(b"\x02\x01\x06")
-    assert b"\x0b\x09LMZ-C977B3" in adv_ind
+    assert b"\x0b\x09LMZ-112233" in adv_ind
     assert adv_ind.endswith(b"\x05\xff\x42\x4201")
     assert len(adv_ind) == 21
     assert scan_rsp == bytes.fromhex("110755e405d2af9fa98fe54a7dfe43535349")
@@ -611,8 +611,8 @@ async def test_web_portal_sse_events_stream() -> None:
                 "lm_bbw": True,
                 "streaming": True,
                 "stream_hz": 20,
-                "advertise_name": "LMZ-C977B3",
-                "static_mac": "B8:27:EB:C9:77:B3",
+                "advertise_name": "LMZ-112233",
+                "static_mac": "AA:BB:CC:11:22:33",
                 "timer_s": state["timer_s"],
                 "timer_running": state["timer_running"],
             },
@@ -655,7 +655,7 @@ async def test_web_portal_sse_events_stream() -> None:
         first = await read_next_event()
         assert "logs" not in first
         assert first["bookoo"]["grams"] == 0.0
-        assert first["mini"]["advertise_name"] == "LMZ-C977B3"
+        assert first["mini"]["advertise_name"] == "LMZ-112233"
 
         # Mutate live extraction values -> SSE must push immediately (~200 ms)
         state["grams"] = 18.45
@@ -1714,8 +1714,8 @@ async def test_persisted_last_battery_restore_live_status_push_and_forget_wipe(t
     state_file.write_text(
         json.dumps(
             {
-                "bookoo_mac": "E4:31:B9:1E:6A:58",
-                "bookoo_name": "BOOKOO_SC 582801",
+                "bookoo_mac": "DD:EE:FF:44:55:66",
+                "bookoo_name": "BOOKOO_SC 123456",
                 "last_battery_percent": 62,
             }
         ),
