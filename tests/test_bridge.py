@@ -2263,6 +2263,7 @@ def test_duplicate_timer_start_retry_preserves_virtual_timer() -> None:
 
 @pytest.mark.asyncio
 async def test_diagnostics_export_and_log_download_ui() -> None:
+    import json
     from bookoo_lm_pi.diagnostics import build_diagnostics_bundle
     from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
 
