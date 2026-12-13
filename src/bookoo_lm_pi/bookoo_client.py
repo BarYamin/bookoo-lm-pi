@@ -26,6 +26,7 @@ TARE_DEBOUNCE_SEC = 1.8
 TIMER_START_DEBOUNCE_SEC = 2.0
 MIN_WRITE_SPACING_SEC = 0.08
 POST_TARE_QUIET_SEC = 0.45
+READY_CHIME_GAP_SEC = 0.25
 DEFAULT_RELEASE_SEC = 300.0
 MAX_RELEASE_SEC = 1800.0
 
@@ -142,6 +143,31 @@ class BookooBleClient:
     async def send_beep_level(self, level: int) -> bool:
         clamped = max(0, min(5, int(level)))
         return self._enqueue(f"BEEP({clamped})", bookoo.cmd_beep_level(clamped), 0.0)
+
+    def _enqueue_ready_chime(self, beeps: int) -> bool:
+        lvl = self._session.buzzer_level
+        if beeps <= 0 or lvl is None or lvl <= 0:
+            return False
+        clamped_lvl = max(1, min(5, int(lvl)))
+        clamped_beeps = max(1, min(3, int(beeps)))
+        mode_label = (self._session.ready_mode or "bbw").upper()
+        ok = False
+        for i in range(clamped_beeps):
+            delay = 0.0 if i == 0 else READY_CHIME_GAP_SEC
+            queued = self._enqueue(
+                f"READY_CHIME({mode_label} {i + 1}/{clamped_beeps},vol={clamped_lvl})",
+                bookoo.cmd_beep_level(clamped_lvl),
+                delay,
+            )
+            ok = ok or queued
+        if ok:
+            log.info(
+                "Ready chime (%s): %d beep(s) at BOOKOO volume %d",
+                mode_label,
+                clamped_beeps,
+                clamped_lvl,
+            )
+        return ok
 
     async def send_auto_off_minutes(self, minutes: int) -> bool:
         clamped = max(5, min(30, int(minutes)))
@@ -417,6 +443,9 @@ class BookooBleClient:
             self._save_battery(new_batt)
         if new_batt != prev_batt and self.on_battery_changed is not None:
             self.on_battery_changed(new_batt)
+        chime_beeps = self._session.consume_ready_chime()
+        if chime_beeps > 0:
+            self._enqueue_ready_chime(chime_beeps)
         return triggered_first_drop
 
     async def _connect_and_stream(self, device: BLEDevice) -> None:

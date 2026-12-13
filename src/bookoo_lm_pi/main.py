@@ -75,6 +75,11 @@ async def run_daemon(
         if "auto_shutdown_on_standby" in saved
         else True
     )
+    effective_ready_chime = (
+        bool(saved["ready_chime_enabled"])
+        if "ready_chime_enabled" in saved
+        else True
+    )
     effective_first_drop = (
         bool(saved["timer_start_on_first_drop"])
         if "timer_start_on_first_drop" in saved
@@ -90,6 +95,7 @@ async def run_daemon(
     session.keepalive_when_off = effective_keepalive
     session.ble_debug = effective_ble_debug
     session.auto_shutdown_on_standby = effective_auto_shutdown
+    session.ready_chime_enabled = effective_ready_chime
     session.timer_start_on_first_drop = effective_first_drop
     if effective_first_drop_threshold is not None:
         try:
@@ -173,6 +179,8 @@ async def run_daemon(
                 "timer_running": session.timer_running,
                 "keepalive_when_off": session.keepalive_when_off,
                 "auto_shutdown_on_standby": session.auto_shutdown_on_standby,
+                "ready_chime_enabled": session.ready_chime_enabled,
+                "ready_mode": session.ready_mode,
                 "timer_start_on_first_drop": session.timer_start_on_first_drop,
                 "first_drop_threshold_g": round(session.first_drop_threshold_g, 1),
                 "awaiting_first_drop": session.awaiting_first_drop,
@@ -219,6 +227,15 @@ async def run_daemon(
             "ENABLED" if enabled else "DISABLED",
         )
         return enabled
+
+    async def _set_ready_chime_enabled(enabled: bool) -> bool:
+        session.ready_chime_enabled = bool(enabled)
+        _update_state(state_file, {"ready_chime_enabled": session.ready_chime_enabled})
+        log.info(
+            "BOOKOO BBW/BBT ready chime: %s",
+            "ENABLED" if session.ready_chime_enabled else "DISABLED",
+        )
+        return session.ready_chime_enabled
 
     async def _set_timer_start_on_first_drop(enabled: bool) -> bool:
         session.timer_start_on_first_drop = enabled
@@ -318,6 +335,7 @@ async def run_daemon(
             set_advertise_name=_set_name,
             set_keepalive_when_off=_set_keepalive,
             set_auto_shutdown_on_standby=_set_auto_shutdown,
+            set_ready_chime_enabled=_set_ready_chime_enabled,
             set_timer_start_on_first_drop=_set_timer_start_on_first_drop,
             set_first_drop_threshold_g=_set_first_drop_threshold_g,
             set_brew_by_time_enabled=_set_brew_by_time_enabled,

@@ -2318,3 +2318,83 @@ async def test_diagnostics_export_and_log_download_ui() -> None:
     assert st == "200 OK"
     assert json.loads(raw.decode("utf-8"))["tester_note"] == "pi dump"
     assert seen_notes == ["pi dump"]
+
+
+def test_bookoo_ready_chime_bbw_bbt_continuous_mute_and_midshot(tmp_path) -> None:
+    from types import SimpleNamespace
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.shot_tracker import ShotRecord, ShotTracker
+    from bookoo_lm_pi.web_server import PORTAL_HTML
+
+    assert 'id="readyChimeCheck"' in PORTAL_HTML
+    assert "toggleReadyChime(" in PORTAL_HTML
+
+    now = [100.0]
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0])
+    # Seed 3 real BBW shots so BBT is ready to toggle
+    for i in range(3):
+        tracker._history.append(
+            ShotRecord(
+                shot_id=f"s{i}", started_at=f"2026-12-1{i}T08:00:00Z",
+                final_weight_g=36.0, valve_cut_g=34.6, drip_tail_g=1.4,
+                first_drop_s=3.5, valve_time_s=26.0, extraction_time_s=22.5,
+                avg_flow_gps=1.6, peak_flow_gps=2.0, dial_in_tag="balanced",
+                dial_in_label="Balanced", dial_in_hint="ok", channeling_detected=False,
+                brew_mode="bbw", target_dose_g=36.0, yield_error_g=0.0,
+                curve=[[0.0, 0.0, 0.0], [3.5, 0.3, 0.5], [10.0, 10.0, 1.5], [15.0, 18.0, 1.8], [20.0, 26.0, 2.0], [26.0, 34.6, 2.0]],
+            )
+        )
+
+    session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
+    client = BookooBleClient(session=session, state_file=tmp_path / "state.json")
+    client._client = SimpleNamespace(is_connected=True)
+
+    def drain() -> list[tuple[str, bytes, float]]:
+        out = []
+        while not client._cmd_queue.empty():
+            out.append(client._cmd_queue.get_nowait())
+        return out
+
+    # 1) Machine connected in Continuous mode (no target_dose_g) -> silent
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x02\x00\x02"))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EVENT, b"\x09\x00\x01\x01\x02\x02\x05\x03\x04"))
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0, buzzer_level=1))
+    assert session.ready_mode is None
+    assert drain() == []
+
+    # 2) Machine selects Dose 1 (36.0g) -> 1 crisp beep at scale's buzzer_level=1
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x05\x01\x68"))
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0, buzzer_level=1))
+    assert session.ready_mode == "bbw"
+    q1 = drain()
+    assert len(q1) == 1 and q1[0][1] == bookoo.cmd_beep_level(1)
+
+    # Next frame in same state -> no repeat beep
+    now[0] = 100.1
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0, buzzer_level=1))
+    assert drain() == []
+
+    # 3) Enable BBT while ready -> 2 beeps (250 ms apart)
+    session.set_brew_by_time_enabled(True)
+    now[0] = 100.2
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0, buzzer_level=1))
+    assert session.ready_mode == "bbt"
+    q2 = drain()
+    assert len(q2) == 2
+    assert q2[0][1] == bookoo.cmd_beep_level(1) and q2[0][2] == 0.0
+    assert q2[1][1] == bookoo.cmd_beep_level(1) and q2[1][2] == pytest.approx(0.25)
+
+    # 4) Muted scale (buzzer_level=0) stays silent even on fresh reconnect
+    session.mark_bookoo_disconnected()
+    now[0] = 105.0
+    client._handle_measurement(bookoo.BookooMeasurement(0.0, 0, 80, 0.0, buzzer_level=0))
+    assert drain() == []
+
+    # 5) Mid-shot suppression: toggling BBT while timer is running must NOT beep
+    session.set_brew_by_time_enabled(False)
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    now[0] = 106.0
+    client._handle_measurement(bookoo.BookooMeasurement(1.0, 500, 80, 1.0, buzzer_level=2))
+    assert drain() == []

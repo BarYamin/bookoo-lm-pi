@@ -82,6 +82,8 @@ class BridgeSession:
         self._tare_hold_until = 0.0
         self.keepalive_when_off = True
         self.auto_shutdown_on_standby = True
+        self.ready_chime_enabled = True
+        self._last_ready_mode: str | None = None
         self.timer_start_on_first_drop = False
         self.first_drop_threshold_g = DEFAULT_FIRST_DROP_THRESHOLD_G
         self._awaiting_first_drop = False
@@ -161,6 +163,48 @@ class BridgeSession:
     @property
     def brew_by_time_active(self) -> bool:
         return self._bbt_synth.active
+
+    @property
+    def ready_mode(self) -> str | None:
+        """Returns 'bbt', 'bbw', or None when machine + scale are fully armed for auto-stop."""
+        if (
+            not self.paired
+            or not self.lm_gateway_mode
+            or not self.streaming_enabled
+            or self.target_dose_g is None
+            or not self.is_weight_fresh()
+        ):
+            return None
+        if self.brew_by_time_enabled and self.bbt_reference_profile().ready:
+            return "bbt"
+        return "bbw"
+
+    def consume_ready_chime(self) -> int:
+        """Returns 1 (BBW ready), 2 (BBT ready), or 0 on ready-state transitions."""
+        cur = self.ready_mode
+        if cur is None:
+            if (
+                not self.paired
+                or not self.streaming_enabled
+                or self.target_dose_g is None
+                or self._last_sample_at is None
+            ):
+                self._last_ready_mode = None
+            return 0
+        if not self.ready_chime_enabled:
+            self._last_ready_mode = cur
+            return 0
+        if self._timer_running or (self.shot_tracker is not None and self.shot_tracker.is_active):
+            self._last_ready_mode = cur
+            return 0
+        if self.buzzer_level is None:
+            return 0
+        if cur == self._last_ready_mode:
+            return 0
+        self._last_ready_mode = cur
+        if self.buzzer_level <= 0:
+            return 0
+        return 2 if cur == "bbt" else 1
 
     def set_battery_percent(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
@@ -244,6 +288,7 @@ class BridgeSession:
         self.standby_minutes = None
         self.buzzer_level = None
         self.flow_smoothing = None
+        self._last_ready_mode = None
         if self.shot_tracker is not None:
             self.shot_tracker.on_scale_disconnected()
 
@@ -260,6 +305,7 @@ class BridgeSession:
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
         self.target_dose_g = None
+        self._last_ready_mode = None
         self._bbt_synth.reset()
         self._decoder.reset()
 
@@ -276,6 +322,7 @@ class BridgeSession:
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
         self.target_dose_g = None
+        self._last_ready_mode = None
         self._bbt_synth.reset()
         self._decoder.reset()
 
@@ -433,6 +480,7 @@ class BridgeSession:
                 if cmd.kind == acaia.LmExtendedKind.STOP_STREAM:
                     self.streaming_enabled = False
                     self.stop_stream_received = True
+                    self._last_ready_mode = None
                     self._bbt_synth.reset()
                     log.info("Linea Mini STOP_STREAM (0x26 [6, 0, 0])")
                 elif cmd.kind == acaia.LmExtendedKind.SAMPLE_RATE_CONFIG and 50 <= cmd.p2 <= 200:
@@ -445,6 +493,7 @@ class BridgeSession:
                         log.info("Linea Mini active target dose: %.1fg", self.target_dose_g)
                 elif cmd.kind == acaia.LmExtendedKind.MODE_CONFIG and cmd.p1 == 0 and cmd.p2 == 0:
                     self.target_dose_g = None
+                    self._last_ready_mode = None
                 if self.ble_debug:
                     log.info(
                         "BLE CMD: %s [%d, %d, %d] -> ACK(0x%02X)",

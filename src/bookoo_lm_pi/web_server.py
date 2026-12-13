@@ -56,6 +56,7 @@ class PortalCallbacks:
     clear_logs: Callable[[], None]
     set_ble_debug: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_auto_shutdown_on_standby: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_ready_chime_enabled: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_timer_start_on_first_drop: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_first_drop_threshold_g: Optional[Callable[[float], Awaitable[float]]] = None
     set_brew_by_time_enabled: Optional[Callable[[bool], Awaitable[bool]]] = None
@@ -359,6 +360,10 @@ PORTAL_HTML = """<!doctype html>
       <span>Auto power-off BOOKOO when Linea Mini enters standby</span>
     </label>
     <label class="toggle-row">
+      <input type="checkbox" id="readyChimeCheck" onchange="toggleReadyChime(this.checked)" />
+      <span>Chime BOOKOO when BBW/BBT ready <span class="sub">(1 beep = BBW · 2 beeps = BBT)</span></span>
+    </label>
+    <label class="toggle-row">
       <input type="checkbox" id="firstDropCheck" onchange="toggleFirstDrop(this.checked)" />
       <span>Start scale timer on 1st drop <span class="sub">(OFF = sync with machine valve)</span></span>
     </label>
@@ -607,6 +612,7 @@ async function poll() {
       : 'Pairing / Test Mode (3m)';
     document.getElementById('keepaliveCheck').checked = !!d.mini.keepalive_when_off;
     document.getElementById('autoShutdownCheck').checked = d.mini.auto_shutdown_on_standby !== false;
+    document.getElementById('readyChimeCheck').checked = d.mini.ready_chime_enabled !== false;
     document.getElementById('firstDropCheck').checked = !!d.mini.timer_start_on_first_drop;
     if (d.mini.first_drop_threshold_g !== null && d.mini.first_drop_threshold_g !== undefined && !firstDropDirty && document.activeElement !== firstDropInput) {
       firstDropInput.value = Number(d.mini.first_drop_threshold_g).toFixed(1);
@@ -1430,6 +1436,15 @@ async function toggleAutoShutdown(enabled) {
   poll();
 }
 
+async function toggleReadyChime(enabled) {
+  await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ ready_chime_enabled: enabled })
+  });
+  toast(enabled ? 'BOOKOO ready chime ON (1=BBW, 2=BBT)' : 'BOOKOO ready chime OFF');
+  poll();
+}
+
 async function toggleFirstDrop(enabled) {
   await fetch('/api/config', {
     method: 'POST', headers: {'Content-Type':'application/json'},
@@ -1895,6 +1910,10 @@ class WebPortalServer:
             if "auto_shutdown_on_standby" in req and self._cb.set_auto_shutdown_on_standby is not None:
                 resp["auto_shutdown_on_standby"] = await self._cb.set_auto_shutdown_on_standby(
                     bool(req.get("auto_shutdown_on_standby"))
+                )
+            if "ready_chime_enabled" in req and self._cb.set_ready_chime_enabled is not None:
+                resp["ready_chime_enabled"] = await self._cb.set_ready_chime_enabled(
+                    bool(req.get("ready_chime_enabled"))
                 )
             if "timer_start_on_first_drop" in req and self._cb.set_timer_start_on_first_drop is not None:
                 resp["timer_start_on_first_drop"] = await self._cb.set_timer_start_on_first_drop(
