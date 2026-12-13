@@ -4,7 +4,7 @@ import asyncio
 import logging
 import socket
 import time
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from dbus_fast import BusType, Variant
 from dbus_fast.aio import MessageBus
@@ -31,8 +31,9 @@ APP_ROOT_PATH = "/com/bookoolm/bridge"
 ADV_PATH = "/com/bookoolm/bridge/advertisement0"
 UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC = 75.0
 STANDBY_SHUTDOWN_DELAY_SEC = 5.0
-PRIORITY_TX_HOLD_SEC = 0.12
+PRIORITY_TX_HOLD_SEC = 0.25
 PRIORITY_FRAME_GAP_SEC = 0.035
+BOOKOO_RELAY_DELAY_SEC = 0.035
 NOTIFY_SOCK_SNDBUF_BYTES = 4096
 NOTIFY_PEER_CLOSE_DELAY_SEC = 0.5
 PRIORITY_EAGAIN_RETRIES = 2
@@ -1255,6 +1256,11 @@ class LineaMiniBluezServer:
             self._last_rx_repeat_count = 1
             self._last_rx_window_start = now
 
+    async def _delayed_bookoo_relay(self, delay_sec: float, fn: Callable[..., Awaitable[Any]], *args: Any) -> None:
+        if delay_sec > 0.0:
+            await asyncio.sleep(delay_sec)
+        await fn(*args)
+
     def _handle_write(self, payload: bytes) -> None:
         self._track_rx_retries(payload)
         actions = self._session.on_mini_write(payload)
@@ -1262,11 +1268,17 @@ class LineaMiniBluezServer:
             self._unidentified_watchdog_task.cancel()
         if actions.notify_frames:
             self._enqueue_priority_frames(actions.notify_frames)
+        relay_delay = BOOKOO_RELAY_DELAY_SEC if actions.notify_frames else 0.0
         if actions.send_bookoo_tare and self._on_bookoo_tare:
-            asyncio.create_task(self._on_bookoo_tare())
+            asyncio.create_task(self._delayed_bookoo_relay(relay_delay, self._on_bookoo_tare))
         if actions.send_bookoo_timer is not None and self._on_bookoo_timer:
             asyncio.create_task(
-                self._on_bookoo_timer(actions.send_bookoo_timer, actions.reset_before_start)
+                self._delayed_bookoo_relay(
+                    relay_delay,
+                    self._on_bookoo_timer,
+                    actions.send_bookoo_timer,
+                    actions.reset_before_start,
+                )
             )
 
     def _should_yield_stream_to_priority(self, now: Optional[float] = None) -> bool:

@@ -25,6 +25,7 @@ FRESH_TIMEOUT_SEC = 1.5
 TARE_HOLD_TIMEOUT_SEC = 0.6
 TARE_SETTLE_THRESHOLD_G = 0.3
 IDLE_KEEPALIVE_INTERVAL_MS = 200
+TIMER_START_RETRY_IGNORE_SEC = 2.0
 DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
 MIN_FIRST_DROP_THRESHOLD_G = 0.1
 MAX_FIRST_DROP_THRESHOLD_G = 2.0
@@ -408,9 +409,15 @@ class BridgeSession:
                 else:
                     self._awaiting_first_drop = False
                     self._first_drop_saw_zero = False
-                    if cmd.reset_before_start:
-                        self._apply_timer(acaia.TimerAction.RESET)
-                    self._apply_timer(cmd.action)
+                    is_dup_start = (
+                        cmd.action == acaia.TimerAction.START
+                        and self._timer_running
+                        and (self._clock() - self._timer_started_at) < TIMER_START_RETRY_IGNORE_SEC
+                    )
+                    if not is_dup_start:
+                        if cmd.reset_before_start:
+                            self._apply_timer(acaia.TimerAction.RESET)
+                        self._apply_timer(cmd.action)
                     log.info(
                         "Relay: Linea Mini TIMER %s (%s) -> BOOKOO",
                         cmd.action.label,

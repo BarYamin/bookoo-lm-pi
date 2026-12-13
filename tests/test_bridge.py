@@ -961,12 +961,12 @@ async def test_bookoo_client_debounces_duplicate_tare_and_allows_forced_tare() -
     assert await client.send_tare(force=True, now=10.25) is True
     assert drain_labels() == ["TARE"]
 
-    # Subsequent non-forced retry 250 ms after forced tare is still debounced
-    assert await client.send_tare(now=10.5) is True
+    # Subsequent non-forced retry 1.0 s after forced tare is still debounced (1.8 s window)
+    assert await client.send_tare(now=11.25) is True
     assert drain_labels() == []
 
-    # After >= 500 ms settle window, next TARE relays again
-    assert await client.send_tare(now=10.8) is True
+    # After >= 1.8 s settle window, next TARE relays again
+    assert await client.send_tare(now=12.15) is True
     assert drain_labels() == ["TARE"]
 
 
@@ -2237,3 +2237,25 @@ def test_shot_tracker_10hz_physical_flow_regression_and_legacy_fallback(tmp_path
 
     svg = render_shot_svg(shot.to_dict())
     assert "<svg" in svg and "1st" in svg and "Cut" in svg
+
+
+def test_duplicate_timer_start_retry_preserves_virtual_timer() -> None:
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    session.on_mini_subscribed()
+
+    start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
+    act1 = session.on_mini_write(start_frame)
+    assert acaia.build_ack(0x00) in act1.notify_frames
+    assert session.timer_running is True
+
+    # 0.8s later: Mini retries TIMER_START -> still ACKed immediately, timer must NOT reset to 0
+    now[0] = 100.8
+    act2 = session.on_mini_write(start_frame)
+    assert acaia.build_ack(0x00) in act2.notify_frames
+    assert session.timer_elapsed_sec() == pytest.approx(0.8, abs=0.01)
+
+    # After 2.5s (> 2.0s window), a fresh TIMER_START resets normally
+    now[0] = 102.5
+    session.on_mini_write(start_frame)
+    assert session.timer_elapsed_sec() == pytest.approx(0.0, abs=0.01)
