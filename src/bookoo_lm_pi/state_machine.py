@@ -26,6 +26,9 @@ TARE_HOLD_TIMEOUT_SEC = 0.6
 TARE_SETTLE_THRESHOLD_G = 0.3
 IDLE_KEEPALIVE_INTERVAL_MS = 200
 TIMER_START_RETRY_IGNORE_SEC = 2.0
+EMPTY_FLUSH_MAX_GRAMS = 1.0
+EMPTY_FLUSH_MIN_DURATION_SEC = 0.2
+EMPTY_FLUSH_MAX_DURATION_SEC = 4.0
 DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
 MIN_FIRST_DROP_THRESHOLD_G = 0.1
 MAX_FIRST_DROP_THRESHOLD_G = 2.0
@@ -88,6 +91,8 @@ class BridgeSession:
         self.first_drop_threshold_g = DEFAULT_FIRST_DROP_THRESHOLD_G
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
+        self._valve_open_at: float | None = None
+        self._valve_max_grams = 0.0
         self.target_dose_g: float | None = None
         self.brew_by_time_enabled = False
         self.brew_by_time_sec = BBT_DEFAULT_TIME_SEC
@@ -258,6 +263,8 @@ class BridgeSession:
                 self.is_stable = True
                 return False
         self.weight_grams = m.grams
+        if self._valve_open_at is not None and m.grams > self._valve_max_grams:
+            self._valve_max_grams = m.grams
         if m.flow_gps is not None:
             self.flow_gps = m.flow_gps
         self.is_stable = abs(m.flow_gps or 0.0) < 0.05
@@ -304,6 +311,8 @@ class BridgeSession:
         self._tare_hold_until = 0.0
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
+        self._valve_open_at = None
+        self._valve_max_grams = 0.0
         self.target_dose_g = None
         self._last_ready_mode = None
         self._bbt_synth.reset()
@@ -321,6 +330,8 @@ class BridgeSession:
         self._tare_hold_until = 0.0
         self._awaiting_first_drop = False
         self._first_drop_saw_zero = False
+        self._valve_open_at = None
+        self._valve_max_grams = 0.0
         self.target_dose_g = None
         self._last_ready_mode = None
         self._bbt_synth.reset()
@@ -388,6 +399,8 @@ class BridgeSession:
                 self.flow_gps = 0.0
                 self.is_stable = True
                 self._tare_hold_until = self._clock() + TARE_HOLD_TIMEOUT_SEC
+                if self._valve_open_at is not None:
+                    self._valve_max_grams = 0.0
                 if self.shot_tracker is not None:
                     self.shot_tracker.on_tare()
                 actions.send_bookoo_tare = True
@@ -399,6 +412,9 @@ class BridgeSession:
                 if cmd.source.startswith("0x26"):
                     self.lm_gateway_mode = True
                 if cmd.action == acaia.TimerAction.START:
+                    if self._valve_open_at is None or (self._clock() - self._valve_open_at) >= TIMER_START_RETRY_IGNORE_SEC:
+                        self._valve_open_at = self._clock()
+                        self._valve_max_grams = 0.0
                     use_bbt = False
                     if self.brew_by_time_enabled:
                         profile = self.bbt_reference_profile()
@@ -440,6 +456,34 @@ class BridgeSession:
                     self._bbt_synth.on_valve_close()
                     if self.shot_tracker is not None:
                         self.shot_tracker.on_valve_close()
+                    is_empty_flush = False
+                    flush_dur = 0.0
+                    flush_max_g = 0.0
+                    if self._valve_open_at is not None:
+                        flush_dur = max(0.0, self._clock() - self._valve_open_at)
+                        flush_max_g = max(0.0, self._valve_max_grams)
+                        if (
+                            self.is_weight_fresh()
+                            and self._valve_max_grams < EMPTY_FLUSH_MAX_GRAMS
+                            and EMPTY_FLUSH_MIN_DURATION_SEC <= flush_dur <= EMPTY_FLUSH_MAX_DURATION_SEC
+                        ):
+                            is_empty_flush = True
+                        self._valve_open_at = None
+                        self._valve_max_grams = 0.0
+                    if is_empty_flush:
+                        self._awaiting_first_drop = False
+                        self._first_drop_saw_zero = False
+                        self._apply_timer(acaia.TimerAction.RESET)
+                        log.info(
+                            "Relay: Linea Mini TIMER STOP (%s, empty flush %.1fs / %.1fg) -> BOOKOO RESET",
+                            cmd.source,
+                            flush_dur,
+                            flush_max_g,
+                        )
+                        actions.send_bookoo_timer = acaia.TimerAction.RESET
+                        actions.reset_before_start = False
+                        actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
+                        continue
                 if cmd.action == acaia.TimerAction.START and self.timer_start_on_first_drop:
                     if not self._awaiting_first_drop and not self._timer_running:
                         self._apply_timer(acaia.TimerAction.RESET)
@@ -480,6 +524,8 @@ class BridgeSession:
                 if cmd.kind == acaia.LmExtendedKind.STOP_STREAM:
                     self.streaming_enabled = False
                     self.stop_stream_received = True
+                    self._valve_open_at = None
+                    self._valve_max_grams = 0.0
                     self._last_ready_mode = None
                     self._bbt_synth.reset()
                     log.info("Linea Mini STOP_STREAM (0x26 [6, 0, 0])")

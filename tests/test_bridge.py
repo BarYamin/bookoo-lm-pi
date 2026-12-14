@@ -2452,3 +2452,56 @@ async def test_shots_csv_export_endpoint_and_ui() -> None:
     assert len(lines) == 2
     assert lines[0].startswith("started_at,brew_mode,final_weight_g,")
     assert "2026-12-14T06:16:28Z,bbw,35.9,36.0,-0.1,34.9,1.0,3.72,27.9,24.18,1.48,1.87,balanced,Balanced,False,10hz_reg" == lines[1]
+
+
+def test_empty_flush_auto_resets_timer_while_protecting_real_shots_and_choked_aborts() -> None:
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    session.on_mini_subscribed()
+    start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
+    tare_frame = acaia.encode_frame(acaia.MSG_TARE, b"\x00")
+    stop_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01")
+
+    # 1) 2.2s empty flush (< 1.0g, <= 4.0s) -> BOOKOO RESET + virtual timer 0.0 + ACK(0x20) to Mini
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(-150.0, 0, 80, 0.0))
+    session.on_mini_write(start_frame)
+    now[0] = 100.1
+    session.on_mini_write(tare_frame)
+    now[0] = 100.3
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 200, 80, 0.0))
+    now[0] = 102.2
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 2100, 80, 0.0))
+    flush_stop = session.on_mini_write(stop_frame)
+    assert flush_stop.send_bookoo_timer == acaia.TimerAction.RESET
+    assert flush_stop.notify_frames == [acaia.build_ack(0x20)]
+    assert session.timer_running is False
+    assert session.timer_elapsed_sec() == pytest.approx(0.0)
+
+    # 2) Long choked abort (6.0s > 4.0s, 0.0g) -> normal STOP (keeps 6.0s visible)
+    now[0] = 110.0
+    session.on_mini_write(start_frame)
+    now[0] = 110.1
+    session.on_mini_write(tare_frame)
+    now[0] = 116.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 5900, 80, 0.0))
+    choked_stop = session.on_mini_write(stop_frame)
+    assert choked_stop.send_bookoo_timer == acaia.TimerAction.STOP
+    assert session.timer_elapsed_sec() == pytest.approx(6.0, abs=0.05)
+
+    # 3) Real shot (35.0g, 25s) + duplicate 2nd TIMER_STOP 1s later -> NEVER resets real shot timer
+    now[0] = 130.0
+    session.on_mini_write(start_frame)
+    now[0] = 130.1
+    session.on_mini_write(tare_frame)
+    now[0] = 130.4
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 300, 80, 0.0))
+    now[0] = 155.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(35.0, 25000, 80, 1.8))
+    shot_stop1 = session.on_mini_write(stop_frame)
+    assert shot_stop1.send_bookoo_timer == acaia.TimerAction.STOP
+    assert session.timer_elapsed_sec() == pytest.approx(25.0, abs=0.05)
+
+    now[0] = 156.0
+    shot_stop2 = session.on_mini_write(stop_frame)
+    assert shot_stop2.send_bookoo_timer == acaia.TimerAction.STOP
+    assert session.timer_elapsed_sec() == pytest.approx(25.0, abs=0.05)
