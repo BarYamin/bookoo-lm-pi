@@ -13,7 +13,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from . import __version__
 from .ota_updater import OtaError
-from .shot_tracker import render_shot_svg
+from .shot_tracker import render_shot_svg, render_shots_csv
 
 log = logging.getLogger(__name__)
 
@@ -290,6 +290,7 @@ PORTAL_HTML = """<!doctype html>
       </div>
       <div class="shot-hist" id="shotHist"></div>
       <div class="actions" style="margin-top:8px">
+        <button class="primary" onclick="downloadShotsCsv()">Export CSV</button>
         <button onclick="clearShotHistory()">Clear Shot History</button>
       </div>
     </div>
@@ -1259,6 +1260,25 @@ function syncLastShot(summary) {
   }
 }
 
+async function downloadShotsCsv() {
+  try {
+    const r = await fetch('/api/shots.csv', { cache: 'no-store' });
+    if (!r.ok) { toast('CSV export failed'); return; }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `bookoo-lm-pi-shots-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast('Exported shot history CSV');
+  } catch (e) {
+    toast('CSV export error');
+  }
+}
+
 async function clearShotHistory() {
   await fetch('/api/shots/clear', { method: 'POST' });
   cachedShots = [];
@@ -1961,6 +1981,11 @@ class WebPortalServer:
         if method == "GET" and path == "/api/shots":
             shots = self._cb.get_shots() if self._cb.get_shots is not None else []
             return self._json_ok({"shots": shots})
+
+        if method == "GET" and path == "/api/shots.csv":
+            shots = self._cb.get_shots() if self._cb.get_shots is not None else []
+            csv_text = render_shots_csv(shots)
+            return "200 OK", "text/csv; charset=utf-8", csv_text.encode("utf-8")
 
         if method == "GET" and path == "/api/shots/latest.svg":
             shots = self._cb.get_shots() if self._cb.get_shots is not None else []

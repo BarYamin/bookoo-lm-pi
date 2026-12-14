@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import html
+import io
 import json
 import logging
 import math
@@ -551,6 +553,36 @@ def _build_smooth_svg_path(pts: list[tuple[float, float]], min_y: float, max_y: 
         c2y = _clamp(pts[i + 1][1] - tangents[i + 1] * h)
         parts.append(f"C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} {pts[i + 1][0]:.1f},{pts[i + 1][1]:.1f}")
     return " ".join(parts)
+
+
+def render_shots_csv(shots: list[dict[str, Any]]) -> str:
+    """Renders recorded shot summaries as RFC-4180 CSV for spreadsheet / coffee-tracker export."""
+    columns = [
+        "started_at",
+        "brew_mode",
+        "final_weight_g",
+        "target_dose_g",
+        "yield_error_g",
+        "valve_cut_g",
+        "drip_tail_g",
+        "first_drop_s",
+        "valve_time_s",
+        "extraction_time_s",
+        "avg_flow_gps",
+        "peak_flow_gps",
+        "dial_in_tag",
+        "dial_in_label",
+        "channeling_detected",
+        "flow_source",
+    ]
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(columns)
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        writer.writerow(["" if shot.get(col) is None else shot.get(col) for col in columns])
+    return buf.getvalue()
 
 
 def render_shot_svg(shot: Optional[dict[str, Any]]) -> str:

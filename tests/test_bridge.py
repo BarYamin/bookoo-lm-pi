@@ -2398,3 +2398,57 @@ def test_bookoo_ready_chime_bbw_bbt_continuous_mute_and_midshot(tmp_path) -> Non
     now[0] = 106.0
     client._handle_measurement(bookoo.BookooMeasurement(1.0, 500, 80, 1.0, buzzer_level=2))
     assert drain() == []
+
+
+@pytest.mark.asyncio
+async def test_shots_csv_export_endpoint_and_ui() -> None:
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    assert "downloadShotsCsv()" in PORTAL_HTML
+    assert "Export CSV" in PORTAL_HTML
+
+    sample_shots = [
+        {
+            "started_at": "2026-12-14T06:16:28Z",
+            "brew_mode": "bbw",
+            "final_weight_g": 35.9,
+            "target_dose_g": 36.0,
+            "yield_error_g": -0.1,
+            "valve_cut_g": 34.9,
+            "drip_tail_g": 1.0,
+            "first_drop_s": 3.72,
+            "valve_time_s": 27.9,
+            "extraction_time_s": 24.18,
+            "avg_flow_gps": 1.48,
+            "peak_flow_gps": 1.87,
+            "dial_in_tag": "balanced",
+            "dial_in_label": "Balanced",
+            "channeling_detected": False,
+            "flow_source": "10hz_reg",
+        }
+    ]
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {}, "mini": {}, "logs": []},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+        get_shots=lambda: sample_shots,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    st, ct, raw = await srv._dispatch("GET", "/api/shots.csv", b"")
+    assert st == "200 OK"
+    assert ct.startswith("text/csv")
+    lines = raw.decode("utf-8").splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith("started_at,brew_mode,final_weight_g,")
+    assert "2026-12-14T06:16:28Z,bbw,35.9,36.0,-0.1,34.9,1.0,3.72,27.9,24.18,1.48,1.87,balanced,Balanced,False,10hz_reg" == lines[1]
