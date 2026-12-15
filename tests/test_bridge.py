@@ -2505,3 +2505,22 @@ def test_empty_flush_auto_resets_timer_while_protecting_real_shots_and_choked_ab
     shot_stop2 = session.on_mini_write(stop_frame)
     assert shot_stop2.send_bookoo_timer == acaia.TimerAction.STOP
     assert session.timer_elapsed_sec() == pytest.approx(25.0, abs=0.05)
+
+
+@pytest.mark.asyncio
+async def test_run_probe_cmd_provides_epollable_stdin_and_strips_ansi() -> None:
+    import sys
+    from bookoo_lm_pi.diagnostics import _run_probe_cmd
+
+    # Mirrors BlueZ btmgmt's bt_shell_attach(0): epoll_ctl(ADD, stdin) fails with
+    # EPERM on /dev/null but succeeds on an open stdin pipe.
+    probe_script = (
+        "import select, sys; "
+        "ep = select.epoll(); ep.register(0, select.EPOLLIN); ep.close(); "
+        "sys.stdout.write('\\x1b[0;94mhci0: Primary controller\\x1b[0m\\n')"
+    )
+    out = await _run_probe_cmd([sys.executable, "-c", probe_script], timeout_sec=2.0)
+    assert out == "hci0: Primary controller"
+
+    timed_out = await _run_probe_cmd([sys.executable, "-c", "import time; time.sleep(5)"], timeout_sec=0.1)
+    assert timed_out is None

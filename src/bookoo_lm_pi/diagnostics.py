@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import platform
+import re
 import shutil
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -14,6 +15,7 @@ from . import __version__
 log = logging.getLogger(__name__)
 
 SENSITIVE_KEY_TOKENS = ("password", "passwd", "token", "secret", "dsn", "auth", "apikey", "api_key")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def sanitize_dict(obj: Any) -> Any:
@@ -33,17 +35,34 @@ def sanitize_dict(obj: Any) -> Any:
 
 
 async def _run_probe_cmd(cmd: list[str], timeout_sec: float = 2.0) -> Optional[str]:
+    proc: Optional[asyncio.subprocess.Process] = None
     try:
+        # Provide an open stdin PIPE instead of inheriting systemd's /dev/null:
+        # BlueZ `btmgmt` attaches fd 0 to epoll via bt_shell_attach(), which fails
+        # with EPERM on /dev/null and exits with empty output before printing.
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
-        text = (out or err).decode("utf-8", errors="replace").strip()
+        text = _ANSI_ESCAPE_RE.sub("", (out or err).decode("utf-8", errors="replace")).strip()
         return text[:1500] if text else None
     except Exception:
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         return None
+    finally:
+        if proc is not None and proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
 
 
 async def collect_bluetooth_probe(adapter: str = "hci0") -> dict[str, Any]:
