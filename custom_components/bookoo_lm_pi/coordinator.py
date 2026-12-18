@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import time
 from typing import Any
 
@@ -43,7 +44,7 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         self.base_url = normalize_base_url(host)
         self._entry = entry
-        self._session = async_get_clientsession(hass)
+        self._session = async_get_clientsession(hass, family=socket.AF_INET)
         self._sse_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._curve_shot_id: str | None = None

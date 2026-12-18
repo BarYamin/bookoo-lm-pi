@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 from typing import Any
 
 import aiohttp
@@ -33,7 +34,7 @@ class BookooLmPiConfigFlow(ConfigFlow, domain=DOMAIN):
             base_url = normalize_base_url(str(user_input.get(CONF_HOST, "")))
             default_host = base_url
             url = f"{base_url}{STATUS_PATH}"
-            session = async_get_clientsession(self.hass)
+            session = async_get_clientsession(self.hass, family=socket.AF_INET)
             timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
 
             try:
