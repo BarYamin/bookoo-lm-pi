@@ -2245,20 +2245,125 @@ def test_duplicate_timer_start_retry_preserves_virtual_timer() -> None:
     session.on_mini_subscribed()
 
     start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
+    stop_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01")
     act1 = session.on_mini_write(start_frame)
     assert acaia.build_ack(0x00) in act1.notify_frames
+    assert act1.send_bookoo_timer == acaia.TimerAction.START
     assert session.timer_running is True
 
-    # 0.8s later: Mini retries TIMER_START -> still ACKed immediately, timer must NOT reset to 0
-    now[0] = 100.8
-    act2 = session.on_mini_write(start_frame)
-    assert acaia.build_ack(0x00) in act2.notify_frames
-    assert session.timer_elapsed_sec() == pytest.approx(0.8, abs=0.01)
+    # Retries anywhere during the active brew cycle (0.8s, 2.5s, 14.0s) are ACK-only
+    for t in (100.8, 102.5, 114.0):
+        now[0] = t
+        act = session.on_mini_write(start_frame)
+        assert acaia.build_ack(0x00) in act.notify_frames
+        assert act.send_bookoo_timer is None
+        assert session.timer_elapsed_sec() == pytest.approx(t - 100.0, abs=0.01)
 
-    # After 2.5s (> 2.0s window), a fresh TIMER_START resets normally
-    now[0] = 102.5
-    session.on_mini_write(start_frame)
+    # Closing the brew cycle via TIMER STOP allows the next shot to start cleanly
+    now[0] = 125.0
+    stop_act = session.on_mini_write(stop_frame)
+    assert acaia.build_ack(0x20) in stop_act.notify_frames
+    assert stop_act.send_bookoo_timer == acaia.TimerAction.STOP
+
+    now[0] = 130.0
+    act_next = session.on_mini_write(start_frame)
+    assert act_next.send_bookoo_timer == acaia.TimerAction.START
     assert session.timer_elapsed_sec() == pytest.approx(0.0, abs=0.01)
+
+    # Safety valve: if a TIMER STOP is ever lost, >120s opens a fresh brew cycle
+    now[0] = 251.0
+    act_stale = session.on_mini_write(start_frame)
+    assert act_stale.send_bookoo_timer == acaia.TimerAction.START
+    assert session.timer_elapsed_sec() == pytest.approx(0.0, abs=0.01)
+
+
+def test_mid_shot_start_and_tare_retry_storm_only_executes_once(tmp_path) -> None:
+    from bookoo_lm_pi.shot_tracker import ShotTracker
+
+    now = [1000.0]
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0])
+    session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
+    session.on_mini_subscribed()
+
+    start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
+    stop_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01")
+    tare_frame = acaia.encode_frame(acaia.MSG_TARE, b"\x00")
+
+    def sample(t: float, grams: float, flow: float = 1.8) -> None:
+        now[0] = t
+        session.update_bookoo_measurement(bookoo.BookooMeasurement(grams, int((t - 1000.0) * 1000), 95, flow))
+
+    # Idle tare before brew cycle still works normally
+    sample(999.0, 12.0, 0.0)
+    idle_tare = session.on_mini_write(tare_frame)
+    assert idle_tare.send_bookoo_tare is True
+    assert acaia.build_ack(0x80) in idle_tare.notify_frames
+    assert acaia.build_weight_event(0.0, True) in idle_tare.notify_frames
+
+    # Replay the real-world 15 START + 7 TARE retry storm over 14.4s while weight climbs
+    sample(1000.0, 0.0, 0.0)
+    bookoo_starts = 0
+    bookoo_tares = 0
+    events = [
+        (1000.0, "start", 0.0),
+        (1001.05, "start", 0.0),
+        (1001.35, "start", 0.0),
+        (1002.40, "tare", 0.0),
+        (1003.00, "start", 0.0),
+        (1003.60, "start", 0.1),
+        (1004.35, "start", 0.4),
+        (1005.40, "tare", 1.8),
+        (1005.85, "start", 2.5),
+        (1006.60, "start", 3.9),
+        (1007.50, "start", 5.6),
+        (1008.40, "tare", 7.4),
+        (1009.00, "start", 8.6),
+        (1009.60, "start", 9.8),
+        (1010.20, "tare", 11.0),
+        (1010.80, "start", 12.2),
+        (1012.00, "tare", 14.5),
+        (1012.01, "start", 14.5),
+        (1012.60, "start", 15.7),
+        (1013.20, "tare", 16.9),
+        (1013.95, "start", 18.4),
+        (1014.40, "tare", 19.3),
+    ]
+    for t, kind, grams in events:
+        sample(t, grams, 1.9 if grams > 0 else 0.0)
+        act = session.on_mini_write(start_frame if kind == "start" else tare_frame)
+        if kind == "start":
+            assert acaia.build_ack(0x00) in act.notify_frames
+            if act.send_bookoo_timer == acaia.TimerAction.START:
+                bookoo_starts += 1
+        else:
+            assert acaia.build_ack(0x80) in act.notify_frames
+            if act.send_bookoo_tare:
+                bookoo_tares += 1
+            else:
+                assert session.weight_grams == pytest.approx(grams, abs=0.01)
+                assert acaia.build_weight_event(grams, False) in act.notify_frames
+
+    assert bookoo_starts == 1
+    assert bookoo_tares == 1
+    assert session.weight_grams == pytest.approx(19.3, abs=0.01)
+    assert session.timer_elapsed_sec() == pytest.approx(14.4, abs=0.05)
+
+    # Shot finishes normally and records full ~25s duration without mid-shot reset
+    sample(1025.0, 28.0, 1.8)
+    stop_act = session.on_mini_write(stop_frame)
+    assert stop_act.send_bookoo_timer == acaia.TimerAction.STOP
+    sample(1026.5, 28.6, 0.1)
+    sample(1030.0, 28.6, 0.0)
+    assert tracker.last_shot is not None
+    assert tracker.last_shot.valve_time_s == pytest.approx(25.0, abs=0.3)
+    assert tracker.last_shot.final_weight_g == pytest.approx(28.6, abs=0.1)
+
+    # Next brew cycle executes START and TARE cleanly once again
+    sample(1040.0, 0.0, 0.0)
+    next_start = session.on_mini_write(start_frame)
+    next_tare = session.on_mini_write(tare_frame)
+    assert next_start.send_bookoo_timer == acaia.TimerAction.START
+    assert next_tare.send_bookoo_tare is True
 
 
 @pytest.mark.asyncio

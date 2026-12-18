@@ -25,7 +25,7 @@ FRESH_TIMEOUT_SEC = 1.5
 TARE_HOLD_TIMEOUT_SEC = 0.6
 TARE_SETTLE_THRESHOLD_G = 0.3
 IDLE_KEEPALIVE_INTERVAL_MS = 200
-TIMER_START_RETRY_IGNORE_SEC = 2.0
+BREW_CYCLE_MAX_DURATION_SEC = 120.0
 EMPTY_FLUSH_MAX_GRAMS = 1.0
 EMPTY_FLUSH_MIN_DURATION_SEC = 0.2
 EMPTY_FLUSH_MAX_DURATION_SEC = 4.0
@@ -93,6 +93,7 @@ class BridgeSession:
         self._first_drop_saw_zero = False
         self._valve_open_at: float | None = None
         self._valve_max_grams = 0.0
+        self._brew_cycle_tare_done = False
         self.target_dose_g: float | None = None
         self.brew_by_time_enabled = False
         self.brew_by_time_sec = BBT_DEFAULT_TIME_SEC
@@ -313,6 +314,7 @@ class BridgeSession:
         self._first_drop_saw_zero = False
         self._valve_open_at = None
         self._valve_max_grams = 0.0
+        self._brew_cycle_tare_done = False
         self.target_dose_g = None
         self._last_ready_mode = None
         self._bbt_synth.reset()
@@ -332,10 +334,27 @@ class BridgeSession:
         self._first_drop_saw_zero = False
         self._valve_open_at = None
         self._valve_max_grams = 0.0
+        self._brew_cycle_tare_done = False
         self.target_dose_g = None
         self._last_ready_mode = None
         self._bbt_synth.reset()
         self._decoder.reset()
+
+    def _is_brew_cycle_active(self, now: float) -> bool:
+        return (
+            self._valve_open_at is not None
+            and 0.0 <= (now - self._valve_open_at) < BREW_CYCLE_MAX_DURATION_SEC
+        )
+
+    def _current_weight_notify_frame(self) -> bytes | None:
+        synth = self._bbt_synth.sample() if self._bbt_synth.active else None
+        if synth is not None:
+            return acaia.build_weight_event(synth[0], synth[1])
+        if self.is_weight_fresh():
+            return acaia.build_weight_event(self.weight_grams, self.is_stable)
+        if self.should_emit_zero_keepalive():
+            return acaia.build_weight_event(0.0, True)
+        return None
 
     def unsolicited_info_if_needed(self) -> bytes | None:
         """Real Lunar 2021 emits MSG_INFO 2.8.4 ~150 ms after subscribe if no IDENTIFY arrived."""
@@ -394,11 +413,21 @@ class BridgeSession:
                         actions.notify_frames.append(acaia.build_weight_event(0.0, True))
 
             elif isinstance(cmd, acaia.CmdTare):
+                now = self._clock()
+                if self._is_brew_cycle_active(now) and self._brew_cycle_tare_done:
+                    log.info("Ignoring duplicate mid-shot Linea Mini TARE (ACK + current weight only)")
+                    actions.notify_frames.append(acaia.build_ack(0x80))
+                    weight_frame = self._current_weight_notify_frame()
+                    if weight_frame is not None:
+                        actions.notify_frames.append(weight_frame)
+                    continue
+                if self._is_brew_cycle_active(now):
+                    self._brew_cycle_tare_done = True
                 log.info("Relay: Linea Mini TARE -> BOOKOO")
                 self.weight_grams = 0.0
                 self.flow_gps = 0.0
                 self.is_stable = True
-                self._tare_hold_until = self._clock() + TARE_HOLD_TIMEOUT_SEC
+                self._tare_hold_until = now + TARE_HOLD_TIMEOUT_SEC
                 if self._valve_open_at is not None:
                     self._valve_max_grams = 0.0
                 if self.shot_tracker is not None:
@@ -412,9 +441,19 @@ class BridgeSession:
                 if cmd.source.startswith("0x26"):
                     self.lm_gateway_mode = True
                 if cmd.action == acaia.TimerAction.START:
-                    if self._valve_open_at is None or (self._clock() - self._valve_open_at) >= TIMER_START_RETRY_IGNORE_SEC:
-                        self._valve_open_at = self._clock()
-                        self._valve_max_grams = 0.0
+                    now = self._clock()
+                    if self._is_brew_cycle_active(now):
+                        log.info(
+                            "Ignoring duplicate mid-shot Linea Mini TIMER START (%s, ACK only)",
+                            cmd.source,
+                        )
+                        actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
+                        continue
+                    if self._valve_open_at is not None:
+                        self._bbt_synth.reset()
+                    self._valve_open_at = now
+                    self._valve_max_grams = 0.0
+                    self._brew_cycle_tare_done = False
                     use_bbt = False
                     if self.brew_by_time_enabled:
                         profile = self.bbt_reference_profile()
@@ -470,6 +509,7 @@ class BridgeSession:
                             is_empty_flush = True
                         self._valve_open_at = None
                         self._valve_max_grams = 0.0
+                    self._brew_cycle_tare_done = False
                     if is_empty_flush:
                         self._awaiting_first_drop = False
                         self._first_drop_saw_zero = False
@@ -484,6 +524,10 @@ class BridgeSession:
                         actions.reset_before_start = False
                         actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
                         continue
+                elif cmd.action == acaia.TimerAction.RESET:
+                    self._valve_open_at = None
+                    self._valve_max_grams = 0.0
+                    self._brew_cycle_tare_done = False
                 if cmd.action == acaia.TimerAction.START and self.timer_start_on_first_drop:
                     if not self._awaiting_first_drop and not self._timer_running:
                         self._apply_timer(acaia.TimerAction.RESET)
@@ -500,15 +544,9 @@ class BridgeSession:
                 else:
                     self._awaiting_first_drop = False
                     self._first_drop_saw_zero = False
-                    is_dup_start = (
-                        cmd.action == acaia.TimerAction.START
-                        and self._timer_running
-                        and (self._clock() - self._timer_started_at) < TIMER_START_RETRY_IGNORE_SEC
-                    )
-                    if not is_dup_start:
-                        if cmd.reset_before_start:
-                            self._apply_timer(acaia.TimerAction.RESET)
-                        self._apply_timer(cmd.action)
+                    if cmd.reset_before_start:
+                        self._apply_timer(acaia.TimerAction.RESET)
+                    self._apply_timer(cmd.action)
                     log.info(
                         "Relay: Linea Mini TIMER %s (%s) -> BOOKOO",
                         cmd.action.label,
@@ -526,6 +564,7 @@ class BridgeSession:
                     self.stop_stream_received = True
                     self._valve_open_at = None
                     self._valve_max_grams = 0.0
+                    self._brew_cycle_tare_done = False
                     self._last_ready_mode = None
                     self._bbt_synth.reset()
                     log.info("Linea Mini STOP_STREAM (0x26 [6, 0, 0])")
