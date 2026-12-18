@@ -39,6 +39,7 @@ async def async_setup_entry(
             BookooFirstDropTimerSwitch(coordinator, entry),
             BookooBrewByTimeSwitch(coordinator, entry),
             BookooBrewByTimeFromFirstDropSwitch(coordinator, entry),
+            BookooAutoCompatibleModeSwitch(coordinator, entry),
         ]
     )
 
@@ -197,3 +198,25 @@ class BookooBrewByTimeFromFirstDropSwitch(_BookooBaseSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_post(CONFIG_PATH, {"brew_by_time_from_first_drop": False})
+
+
+class BookooAutoCompatibleModeSwitch(_BookooBaseSwitch):
+    """Automatically switches the BOOKOO scale to BBW-compatible Timing mode on connect."""
+
+    _attr_name = "BBW Auto-Guard"
+    _attr_icon = "mdi:auto-fix"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "auto_compatible_mode")
+
+    @property
+    def is_on(self) -> bool:
+        val = _bookoo(self.coordinator.data).get("auto_compatible_mode")
+        return True if val is None else bool(val)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"auto_compatible_mode": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"auto_compatible_mode": False})

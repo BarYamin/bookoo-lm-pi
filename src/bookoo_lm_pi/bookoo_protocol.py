@@ -42,9 +42,55 @@ class BookooFirmwareInfo:
     high_byte: int
     low_byte: int
     version: str = ""
-    is_beta: bool = False
+    capability_flag: int = 0
     extra_ascii: str = ""
     raw_hex: str = ""
+
+    @property
+    def major(self) -> int:
+        return (self.raw_u16 // 100) % 10
+
+    @property
+    def model_family(self) -> str:
+        if self.major == 1:
+            return "mini"
+        if self.major >= 3:
+            return "ultra"
+        return "unknown"
+
+    @property
+    def is_ultra_modern(self) -> bool:
+        return self.model_family == "ultra" and self.raw_u16 >= 320
+
+
+@dataclass(frozen=True)
+class BookooUltraFeatureInfo:
+    """Decoded BOOKOO Ultra 0x03 0x10 feature-info packet received on 0xFF11/0xFF12."""
+
+    body_color_code: int | None = None
+    weight_limit_code: int | None = None
+    auto_stop_timing: int | None = None
+    auto_stop_ratio: int | None = None
+    raw_hex: str = ""
+
+
+def mode_label(mode: int | None, model: str | None = None, flow_submode: int | None = None) -> str | None:
+    """Human-readable label for a BOOKOO operating mode ID."""
+    if mode is None:
+        return None
+    if mode == 0:
+        return "Weight"
+    if mode == 1:
+        if model == "ultra" and flow_submode == 1:
+            return "Timing (Manual)"
+        if model == "ultra" and flow_submode == 2:
+            return "Timing (Auto)"
+        return "Timing"
+    if mode == 2:
+        return "Ratio" if model == "ultra" else "Auto"
+    if mode == 3:
+        return "Auto"
+    return f"Mode {mode}"
 
 
 @dataclass(frozen=True)
@@ -178,7 +224,7 @@ def parse_firmware_version(data: bytes) -> BookooFirmwareInfo | None:
     hi, lo = data[2], data[3]
     raw_u16 = (hi << 8) | lo
     version = f"{(raw_u16 // 100) % 10}.{(raw_u16 // 10) % 10}.{raw_u16 % 10}"
-    is_beta = len(data) >= 20 and data[18] == 0x01
+    capability_flag = data[18] if len(data) >= 20 else 0
     extra_ascii = ""
     if len(data) >= 20:
         extra_bytes = bytes(b for b in data[4:18] if 32 <= b < 127)
@@ -188,8 +234,25 @@ def parse_firmware_version(data: bytes) -> BookooFirmwareInfo | None:
         high_byte=hi,
         low_byte=lo,
         version=version,
-        is_beta=is_beta,
+        capability_flag=capability_flag,
         extra_ascii=extra_ascii,
+        raw_hex=data.hex(" ").upper(),
+    )
+
+
+def parse_ultra_feature_info(data: bytes) -> BookooUltraFeatureInfo | None:
+    """Parses a 20-byte BOOKOO Ultra 0x03 0x10 feature-info packet."""
+    if len(data) < 20:
+        return None
+    if data[0] != 0x03 or data[1] != 0x10:
+        return None
+    if xor_checksum(data, len(data) - 1) != data[-1]:
+        return None
+    return BookooUltraFeatureInfo(
+        body_color_code=data[2] if data[2] in (1, 2) else None,
+        weight_limit_code=data[3] if data[3] in (1, 2) else None,
+        auto_stop_timing=data[4] if data[4] in (0, 1, 2) else None,
+        auto_stop_ratio=data[5] if data[5] in (0, 1, 2) else None,
         raw_hex=data.hex(" ").upper(),
     )
 
@@ -302,3 +365,28 @@ def cmd_get_production_sn_prefix() -> bytes:
 def cmd_get_production_sn_suffix() -> bytes:
     """Request production SN suffix (0x24 -> scale replies 12-byte 03 24 on 0xFF12)."""
     return _command(0x24)
+
+
+def cmd_get_ultra_feature_info() -> bytes:
+    """Request BOOKOO Ultra feature info (0x14 -> scale replies 20-byte 03 10 on 0xFF12)."""
+    return _command(0x14)
+
+
+def cmd_set_ultra_body_color(code: int) -> bytes:
+    """Set BOOKOO Ultra body color (0x12: 1 or 2)."""
+    return _command(0x12, 1 if int(code) == 1 else 2, 0x00)
+
+
+def cmd_set_ultra_weight_limit(code: int) -> bytes:
+    """Set BOOKOO Ultra weight limit (0x13: 1 or 2)."""
+    return _command(0x13, 1 if int(code) == 1 else 2, 0x00)
+
+
+def cmd_set_auto_stop_legacy(condition: int) -> bytes:
+    """Set auto-stop condition for Ultra <= V3.1.2 (0x0B: 0=flow stop, 1=cup removed)."""
+    return _command(0x0B, max(0, min(1, int(condition))), 0x00)
+
+
+def cmd_set_auto_stop_modern(target_mode: int, condition: int) -> bytes:
+    """Set auto-stop condition for Ultra >= V4.0.0 (0x0B: mode 1=timing/2=ratio, cond 0..2)."""
+    return _command(0x0B, 1 if int(target_mode) == 1 else 2, max(0, min(2, int(condition))))

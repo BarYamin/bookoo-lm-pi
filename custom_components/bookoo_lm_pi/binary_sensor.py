@@ -87,6 +87,18 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[BookooBinarySensorDescription, ...] = (
         is_on_fn=lambda d: int(_bookoo(d).get("released_remaining_s") or 0) > 0,
         attrs_fn=lambda d: {"remaining_s": int(_bookoo(d).get("released_remaining_s") or 0)},
     ),
+    BookooBinarySensorDescription(
+        key="bookoo_bbw_compatible",
+        translation_key="bookoo_bbw_compatible",
+        name="Scale BBW mode ready",
+        icon="mdi:check-decagram-outline",
+        is_on_fn=lambda d: bool(_bookoo(d).get("connected")) and _bookoo(d).get("bbw_compatible_mode") is True,
+        attrs_fn=lambda d: {
+            "current_mode": _bookoo(d).get("current_mode"),
+            "current_mode_label": _bookoo(d).get("current_mode_label"),
+            "enabled_modes_mask": _bookoo(d).get("enabled_modes_mask"),
+        },
+    ),
 )
 
 

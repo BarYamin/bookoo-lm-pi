@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import acaia_protocol as acaia
-from .bookoo_protocol import BookooFirmwareInfo, BookooMeasurement, BookooModeInfo, BookooSnPart
+from .bookoo_protocol import (
+    BookooFirmwareInfo,
+    BookooMeasurement,
+    BookooModeInfo,
+    BookooSnPart,
+    BookooUltraFeatureInfo,
+    mode_label,
+)
 from .shot_tracker import (
     BBT_DEFAULT_TIME_SEC,
     BBT_MAX_TIME_SEC,
@@ -82,9 +89,10 @@ class BridgeSession:
         self.flow_smoothing: bool | None = None
         self.bookoo_cmd_notify_subscribed = False
         self.bookoo_cmd_rx_source: str | None = None
+        self.bookoo_model: str | None = None
         self.bookoo_firmware_raw: int | None = None
         self.bookoo_firmware_version: str | None = None
-        self.bookoo_firmware_is_beta: bool | None = None
+        self.bookoo_firmware_capability: int | None = None
         self.bookoo_firmware_extra: str | None = None
         self.bookoo_sn_prefix: str | None = None
         self.bookoo_sn_suffix: str | None = None
@@ -94,6 +102,11 @@ class BridgeSession:
         self.bookoo_flow_submode: int | None = None
         self.bookoo_ratio_submode: int | None = None
         self.bookoo_mode_raw_hex: str | None = None
+        self.bookoo_ultra_body_color: int | None = None
+        self.bookoo_ultra_weight_limit: int | None = None
+        self.bookoo_ultra_auto_stop_timing: int | None = None
+        self.bookoo_ultra_auto_stop_ratio: int | None = None
+        self.auto_compatible_mode = True
         self.is_stable = True
         self._last_sample_at: float | None = None
         self._tare_hold_until = 0.0
@@ -301,6 +314,25 @@ class BridgeSession:
                 return True
         return False
 
+    @property
+    def valve_is_open(self) -> bool:
+        return self._valve_open_at is not None
+
+    @property
+    def is_ultra_modern(self) -> bool:
+        return self.bookoo_model == "ultra" and (self.bookoo_firmware_raw or 0) >= 320
+
+    @property
+    def bookoo_current_mode_label(self) -> str | None:
+        return mode_label(self.bookoo_current_mode, self.bookoo_model, self.bookoo_flow_submode)
+
+    def is_bbw_compatible_mode(self) -> bool | None:
+        if self.bookoo_current_mode is None:
+            return None
+        if self.is_ultra_modern:
+            return self.bookoo_current_mode == 1 and self.bookoo_flow_submode in (None, 1)
+        return self.bookoo_current_mode == 1
+
     def update_bookoo_mode_info(self, info: BookooModeInfo, source: str | None = None) -> None:
         self.bookoo_current_mode = info.current_mode
         if info.enabled_mask != 0:
@@ -316,8 +348,25 @@ class BridgeSession:
     def update_bookoo_firmware_info(self, info: BookooFirmwareInfo, source: str | None = None) -> None:
         self.bookoo_firmware_raw = info.raw_u16
         self.bookoo_firmware_version = info.version or None
-        self.bookoo_firmware_is_beta = info.is_beta
+        self.bookoo_firmware_capability = info.capability_flag
         self.bookoo_firmware_extra = info.extra_ascii or None
+        if info.model_family != "unknown":
+            self.bookoo_model = info.model_family
+        if info.extra_ascii and len(info.extra_ascii) >= 8 and info.extra_ascii.replace("-", "").isalnum():
+            self.bookoo_serial_number = info.extra_ascii
+        if source:
+            self.bookoo_cmd_rx_source = source
+
+    def update_bookoo_ultra_feature_info(self, info: BookooUltraFeatureInfo, source: str | None = None) -> None:
+        self.bookoo_model = "ultra"
+        if info.body_color_code is not None:
+            self.bookoo_ultra_body_color = info.body_color_code
+        if info.weight_limit_code is not None:
+            self.bookoo_ultra_weight_limit = info.weight_limit_code
+        if info.auto_stop_timing is not None:
+            self.bookoo_ultra_auto_stop_timing = info.auto_stop_timing
+        if info.auto_stop_ratio is not None:
+            self.bookoo_ultra_auto_stop_ratio = info.auto_stop_ratio
         if source:
             self.bookoo_cmd_rx_source = source
 
@@ -344,9 +393,10 @@ class BridgeSession:
         self.flow_smoothing = None
         self.bookoo_cmd_notify_subscribed = False
         self.bookoo_cmd_rx_source = None
+        self.bookoo_model = None
         self.bookoo_firmware_raw = None
         self.bookoo_firmware_version = None
-        self.bookoo_firmware_is_beta = None
+        self.bookoo_firmware_capability = None
         self.bookoo_firmware_extra = None
         self.bookoo_sn_prefix = None
         self.bookoo_sn_suffix = None
@@ -356,6 +406,10 @@ class BridgeSession:
         self.bookoo_flow_submode = None
         self.bookoo_ratio_submode = None
         self.bookoo_mode_raw_hex = None
+        self.bookoo_ultra_body_color = None
+        self.bookoo_ultra_weight_limit = None
+        self.bookoo_ultra_auto_stop_timing = None
+        self.bookoo_ultra_auto_stop_ratio = None
         self._last_ready_mode = None
         if self.shot_tracker is not None:
             self.shot_tracker.on_scale_disconnected()

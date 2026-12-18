@@ -80,6 +80,11 @@ async def run_daemon(
         if "ready_chime_enabled" in saved
         else True
     )
+    effective_auto_compatible_mode = (
+        bool(saved["auto_compatible_mode"])
+        if "auto_compatible_mode" in saved
+        else True
+    )
     effective_first_drop = (
         bool(saved["timer_start_on_first_drop"])
         if "timer_start_on_first_drop" in saved
@@ -96,6 +101,7 @@ async def run_daemon(
     session.ble_debug = effective_ble_debug
     session.auto_shutdown_on_standby = effective_auto_shutdown
     session.ready_chime_enabled = effective_ready_chime
+    session.auto_compatible_mode = effective_auto_compatible_mode
     session.timer_start_on_first_drop = effective_first_drop
     if effective_first_drop_threshold is not None:
         try:
@@ -165,16 +171,26 @@ async def run_daemon(
                 "flow_smoothing": session.flow_smoothing,
                 "cmd_notify_subscribed": session.bookoo_cmd_notify_subscribed,
                 "cmd_rx_source": session.bookoo_cmd_rx_source,
+                "model": session.bookoo_model,
                 "firmware_raw": session.bookoo_firmware_raw,
                 "firmware_version": session.bookoo_firmware_version,
-                "firmware_is_beta": session.bookoo_firmware_is_beta,
+                "firmware_capability": session.bookoo_firmware_capability,
                 "firmware_extra": session.bookoo_firmware_extra,
                 "serial_number": session.bookoo_serial_number,
                 "current_mode": session.bookoo_current_mode,
+                "current_mode_label": session.bookoo_current_mode_label,
+                "bbw_compatible_mode": session.is_bbw_compatible_mode(),
                 "enabled_modes_mask": session.bookoo_enabled_modes_mask,
                 "flow_submode": session.bookoo_flow_submode,
                 "ratio_submode": session.bookoo_ratio_submode,
                 "mode_raw_hex": session.bookoo_mode_raw_hex,
+                "auto_compatible_mode": session.auto_compatible_mode,
+                "ultra": {
+                    "body_color_code": session.bookoo_ultra_body_color,
+                    "weight_limit_code": session.bookoo_ultra_weight_limit,
+                    "auto_stop_timing": session.bookoo_ultra_auto_stop_timing,
+                    "auto_stop_ratio": session.bookoo_ultra_auto_stop_ratio,
+                },
                 "released_remaining_s": bookoo_client.release_remaining_sec(),
             },
             "mini": {
@@ -248,6 +264,17 @@ async def run_daemon(
             "ENABLED" if session.ready_chime_enabled else "DISABLED",
         )
         return session.ready_chime_enabled
+
+    async def _set_auto_compatible_mode(enabled: bool) -> bool:
+        session.auto_compatible_mode = bool(enabled)
+        _update_state(state_file, {"auto_compatible_mode": session.auto_compatible_mode})
+        log.info(
+            "BOOKOO BBW auto-guard (auto-switch to Timing mode): %s",
+            "ENABLED" if session.auto_compatible_mode else "DISABLED",
+        )
+        if session.auto_compatible_mode and bookoo_client.is_connected:
+            await bookoo_client.ensure_compatible_mode()
+        return session.auto_compatible_mode
 
     async def _set_timer_start_on_first_drop(enabled: bool) -> bool:
         session.timer_start_on_first_drop = enabled
@@ -345,6 +372,11 @@ async def run_daemon(
             refresh_bookoo_mode=bookoo_client.request_mode_config,
             switch_bookoo_mode=bookoo_client.send_switch_mode,
             set_bookoo_mode_visibility=bookoo_client.send_mode_visibility,
+            set_bookoo_mode_enabled=bookoo_client.set_mode_enabled,
+            set_auto_compatible_mode=_set_auto_compatible_mode,
+            set_bookoo_ultra_weight_limit=bookoo_client.send_ultra_weight_limit,
+            set_bookoo_ultra_body_color=bookoo_client.send_ultra_body_color,
+            set_bookoo_ultra_auto_stop=bookoo_client.send_ultra_auto_stop,
             release_bookoo=bookoo_client.release_scale,
             resume_bookoo=bookoo_client.resume_scale,
             set_advertise_name=_set_name,

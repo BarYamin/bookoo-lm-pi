@@ -2663,14 +2663,15 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert parsed_ultra.flow_submode == 1
     assert parsed_ultra.ratio_submode == 2
 
-    fw_body = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"20261218\x00\x00\x00\x00\x00\x00" + bytes([0x01])
+    fw_body = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"SN2400c422831d" + bytes([0x01])
     fw_pkt = fw_body + bytes([bookoo.xor_checksum(fw_body)])
     parsed_fw = bookoo.parse_firmware_version(fw_pkt)
     assert parsed_fw is not None
     assert parsed_fw.raw_u16 == 143
     assert parsed_fw.version == "1.4.3"
-    assert parsed_fw.is_beta is True
-    assert parsed_fw.extra_ascii == "20261218"
+    assert parsed_fw.model_family == "mini"
+    assert parsed_fw.capability_flag == 1
+    assert parsed_fw.extra_ascii == "SN2400c422831d"
 
     sn1_body = bytes([0x03, 0x23]) + b"BKMINI260"
     sn1_pkt = sn1_body + bytes([bookoo.xor_checksum(sn1_body)])
@@ -2678,6 +2679,9 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     sn2_pkt = sn2_body + bytes([bookoo.xor_checksum(sn2_body)])
     assert bookoo.parse_production_sn_part(sn1_pkt).text == "BKMINI260"
     assert bookoo.parse_production_sn_part(sn2_pkt).text == "123456789"
+    # Unprogrammed 0xFF SN slots are rejected
+    ff_sn = bytes([0x03, 0x23] + [0xFF] * 9)
+    assert bookoo.parse_production_sn_part(ff_sn + bytes([bookoo.xor_checksum(ff_sn)])) is None
 
     # 3) BookooBleClient handles both 0xFF11 stream-parser routing and 0xFF12 notifications
     session = BridgeSession()
@@ -2685,16 +2689,18 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     # 20-byte 03 0C & 03 0E arriving on 0xFF11 are routed via BookooStreamParser callback
     assert client._parser.feed(fw_pkt) == []
     assert client._parser.feed(mini_mode_pkt) == []
+    assert session.bookoo_model == "mini"
     assert session.bookoo_firmware_raw == 143
     assert session.bookoo_firmware_version == "1.4.3"
-    assert session.bookoo_firmware_is_beta is True
-    assert session.bookoo_firmware_extra == "20261218"
+    assert session.bookoo_firmware_capability == 1
+    assert session.bookoo_serial_number == "SN2400c422831d"
     assert session.bookoo_cmd_rx_source == "0xFF11"
     assert session.bookoo_current_mode == 1
+    assert session.bookoo_current_mode_label == "Timing"
+    assert session.is_bbw_compatible_mode() is True
     assert session.bookoo_enabled_modes_mask == 0x07
 
     client._handle_cmd_notify(sn1_pkt, source="0xFF12")
-    assert session.bookoo_serial_number is None
     client._handle_cmd_notify(sn2_pkt, source="0xFF12")
     assert session.bookoo_serial_number == "BKMINI260123456789"
     assert session.bookoo_cmd_rx_source == "0xFF12"
@@ -2702,6 +2708,8 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     zero_mask_body = bytes([0x03, 0x0E, 0x02, 0x00] + [0x00] * 15)
     client._handle_cmd_notify(zero_mask_body + bytes([bookoo.xor_checksum(zero_mask_body)]))
     assert session.bookoo_current_mode == 2
+    assert session.bookoo_current_mode_label == "Auto"
+    assert session.is_bbw_compatible_mode() is False
     assert session.bookoo_enabled_modes_mask == 0x07  # 0x00 ignored per official app guard
 
     session.mark_bookoo_disconnected()
@@ -2710,9 +2718,10 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert session.bookoo_firmware_raw is None
     assert session.bookoo_firmware_version is None
     assert session.bookoo_serial_number is None
+    assert session.bookoo_model is None
 
     # 4) Web portal mode test API endpoints
-    calls: list[tuple[str, tuple[int, ...]]] = []
+    calls: list[tuple[str, tuple[object, ...]]] = []
 
     async def _noop(*_a, **_kw):
         return True
@@ -2721,12 +2730,28 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
         calls.append(("refresh", ()))
         return True
 
-    async def _switch(mode: int, submode: int) -> bool:
+    async def _switch(mode: int, submode: int | None) -> bool:
         calls.append(("switch", (mode, submode)))
         return True
 
     async def _vis(a1: int, a2: int) -> bool:
         calls.append(("visibility", (a1, a2)))
+        return True
+
+    async def _vis_en(mode: int, en: bool) -> bool:
+        calls.append(("visibility_enabled", (mode, en)))
+        return True
+
+    async def _ultra_wl(code: int) -> bool:
+        calls.append(("ultra_wl", (code,)))
+        return True
+
+    async def _ultra_bc(code: int) -> bool:
+        calls.append(("ultra_bc", (code,)))
+        return True
+
+    async def _ultra_as(cond: int, tm: int) -> bool:
+        calls.append(("ultra_as", (cond, tm)))
         return True
 
     srv = WebPortalServer(
@@ -2744,6 +2769,10 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
             refresh_bookoo_mode=_refresh,
             switch_bookoo_mode=_switch,
             set_bookoo_mode_visibility=_vis,
+            set_bookoo_mode_enabled=_vis_en,
+            set_bookoo_ultra_weight_limit=_ultra_wl,
+            set_bookoo_ultra_body_color=_ultra_bc,
+            set_bookoo_ultra_auto_stop=_ultra_as,
         ),
         port=0,
     )
@@ -2753,4 +2782,116 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert st == "200 OK" and json.loads(body) == {"ok": True, "mode": 1, "submode": 0}
     st, _, body = await srv._dispatch("POST", "/api/bookoo/mode/visibility", b'{"arg1":3,"arg2":0}')
     assert st == "200 OK" and json.loads(body) == {"ok": True, "arg1": 3, "arg2": 0}
-    assert calls == [("refresh", ()), ("switch", (1, 0)), ("visibility", (3, 0))]
+    st, _, body = await srv._dispatch("POST", "/api/bookoo/mode/visibility", b'{"mode":0,"enabled":true}')
+    assert st == "200 OK" and json.loads(body) == {"ok": True, "mode": 0, "enabled": True}
+    st, _, body = await srv._dispatch(
+        "POST", "/api/bookoo/ultra", b'{"weight_limit_code":2,"body_color_code":1,"auto_stop_timing":2}'
+    )
+    assert st == "200 OK" and json.loads(body)["ok"] is True
+    assert calls == [
+        ("refresh", ()),
+        ("switch", (1, 0)),
+        ("visibility", (3, 0)),
+        ("visibility_enabled", (0, True)),
+        ("ultra_wl", (2,)),
+        ("ultra_bc", (1,)),
+        ("ultra_as", (2, 1)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_bbw_auto_guard_fw_aware_commands_and_ultra_features() -> None:
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    class _FakeBleClient:
+        is_connected = True
+
+    def _drain_queue(c: BookooBleClient) -> list[tuple[str, bytes]]:
+        out: list[tuple[str, bytes]] = []
+        while not c._cmd_queue.empty():
+            lbl, payload, _ = c._cmd_queue.get_nowait()
+            out.append((lbl, payload))
+        return out
+
+    # 1) Mini v1.4.3: BBW auto-guard enables hidden Timing bit (0x02) + switches to Timing (0x01, 0x00)
+    session = BridgeSession()
+    client = BookooBleClient(session)
+    client._client = _FakeBleClient()
+
+    fw_mini_143 = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"SN2400c422831d" + bytes([0x01])
+    client._handle_cmd_notify(fw_mini_143 + bytes([bookoo.xor_checksum(fw_mini_143)]))
+    assert _drain_queue(client) == []  # SN already in 03 0C -> no redundant 0x23/0x24
+
+    # Mini in Weight-only (mode=0) with only bit 0 enabled (mask=0x01)
+    bad_mode = bytes([0x03, 0x0E, 0x00, 0x01] + [0x00] * 15)
+    client._handle_cmd_notify(bad_mode + bytes([bookoo.xor_checksum(bad_mode)]))
+    sent = _drain_queue(client)
+    assert [p for _, p in sent] == [
+        bookoo.cmd_set_mode_visibility(1, 1),
+        bookoo.cmd_switch_mode(1, 0),
+        bookoo.cmd_get_mode_config(),
+    ]
+
+    # Firmware-aware Mini v1.4.3 shutdown/standby sends ONLY modern 0x15 / 0x25 (no v1.4.2 legacy)
+    await client.send_shutdown()
+    assert [p for _, p in _drain_queue(client)] == [bookoo.cmd_shutdown()]
+    await client.send_reset_standby()
+    assert [p for _, p in _drain_queue(client)] == [bookoo.cmd_reset_standby_countdown()]
+
+    # Mini v1.4.2 sends ONLY legacy 0x11 / 0x12
+    fw_mini_142 = bytes([0x03, 0x0C, 0x00, 0x8E] + [0x00] * 15)
+    client._handle_cmd_notify(fw_mini_142 + bytes([bookoo.xor_checksum(fw_mini_142)]))
+    _drain_queue(client)
+    await client.send_shutdown()
+    assert [p for _, p in _drain_queue(client)] == [bookoo.cmd_shutdown_legacy()]
+    await client.send_reset_standby()
+    assert [p for _, p in _drain_queue(client)] == [bookoo.cmd_reset_standby_countdown_legacy()]
+
+    # Mode visibility refuses hiding last remaining mode
+    session.bookoo_enabled_modes_mask = 0x02
+    with pytest.raises(ValueError):
+        await client.set_mode_enabled(1, False)
+
+    # 2) Ultra v4.0.1: auto-probes 0x14 + 0x23/0x24, parses 03 10, uses submode=1 & bitmask 0x0E, clamps beep 0..3
+    session_u = BridgeSession()
+    client_u = BookooBleClient(session_u)
+    client_u._client = _FakeBleClient()
+
+    fw_ultra = bytes([0x03, 0x0C, 0x01, 0x91] + [0x00] * 15)  # 401 -> v4.0.1
+    client_u._handle_cmd_notify(fw_ultra + bytes([bookoo.xor_checksum(fw_ultra)]))
+    assert session_u.bookoo_model == "ultra"
+    assert session_u.bookoo_firmware_version == "4.0.1"
+    assert session_u.is_ultra_modern is True
+    sent_u = [p for _, p in _drain_queue(client_u)]
+    assert bookoo.cmd_get_ultra_feature_info() in sent_u
+    assert bookoo.cmd_get_production_sn_prefix() in sent_u
+
+    # Parse 03 10 Ultra feature info
+    feat_body = bytes([0x03, 0x10, 0x02, 0x01, 0x02, 0x01] + [0x00] * 13)
+    client_u._handle_cmd_notify(feat_body + bytes([bookoo.xor_checksum(feat_body)]))
+    assert session_u.bookoo_ultra_body_color == 2
+    assert session_u.bookoo_ultra_weight_limit == 1
+    assert session_u.bookoo_ultra_auto_stop_timing == 2
+    assert session_u.bookoo_ultra_auto_stop_ratio == 1
+
+    # Ultra in Timing-Automatic submode (mode=1, flow_sub=2, mask=0x05) -> auto-guard sets mask 0x07 + 0x0C(1,1)
+    ultra_auto = bytes([0x03, 0x0E, 0x01, 0x05, 0x02, 0x01])
+    client_u._handle_cmd_notify(ultra_auto + bytes([bookoo.xor_checksum(ultra_auto)]))
+    assert [p for _, p in _drain_queue(client_u)] == [
+        bookoo.cmd_set_mode_visibility(0x07, 0x00),
+        bookoo.cmd_switch_mode(1, 1),
+        bookoo.cmd_get_mode_config(),
+    ]
+
+    # Ultra v4.0.1 clamps beep to 0..3 and never sends Mini v1.4.2 0x11/0x12
+    await client_u.send_beep_level(5)
+    assert [p for _, p in _drain_queue(client_u)] == [bookoo.cmd_beep_level(3)]
+    await client_u.send_shutdown()
+    assert [p for _, p in _drain_queue(client_u)] == [bookoo.cmd_shutdown()]
+    await client_u.send_reset_standby()
+    assert [p for _, p in _drain_queue(client_u)] == [bookoo.cmd_reset_standby_countdown()]
+    await client_u.send_ultra_auto_stop(2, target_mode=1)
+    assert [p for _, p in _drain_queue(client_u)] == [
+        bookoo.cmd_set_auto_stop_modern(1, 2),
+        bookoo.cmd_get_ultra_feature_info(),
+    ]

@@ -68,8 +68,13 @@ class PortalCallbacks:
     set_bookoo_smoothing: Optional[Callable[[bool], Awaitable[bool]]] = None
     shutdown_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     refresh_bookoo_mode: Optional[Callable[[], Awaitable[bool]]] = None
-    switch_bookoo_mode: Optional[Callable[[int, int], Awaitable[bool]]] = None
+    switch_bookoo_mode: Optional[Callable[[int, Optional[int]], Awaitable[bool]]] = None
     set_bookoo_mode_visibility: Optional[Callable[[int, int], Awaitable[bool]]] = None
+    set_bookoo_mode_enabled: Optional[Callable[[int, bool], Awaitable[bool]]] = None
+    set_auto_compatible_mode: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_bookoo_ultra_weight_limit: Optional[Callable[[int], Awaitable[bool]]] = None
+    set_bookoo_ultra_body_color: Optional[Callable[[int], Awaitable[bool]]] = None
+    set_bookoo_ultra_auto_stop: Optional[Callable[[int, int], Awaitable[bool]]] = None
     release_bookoo: Optional[Callable[[float], Awaitable[int]]] = None
     resume_bookoo: Optional[Callable[[], Awaitable[None]]] = None
     ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
@@ -368,6 +373,60 @@ PORTAL_HTML = """<!doctype html>
       <span>Chime BOOKOO when BBW/BBT ready <span class="sub">(1 beep = BBW · 2 beeps = BBT)</span></span>
     </label>
     <label class="toggle-row">
+      <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
+      <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>
+    </label>
+    <div id="bkModeSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
+      <div class="ctl-row" style="margin-top:0">
+        <span>Scale mode <strong id="bkModeBadge" style="color:var(--cyan);margin-left:4px">--</strong></span>
+        <div class="ctl-right">
+          <select id="bkModeSelect" onchange="switchBookooMode(this.value)">
+            <option value="0">Weight</option>
+            <option value="1">Timing (BBW)</option>
+            <option value="2" id="bkModeOpt2">Auto</option>
+          </select>
+        </div>
+      </div>
+      <div class="sub" style="margin:6px 0 4px">Enabled modes on scale:</div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:13px">
+        <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis0" onchange="toggleBookooModeVis(0, this.checked)" /> Weight</label>
+        <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis1" onchange="toggleBookooModeVis(1, this.checked)" /> Timing (BBW)</label>
+        <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis2" onchange="toggleBookooModeVis(2, this.checked)" /> <span id="modeVis2Lbl">Auto</span></label>
+        <label id="modeVis3Wrap" style="display:none;align-items:center;gap:5px"><input type="checkbox" id="modeVis3" onchange="toggleBookooModeVis(3, this.checked)" /> Auto</label>
+      </div>
+    </div>
+    <div id="bkUltraSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
+      <div class="sub" style="margin-bottom:4px;color:var(--cyan)">BOOKOO Ultra Settings</div>
+      <div class="ctl-row">
+        <span>Weight limit</span>
+        <div class="ctl-right">
+          <select id="ultraWeightLimitSel" onchange="setUltraSetting({weight_limit_code: Number(this.value)})">
+            <option value="1">Limit 1</option>
+            <option value="2">Limit 2</option>
+          </select>
+        </div>
+      </div>
+      <div class="ctl-row">
+        <span>Body color</span>
+        <div class="ctl-right">
+          <select id="ultraBodyColorSel" onchange="setUltraSetting({body_color_code: Number(this.value)})">
+            <option value="1">Color 1</option>
+            <option value="2">Color 2</option>
+          </select>
+        </div>
+      </div>
+      <div class="ctl-row">
+        <span>Auto-stop (Timing)</span>
+        <div class="ctl-right">
+          <select id="ultraAutoStopSel" onchange="setUltraSetting({auto_stop_timing: Number(this.value)})">
+            <option value="0">0 · Flow stop</option>
+            <option value="1">1 · Cup/filter removed</option>
+            <option value="2">2 · Server removed</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <label class="toggle-row">
       <input type="checkbox" id="firstDropCheck" onchange="toggleFirstDrop(this.checked)" />
       <span>Start scale timer on 1st drop <span class="sub">(OFF = sync with machine valve)</span></span>
     </label>
@@ -600,11 +659,53 @@ async function poll() {
     bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : ((d.bookoo.bound_mac && !releaseActive) ? 'wait' : ''));
     document.getElementById('forgetBtn').disabled = !d.bookoo.bound_mac;
     document.getElementById('bkTitle').textContent = d.bookoo.bound_name ? `BOOKOO · ${d.bookoo.bound_name}` : 'BOOKOO Scale';
+    const bkMeta = [];
+    if (d.bookoo.model) bkMeta.push(d.bookoo.model === 'ultra' ? 'Ultra' : 'Mini');
+    if (d.bookoo.firmware_version) bkMeta.push(`v${d.bookoo.firmware_version}`);
+    if (d.bookoo.current_mode_label) bkMeta.push(d.bookoo.current_mode_label);
+    if (d.bookoo.serial_number) bkMeta.push(d.bookoo.serial_number);
+    const bkMetaStr = bkMeta.length ? ` · ${bkMeta.join(' · ')}` : '';
     document.getElementById('bkSub').textContent = releaseActive
       ? `Released for official BOOKOO app (${fmtCountdown(relRem)} left)`
       : (d.bookoo.connected
-        ? `Connected (${d.bookoo.battery}%) · ${d.bookoo.bound_mac || ''}`
+        ? `Connected (${d.bookoo.battery}%)${bkMetaStr} · ${d.bookoo.bound_mac || ''}`
         : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired — click Scan BOOKOO to choose one'));
+    document.getElementById('autoCompatibleModeCheck').checked = d.bookoo.auto_compatible_mode !== false;
+    const bkModeSec = document.getElementById('bkModeSection');
+    const hasMode = bkConn && d.bookoo.current_mode !== null && d.bookoo.current_mode !== undefined;
+    bkModeSec.style.display = hasMode ? 'block' : 'none';
+    if (hasMode) {
+      const isUltra = d.bookoo.model === 'ultra';
+      document.getElementById('bkModeOpt2').textContent = isUltra ? 'Ratio' : 'Auto';
+      document.getElementById('modeVis2Lbl').textContent = isUltra ? 'Ratio' : 'Auto';
+      document.getElementById('modeVis3Wrap').style.display = isUltra ? 'flex' : 'none';
+      const badge = document.getElementById('bkModeBadge');
+      badge.textContent = d.bookoo.current_mode_label || `Mode ${d.bookoo.current_mode}`;
+      badge.style.color = d.bookoo.bbw_compatible_mode === false ? 'var(--amber)' : 'var(--green)';
+      const mSel = document.getElementById('bkModeSelect');
+      if (document.activeElement !== mSel) mSel.value = String(d.bookoo.current_mode);
+      const mask = d.bookoo.enabled_modes_mask;
+      if (mask !== null && mask !== undefined) {
+        [0, 1, 2, 3].forEach(idx => {
+          const el = document.getElementById(`modeVis${idx}`);
+          if (el) el.checked = ((mask >> idx) & 1) === 1;
+        });
+      }
+    }
+    const bkUltraSec = document.getElementById('bkUltraSection');
+    const showUltra = bkConn && d.bookoo.model === 'ultra';
+    bkUltraSec.style.display = showUltra ? 'block' : 'none';
+    if (showUltra && d.bookoo.ultra) {
+      const u = d.bookoo.ultra;
+      const wl = document.getElementById('ultraWeightLimitSel');
+      if (u.weight_limit_code && document.activeElement !== wl) wl.value = String(u.weight_limit_code);
+      const bc = document.getElementById('ultraBodyColorSel');
+      if (u.body_color_code && document.activeElement !== bc) bc.value = String(u.body_color_code);
+      const ast = document.getElementById('ultraAutoStopSel');
+      if (u.auto_stop_timing !== null && u.auto_stop_timing !== undefined && document.activeElement !== ast) {
+        ast.value = String(u.auto_stop_timing);
+      }
+    }
 
     const lmDot = document.getElementById('lmDot');
     lmDot.className = 'dot ' + (d.mini.connected ? 'ok' : ((d.mini.advertising || d.mini.client_subscribed) ? 'wait' : ''));
@@ -1348,6 +1449,50 @@ async function shutdownScale() {
   poll();
 }
 
+async function toggleAutoCompatibleMode(enabled) {
+  const r = await fetch('/api/config', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ auto_compatible_mode: !!enabled })
+  });
+  const d = await r.json();
+  toast(d.auto_compatible_mode ? 'BBW Auto-Guard enabled' : 'BBW Auto-Guard disabled');
+  poll();
+}
+
+async function switchBookooMode(modeVal) {
+  const r = await fetch('/api/bookoo/mode/switch', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ mode: Number(modeVal) })
+  });
+  const d = await r.json();
+  toast(d.ok ? 'Switched BOOKOO scale mode' : (d.error || 'Failed to switch mode'));
+  poll();
+}
+
+async function toggleBookooModeVis(modeIdx, enabled) {
+  const r = await fetch('/api/bookoo/mode/visibility', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ mode: Number(modeIdx), enabled: !!enabled })
+  });
+  const d = await r.json();
+  toast(r.ok && d.ok ? 'Updated BOOKOO mode visibility' : (d.error || 'Could not update mode visibility'));
+  poll();
+}
+
+async function setUltraSetting(payload) {
+  const r = await fetch('/api/bookoo/ultra', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const d = await r.json();
+  toast(r.ok && d.ok ? 'Updated BOOKOO Ultra setting' : (d.error || 'Failed to update Ultra setting'));
+  poll();
+}
+
 async function toggleRelease() {
   const url = releaseActive ? '/api/bookoo/resume' : '/api/bookoo/release';
   const opts = releaseActive
@@ -1909,18 +2054,35 @@ class WebPortalServer:
                 return self._json_err("400 Bad Request", "mode is required (integer 0..255)")
             try:
                 mode_val = max(0, min(255, int(req.get("mode"))))
-                submode_val = max(0, min(255, int(req.get("submode", 0))))
+                submode_val = (
+                    max(0, min(255, int(req.get("submode"))))
+                    if "submode" in req and req.get("submode") is not None
+                    else None
+                )
             except (TypeError, ValueError):
                 return self._json_err("400 Bad Request", "mode and submode must be integers 0..255")
             ok = await self._cb.switch_bookoo_mode(mode_val, submode_val)
             return self._json_ok({"ok": ok, "mode": mode_val, "submode": submode_val})
 
         if method == "POST" and path == "/api/bookoo/mode/visibility":
+            req = self._parse_json(body)
+            if "mode" in req and "enabled" in req:
+                if self._cb.set_bookoo_mode_enabled is None:
+                    return self._json_err("501 Not Implemented", "Mode visibility unavailable")
+                try:
+                    mode_idx = max(0, min(7, int(req.get("mode"))))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "mode must be an integer 0..7")
+                enabled_flag = bool(req.get("enabled"))
+                try:
+                    ok = await self._cb.set_bookoo_mode_enabled(mode_idx, enabled_flag)
+                except ValueError as exc:
+                    return self._json_err("400 Bad Request", str(exc))
+                return self._json_ok({"ok": ok, "mode": mode_idx, "enabled": enabled_flag})
             if self._cb.set_bookoo_mode_visibility is None:
                 return self._json_err("501 Not Implemented", "Mode visibility unavailable")
-            req = self._parse_json(body)
             if "arg1" not in req:
-                return self._json_err("400 Bad Request", "arg1 is required (integer 0..255)")
+                return self._json_err("400 Bad Request", "Specify mode+enabled or arg1 (0..255)")
             try:
                 arg1 = max(0, min(255, int(req.get("arg1"))))
                 arg2 = max(0, min(255, int(req.get("arg2", 0))))
@@ -1928,6 +2090,61 @@ class WebPortalServer:
                 return self._json_err("400 Bad Request", "arg1 and arg2 must be integers 0..255")
             ok = await self._cb.set_bookoo_mode_visibility(arg1, arg2)
             return self._json_ok({"ok": ok, "arg1": arg1, "arg2": arg2})
+
+        if method == "POST" and path == "/api/bookoo/ultra":
+            req = self._parse_json(body)
+            resp_u: dict[str, Any] = {"ok": True}
+            applied_u = False
+            if "weight_limit_code" in req:
+                if self._cb.set_bookoo_ultra_weight_limit is None:
+                    return self._json_err("501 Not Implemented", "Ultra weight limit unavailable")
+                try:
+                    wl = int(req.get("weight_limit_code"))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "weight_limit_code must be 1 or 2")
+                if wl not in (1, 2):
+                    return self._json_err("400 Bad Request", "weight_limit_code must be 1 or 2")
+                resp_u["weight_limit_code"] = wl
+                resp_u["ok"] = resp_u["ok"] and await self._cb.set_bookoo_ultra_weight_limit(wl)
+                applied_u = True
+            if "body_color_code" in req:
+                if self._cb.set_bookoo_ultra_body_color is None:
+                    return self._json_err("501 Not Implemented", "Ultra body color unavailable")
+                try:
+                    bc = int(req.get("body_color_code"))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "body_color_code must be 1 or 2")
+                if bc not in (1, 2):
+                    return self._json_err("400 Bad Request", "body_color_code must be 1 or 2")
+                resp_u["body_color_code"] = bc
+                resp_u["ok"] = resp_u["ok"] and await self._cb.set_bookoo_ultra_body_color(bc)
+                applied_u = True
+            if "auto_stop_timing" in req:
+                if self._cb.set_bookoo_ultra_auto_stop is None:
+                    return self._json_err("501 Not Implemented", "Ultra auto-stop unavailable")
+                try:
+                    cond = max(0, min(2, int(req.get("auto_stop_timing"))))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "auto_stop_timing must be 0..2")
+                resp_u["auto_stop_timing"] = cond
+                resp_u["ok"] = resp_u["ok"] and await self._cb.set_bookoo_ultra_auto_stop(cond, 1)
+                applied_u = True
+            if "auto_stop_ratio" in req:
+                if self._cb.set_bookoo_ultra_auto_stop is None:
+                    return self._json_err("501 Not Implemented", "Ultra auto-stop unavailable")
+                try:
+                    cond_r = max(0, min(2, int(req.get("auto_stop_ratio"))))
+                except (TypeError, ValueError):
+                    return self._json_err("400 Bad Request", "auto_stop_ratio must be 0..2")
+                resp_u["auto_stop_ratio"] = cond_r
+                resp_u["ok"] = resp_u["ok"] and await self._cb.set_bookoo_ultra_auto_stop(cond_r, 2)
+                applied_u = True
+            if not applied_u:
+                return self._json_err(
+                    "400 Bad Request",
+                    "Specify weight_limit_code, body_color_code, auto_stop_timing, or auto_stop_ratio",
+                )
+            return self._json_ok(resp_u)
 
         if method == "POST" and path == "/api/bookoo/release":
             if self._cb.release_bookoo is None:
@@ -1971,6 +2188,10 @@ class WebPortalServer:
             if "ready_chime_enabled" in req and self._cb.set_ready_chime_enabled is not None:
                 resp["ready_chime_enabled"] = await self._cb.set_ready_chime_enabled(
                     bool(req.get("ready_chime_enabled"))
+                )
+            if "auto_compatible_mode" in req and self._cb.set_auto_compatible_mode is not None:
+                resp["auto_compatible_mode"] = await self._cb.set_auto_compatible_mode(
+                    bool(req.get("auto_compatible_mode"))
                 )
             if "timer_start_on_first_drop" in req and self._cb.set_timer_start_on_first_drop is not None:
                 resp["timer_start_on_first_drop"] = await self._cb.set_timer_start_on_first_drop(
@@ -2087,11 +2308,17 @@ class WebPortalServer:
             bookoo.get("standby_minutes"),
             bookoo.get("buzzer_level"),
             bookoo.get("flow_smoothing"),
+            bookoo.get("model"),
             bookoo.get("firmware_raw"),
             bookoo.get("firmware_version"),
             bookoo.get("serial_number"),
             bookoo.get("current_mode"),
+            bookoo.get("bbw_compatible_mode"),
             bookoo.get("enabled_modes_mask"),
+            bookoo.get("auto_compatible_mode"),
+            (bookoo.get("ultra") or {}).get("weight_limit_code"),
+            (bookoo.get("ultra") or {}).get("body_color_code"),
+            (bookoo.get("ultra") or {}).get("auto_stop_timing"),
             bool((bookoo.get("released_remaining_s") or 0) > 0),
             bool(mini.get("advertising")),
             bool(mini.get("connected")),

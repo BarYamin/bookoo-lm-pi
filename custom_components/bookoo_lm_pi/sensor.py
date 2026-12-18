@@ -144,6 +144,47 @@ def _battery_value(data: dict[str, Any]) -> int | None:
     return int(raw) if raw is not None else None
 
 
+def _scale_mode_value(data: dict[str, Any]) -> str | None:
+    bookoo = _bookoo(data)
+    if not bookoo.get("connected"):
+        return None
+    label = bookoo.get("current_mode_label")
+    if label:
+        return str(label)
+    raw = bookoo.get("current_mode")
+    return f"Mode {raw}" if raw is not None else None
+
+
+def _scale_mode_attrs(data: dict[str, Any]) -> dict[str, Any]:
+    bookoo = _bookoo(data)
+    return {
+        "current_mode": bookoo.get("current_mode"),
+        "enabled_modes_mask": bookoo.get("enabled_modes_mask"),
+        "bbw_compatible_mode": bookoo.get("bbw_compatible_mode"),
+        "flow_submode": bookoo.get("flow_submode"),
+        "ratio_submode": bookoo.get("ratio_submode"),
+        "model": bookoo.get("model"),
+    }
+
+
+def _scale_firmware_value(data: dict[str, Any]) -> str | None:
+    bookoo = _bookoo(data)
+    ver = bookoo.get("firmware_version")
+    return str(ver) if ver else None
+
+
+def _scale_firmware_attrs(data: dict[str, Any]) -> dict[str, Any]:
+    bookoo = _bookoo(data)
+    return {
+        "model": bookoo.get("model"),
+        "serial_number": bookoo.get("serial_number"),
+        "firmware_raw": bookoo.get("firmware_raw"),
+        "firmware_capability": bookoo.get("firmware_capability"),
+        "cmd_rx_source": bookoo.get("cmd_rx_source"),
+        "ultra": bookoo.get("ultra"),
+    }
+
+
 def _version_attrs(data: dict[str, Any]) -> dict[str, Any]:
     bookoo = _bookoo(data)
     mini = _mini(data)
@@ -253,6 +294,23 @@ SENSOR_DESCRIPTIONS: tuple[BookooSensorDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=_bbt_readiness_value,
         attrs_fn=_bbt_readiness_attrs,
+    ),
+    BookooSensorDescription(
+        key="scale_mode",
+        translation_key="scale_mode",
+        name="Scale mode",
+        icon="mdi:tune-variant",
+        value_fn=_scale_mode_value,
+        attrs_fn=_scale_mode_attrs,
+    ),
+    BookooSensorDescription(
+        key="scale_firmware",
+        translation_key="scale_firmware",
+        name="Scale firmware",
+        icon="mdi:chip",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=_scale_firmware_value,
+        attrs_fn=_scale_firmware_attrs,
     ),
 )
 

@@ -97,6 +97,9 @@ class BookooBleClient:
         self._last_tare_written_at: float = 0.0
         self._last_timer_start_tx_at: float = 0.0
         self._last_write_at: float = 0.0
+        self._auto_mode_attempts: int = 0
+        self._ultra_feature_probed: bool = False
+        self._sn_probed: bool = False
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -142,15 +145,20 @@ class BookooBleClient:
     async def send_tare_and_start(self) -> bool:
         return self._enqueue("TARE_START", bookoo.cmd_tare_and_start(), 0.0)
 
+    def _max_beep_level(self) -> int:
+        if self._session.bookoo_model == "ultra" and (self._session.bookoo_firmware_raw or 0) >= 400:
+            return 3
+        return 5
+
     async def send_beep_level(self, level: int) -> bool:
-        clamped = max(0, min(5, int(level)))
+        clamped = max(0, min(self._max_beep_level(), int(level)))
         return self._enqueue(f"BEEP({clamped})", bookoo.cmd_beep_level(clamped), 0.0)
 
     def _enqueue_ready_chime(self, beeps: int) -> bool:
         lvl = self._session.buzzer_level
         if beeps <= 0 or lvl is None or lvl <= 0:
             return False
-        clamped_lvl = max(1, min(5, int(lvl)))
+        clamped_lvl = max(1, min(self._max_beep_level(), int(lvl)))
         clamped_beeps = max(1, min(3, int(beeps)))
         mode_label = (self._session.ready_mode or "bbw").upper()
         ok = False
@@ -184,42 +192,178 @@ class BookooBleClient:
         )
 
     async def send_shutdown(self) -> bool:
-        # Send v1.4.3+ (0x15) first, then v1.4.2 legacy (0x11) after 80ms if still connected
+        model = self._session.bookoo_model
+        fw = self._session.bookoo_firmware_raw
+        if model == "mini" and fw == 142:
+            return self._enqueue("SHUTDOWN_V142(0x11)", bookoo.cmd_shutdown_legacy(), 0.0)
+        if model == "ultra" or (model == "mini" and fw is not None and fw >= 143):
+            return self._enqueue("SHUTDOWN(0x15)", bookoo.cmd_shutdown(), 0.0)
+        # Firmware unknown: send v1.4.3+ (0x15) first, then v1.4.2 legacy (0x11) fallback
         ok = self._enqueue("SHUTDOWN(0x15)", bookoo.cmd_shutdown(), 0.0)
         if ok:
             self._enqueue("SHUTDOWN_V142(0x11)", bookoo.cmd_shutdown_legacy(), 0.08)
         return ok
 
     async def send_reset_standby(self) -> bool:
+        model = self._session.bookoo_model
+        fw = self._session.bookoo_firmware_raw
+        if model == "mini" and fw == 142:
+            return self._enqueue("RESET_STANDBY_V142(0x12)", bookoo.cmd_reset_standby_countdown_legacy(), 0.0)
+        if model == "ultra" or (model == "mini" and fw is not None and fw >= 143):
+            return self._enqueue("RESET_STANDBY(0x25)", bookoo.cmd_reset_standby_countdown(), 0.0)
         ok = self._enqueue("RESET_STANDBY(0x25)", bookoo.cmd_reset_standby_countdown(), 0.0)
         if ok:
             self._enqueue("RESET_STANDBY_V142(0x12)", bookoo.cmd_reset_standby_countdown_legacy(), 0.06)
         return ok
 
     async def request_mode_config(self) -> bool:
-        """Read-only probe: requests firmware version (0x0A), mode config (0x0F), and production SN (0x23/0x24)."""
+        """Read-only probe: requests firmware version (0x0A), mode config (0x0F), and Ultra feature info if Ultra."""
         ok_fw = self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.0)
         ok_mode = self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.12)
-        ok_sn1 = self._enqueue("GET_SN_PREFIX(0x23)", bookoo.cmd_get_production_sn_prefix(), 0.12)
-        ok_sn2 = self._enqueue("GET_SN_SUFFIX(0x24)", bookoo.cmd_get_production_sn_suffix(), 0.12)
-        return ok_fw or ok_mode or ok_sn1 or ok_sn2
+        ok_extra = False
+        if self._session.is_ultra_modern:
+            ok_extra = self._enqueue("GET_ULTRA_FEATURE(0x14)", bookoo.cmd_get_ultra_feature_info(), 0.12)
+        return ok_fw or ok_mode or ok_extra
 
-    async def send_switch_mode(self, mode: int, submode: int = 0) -> bool:
-        """Experimental: sends 03 0A 0C <mode> <submode> and reads back 0x0F mode config."""
+    async def send_switch_mode(self, mode: int, submode: int | None = None) -> bool:
+        """Sends 03 0A 0C <mode> <submode> and reads back 0x0F mode config."""
         m = max(0, min(255, int(mode)))
-        sub = max(0, min(255, int(submode)))
+        if submode is None:
+            sub = 1 if (self._session.is_ultra_modern and m in (1, 2)) else 0
+        else:
+            sub = max(0, min(255, int(submode)))
         ok = self._enqueue(f"SWITCH_MODE({m},{sub})", bookoo.cmd_switch_mode(m, sub), 0.0)
         if ok:
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
         return ok
 
     async def send_mode_visibility(self, arg1: int, arg2: int = 0) -> bool:
-        """Experimental: sends 03 0A 0E <arg1> <arg2> and reads back 0x0F mode config."""
+        """Low-level 03 0A 0E <arg1> <arg2> write followed by 0x0F read-back."""
         a1 = max(0, min(255, int(arg1)))
         a2 = max(0, min(255, int(arg2)))
         ok = self._enqueue(f"MODE_VISIBILITY(0x{a1:02X},0x{a2:02X})", bookoo.cmd_set_mode_visibility(a1, a2), 0.0)
         if ok:
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
+        return ok
+
+    async def set_mode_enabled(self, mode: int, enabled: bool) -> bool:
+        """High-level mode visibility toggle (automatically uses Mini/Ultra-legacy vs Ultra-modern 0x0E format)."""
+        m = max(0, min(7, int(mode)))
+        flag = bool(enabled)
+        cur_mask = self._session.bookoo_enabled_modes_mask
+        bit = 1 << m
+        if cur_mask is not None:
+            new_mask = (cur_mask | bit) if flag else (cur_mask & ~bit)
+            if new_mask == 0:
+                raise ValueError("At least one scale mode must remain enabled")
+        else:
+            new_mask = bit if flag else 0x02
+        if self._session.is_ultra_modern:
+            ok = self._enqueue(
+                f"MODE_MASK(0x{new_mask:02X})",
+                bookoo.cmd_set_mode_visibility(new_mask, 0x00),
+                0.0,
+            )
+        else:
+            ok = self._enqueue(
+                f"MODE_VISIBILITY(mode={m},en={int(flag)})",
+                bookoo.cmd_set_mode_visibility(m, 1 if flag else 0),
+                0.0,
+            )
+        if ok:
+            self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
+        return ok
+
+    def _enqueue_compatible_mode_switch(self) -> bool:
+        """Ensures Timing mode (0x01) is visible and active for BBW compatibility."""
+        mask = self._session.bookoo_enabled_modes_mask
+        delay = 0.0
+        if mask is not None and (mask & 0x02) == 0:
+            if self._session.is_ultra_modern:
+                new_mask = mask | 0x02
+                self._enqueue(
+                    f"AUTO_GUARD_ENABLE_TIMING(mask=0x{new_mask:02X})",
+                    bookoo.cmd_set_mode_visibility(new_mask, 0x00),
+                    0.0,
+                )
+            else:
+                self._enqueue(
+                    "AUTO_GUARD_ENABLE_TIMING(mode=1,en=1)",
+                    bookoo.cmd_set_mode_visibility(1, 1),
+                    0.0,
+                )
+            delay = 0.2
+        submode = 1 if self._session.is_ultra_modern else 0
+        ok = self._enqueue(
+            f"AUTO_GUARD_SWITCH_TIMING(1,{submode})",
+            bookoo.cmd_switch_mode(1, submode),
+            delay,
+        )
+        if ok:
+            self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
+        return ok
+
+    async def ensure_compatible_mode(self) -> bool:
+        """Enforces BBW-compatible Timing mode if connected, idle, and currently incompatible."""
+        if (
+            not self._session.auto_compatible_mode
+            or self._session.valve_is_open
+            or self._session.is_bbw_compatible_mode() is not False
+        ):
+            return False
+        self._auto_mode_attempts = 0
+        return self._maybe_enforce_compatible_mode()
+
+    def _maybe_enforce_compatible_mode(self) -> bool:
+        if (
+            not self._session.auto_compatible_mode
+            or self._session.valve_is_open
+            or self._session.is_bbw_compatible_mode() is not False
+            or self._auto_mode_attempts >= 2
+        ):
+            return False
+        self._auto_mode_attempts += 1
+        log.info(
+            "BBW Auto-Guard: BOOKOO in incompatible mode (%s, id=%s) -> switching to Timing mode (attempt %d/2)",
+            self._session.bookoo_current_mode_label or "unknown",
+            self._session.bookoo_current_mode,
+            self._auto_mode_attempts,
+        )
+        return self._enqueue_compatible_mode_switch()
+
+    async def send_ultra_weight_limit(self, code: int) -> bool:
+        c = 1 if int(code) == 1 else 2
+        ok = self._enqueue(f"ULTRA_WEIGHT_LIMIT({c})", bookoo.cmd_set_ultra_weight_limit(c), 0.0)
+        if ok and self._session.is_ultra_modern:
+            self._enqueue("GET_ULTRA_FEATURE(0x14)", bookoo.cmd_get_ultra_feature_info(), 0.25)
+        return ok
+
+    async def send_ultra_body_color(self, code: int) -> bool:
+        c = 1 if int(code) == 1 else 2
+        ok = self._enqueue(f"ULTRA_BODY_COLOR({c})", bookoo.cmd_set_ultra_body_color(c), 0.0)
+        if ok and self._session.is_ultra_modern:
+            self._enqueue("GET_ULTRA_FEATURE(0x14)", bookoo.cmd_get_ultra_feature_info(), 0.25)
+        return ok
+
+    async def send_ultra_auto_stop(self, condition: int, target_mode: int = 1) -> bool:
+        fw = self._session.bookoo_firmware_raw or 0
+        if fw >= 400:
+            m = 1 if int(target_mode) == 1 else 2
+            c = max(0, min(2, int(condition)))
+            ok = self._enqueue(
+                f"ULTRA_AUTO_STOP(mode={m},cond={c})",
+                bookoo.cmd_set_auto_stop_modern(m, c),
+                0.0,
+            )
+        else:
+            c = max(0, min(1, int(condition)))
+            ok = self._enqueue(
+                f"ULTRA_AUTO_STOP_LEGACY(cond={c})",
+                bookoo.cmd_set_auto_stop_legacy(c),
+                0.0,
+            )
+        if ok and self._session.is_ultra_modern:
+            self._enqueue("GET_ULTRA_FEATURE(0x14)", bookoo.cmd_get_ultra_feature_info(), 0.25)
         return ok
 
     def is_released(self, now: Optional[float] = None) -> bool:
@@ -488,28 +632,51 @@ class BookooBleClient:
             if mode_info.flow_submode is not None or mode_info.ratio_submode is not None:
                 sub_desc = f", flow_sub={mode_info.flow_submode}, ratio_sub={mode_info.ratio_submode}"
             log.info(
-                "BOOKOO %s MODE_INFO: currentMode=%d, enabledMask=0x%02X%s [%dB: %s]",
+                "BOOKOO %s MODE_INFO: currentMode=%d (%s), enabledMask=0x%02X%s [%dB: %s]",
                 source,
                 mode_info.current_mode,
+                self._session.bookoo_current_mode_label or "?",
                 mode_info.enabled_mask,
                 sub_desc,
                 len(raw),
                 hex_str,
             )
+            self._maybe_enforce_compatible_mode()
             return
         fw_info = bookoo.parse_firmware_version(raw)
         if fw_info is not None:
             self._session.update_bookoo_firmware_info(fw_info, source=source)
-            extra_desc = f", extra='{fw_info.extra_ascii}'" if fw_info.extra_ascii else ""
-            beta_desc = ", beta=True" if fw_info.is_beta else ""
+            extra_desc = f", sn/extra='{fw_info.extra_ascii}'" if fw_info.extra_ascii else ""
             log.info(
-                "BOOKOO %s FW_VERSION: v%s (raw=0x%04X/%d%s%s) [%dB: %s]",
+                "BOOKOO %s FW_VERSION: %s v%s (raw=0x%04X/%d, cap=%d%s) [%dB: %s]",
                 source,
+                fw_info.model_family,
                 fw_info.version,
                 fw_info.raw_u16,
                 fw_info.raw_u16,
-                beta_desc,
+                fw_info.capability_flag,
                 extra_desc,
+                len(raw),
+                hex_str,
+            )
+            if fw_info.is_ultra_modern and not self._ultra_feature_probed:
+                self._ultra_feature_probed = True
+                self._enqueue("GET_ULTRA_FEATURE(0x14)", bookoo.cmd_get_ultra_feature_info(), 0.15)
+            if not self._session.bookoo_serial_number and not self._sn_probed:
+                self._sn_probed = True
+                self._enqueue("GET_SN_PREFIX(0x23)", bookoo.cmd_get_production_sn_prefix(), 0.15)
+                self._enqueue("GET_SN_SUFFIX(0x24)", bookoo.cmd_get_production_sn_suffix(), 0.15)
+            return
+        ultra_info = bookoo.parse_ultra_feature_info(raw)
+        if ultra_info is not None:
+            self._session.update_bookoo_ultra_feature_info(ultra_info, source=source)
+            log.info(
+                "BOOKOO %s ULTRA_FEATURE: color=%s, weight_limit=%s, auto_stop=(%s,%s) [%dB: %s]",
+                source,
+                ultra_info.body_color_code,
+                ultra_info.weight_limit_code,
+                ultra_info.auto_stop_timing,
+                ultra_info.auto_stop_ratio,
                 len(raw),
                 hex_str,
             )
@@ -544,6 +711,9 @@ class BookooBleClient:
             self._last_tare_written_at = 0.0
             self._last_timer_start_tx_at = 0.0
             self._last_write_at = 0.0
+            self._auto_mode_attempts = 0
+            self._ultra_feature_probed = False
+            self._sn_probed = False
             self._session.mark_bookoo_disconnected()
             disconnected.set()
 
@@ -573,6 +743,9 @@ class BookooBleClient:
         self._last_tare_written_at = 0.0
         self._last_timer_start_tx_at = 0.0
         self._last_write_at = 0.0
+        self._auto_mode_attempts = 0
+        self._ultra_feature_probed = False
+        self._sn_probed = False
         log.info("Connecting to BOOKOO '%s' (%s)...", device.name or "BOOKOO", device.address)
         async with BleakClient(
             device,
@@ -594,8 +767,6 @@ class BookooBleClient:
             log.info("BOOKOO connected & streaming weight (%s)", device.address)
             self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.25)
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.15)
-            self._enqueue("GET_SN_PREFIX(0x23)", bookoo.cmd_get_production_sn_prefix(), 0.15)
-            self._enqueue("GET_SN_SUFFIX(0x24)", bookoo.cmd_get_production_sn_suffix(), 0.15)
             while (
                 self._running
                 and not disconnected.is_set()

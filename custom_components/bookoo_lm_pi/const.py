@@ -11,6 +11,7 @@ PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
     Platform.SWITCH,
+    Platform.SELECT,
     Platform.NUMBER,
     Platform.BUTTON,
     Platform.IMAGE,
@@ -28,6 +29,9 @@ BOOKOO_SETTINGS_PATH = "/api/bookoo/settings"
 BOOKOO_SHUTDOWN_PATH = "/api/bookoo/shutdown"
 BOOKOO_RELEASE_PATH = "/api/bookoo/release"
 BOOKOO_RESUME_PATH = "/api/bookoo/resume"
+BOOKOO_MODE_SWITCH_PATH = "/api/bookoo/mode/switch"
+BOOKOO_MODE_VISIBILITY_PATH = "/api/bookoo/mode/visibility"
+BOOKOO_ULTRA_PATH = "/api/bookoo/ultra"
 
 HTTP_TIMEOUT_SECONDS = 10
 SSE_SOCK_READ_TIMEOUT_SECONDS = 45
