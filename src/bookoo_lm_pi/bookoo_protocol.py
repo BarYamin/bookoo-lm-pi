@@ -22,6 +22,27 @@ class BookooMeasurement:
     flow_smoothing: bool | None = None
 
 
+@dataclass(frozen=True)
+class BookooModeInfo:
+    """Decoded BOOKOO 0x03 0x0E mode info packet received on 0xFF12."""
+
+    current_mode: int
+    enabled_mask: int
+    flow_submode: int | None = None
+    ratio_submode: int | None = None
+    raw_hex: str = ""
+
+
+@dataclass(frozen=True)
+class BookooFirmwareInfo:
+    """Decoded BOOKOO 0x03 0x0C firmware version packet received on 0xFF12."""
+
+    raw_u16: int
+    high_byte: int
+    low_byte: int
+    raw_hex: str = ""
+
+
 def xor_checksum(data: bytes, length: int | None = None) -> int:
     end = len(data) if length is None else length
     acc = 0
@@ -112,6 +133,42 @@ class BookooStreamParser:
         return out
 
 
+def parse_mode_info(data: bytes) -> BookooModeInfo | None:
+    """Parses a BOOKOO 0x03 0x0E mode-info reply packet from 0xFF12 notifications."""
+    if len(data) < 6:
+        return None
+    if data[0] != 0x03 or data[1] != 0x0E:
+        return None
+    if xor_checksum(data, len(data) - 1) != data[-1]:
+        return None
+    flow_submode = data[4] if len(data) >= 7 and data[4] in (1, 2) else None
+    ratio_submode = data[5] if len(data) >= 7 and data[5] in (1, 2) else None
+    return BookooModeInfo(
+        current_mode=data[2],
+        enabled_mask=data[3],
+        flow_submode=flow_submode,
+        ratio_submode=ratio_submode,
+        raw_hex=data.hex(" ").upper(),
+    )
+
+
+def parse_firmware_version(data: bytes) -> BookooFirmwareInfo | None:
+    """Parses a BOOKOO 0x03 0x0C firmware-version reply packet from 0xFF12 notifications."""
+    if len(data) < 5:
+        return None
+    if data[0] != 0x03 or data[1] != 0x0C:
+        return None
+    if xor_checksum(data, len(data) - 1) != data[-1]:
+        return None
+    hi, lo = data[2], data[3]
+    return BookooFirmwareInfo(
+        raw_u16=(hi << 8) | lo,
+        high_byte=hi,
+        low_byte=lo,
+        raw_hex=data.hex(" ").upper(),
+    )
+
+
 def _command(opcode: int, data2: int = 0x00, data3: int = 0x00) -> bytes:
     head = bytes([0x03, 0x0A, opcode & 0xFF, data2 & 0xFF, data3 & 0xFF])
     return head + bytes([xor_checksum(head)])
@@ -172,3 +229,23 @@ def cmd_reset_standby_countdown() -> bytes:
 def cmd_reset_standby_countdown_legacy() -> bytes:
     """Reset auto-shutdown countdown (v1.4.2 0x12)."""
     return _command(0x12)
+
+
+def cmd_get_firmware_version() -> bytes:
+    """Request scale firmware version (0x0A -> scale replies 03 0C on 0xFF12)."""
+    return _command(0x0A)
+
+
+def cmd_switch_mode(mode: int, submode: int = 0x00) -> bytes:
+    """Switch scale operating mode (0x0C: Mini uses submode=0, Ultra uses submode 0/1/2)."""
+    return _command(0x0C, max(0, min(255, int(mode))), max(0, min(255, int(submode))))
+
+
+def cmd_set_mode_visibility(arg1: int, arg2: int = 0x00) -> bytes:
+    """Enable/disable scale modes (0x0E: mode/visibility or enabledMask)."""
+    return _command(0x0E, max(0, min(255, int(arg1))), max(0, min(255, int(arg2))))
+
+
+def cmd_get_mode_config() -> bytes:
+    """Request current mode & enabled-modes mask (0x0F -> scale replies 03 0E on 0xFF12)."""
+    return _command(0x0F)

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import acaia_protocol as acaia
-from .bookoo_protocol import BookooMeasurement
+from .bookoo_protocol import BookooFirmwareInfo, BookooMeasurement, BookooModeInfo
 from .shot_tracker import (
     BBT_DEFAULT_TIME_SEC,
     BBT_MAX_TIME_SEC,
@@ -80,6 +80,13 @@ class BridgeSession:
         self.standby_minutes: int | None = None
         self.buzzer_level: int | None = None
         self.flow_smoothing: bool | None = None
+        self.bookoo_cmd_notify_subscribed = False
+        self.bookoo_firmware_raw: int | None = None
+        self.bookoo_current_mode: int | None = None
+        self.bookoo_enabled_modes_mask: int | None = None
+        self.bookoo_flow_submode: int | None = None
+        self.bookoo_ratio_submode: int | None = None
+        self.bookoo_mode_raw_hex: str | None = None
         self.is_stable = True
         self._last_sample_at: float | None = None
         self._tare_hold_until = 0.0
@@ -287,6 +294,19 @@ class BridgeSession:
                 return True
         return False
 
+    def update_bookoo_mode_info(self, info: BookooModeInfo) -> None:
+        self.bookoo_current_mode = info.current_mode
+        if info.enabled_mask != 0:
+            self.bookoo_enabled_modes_mask = info.enabled_mask
+        if info.flow_submode is not None:
+            self.bookoo_flow_submode = info.flow_submode
+        if info.ratio_submode is not None:
+            self.bookoo_ratio_submode = info.ratio_submode
+        self.bookoo_mode_raw_hex = info.raw_hex or None
+
+    def update_bookoo_firmware_info(self, info: BookooFirmwareInfo) -> None:
+        self.bookoo_firmware_raw = info.raw_u16
+
     def mark_bookoo_disconnected(self) -> None:
         self.flow_gps = 0.0
         self._last_sample_at = None
@@ -296,6 +316,13 @@ class BridgeSession:
         self.standby_minutes = None
         self.buzzer_level = None
         self.flow_smoothing = None
+        self.bookoo_cmd_notify_subscribed = False
+        self.bookoo_firmware_raw = None
+        self.bookoo_current_mode = None
+        self.bookoo_enabled_modes_mask = None
+        self.bookoo_flow_submode = None
+        self.bookoo_ratio_submode = None
+        self.bookoo_mode_raw_hex = None
         self._last_ready_mode = None
         if self.shot_tracker is not None:
             self.shot_tracker.on_scale_disconnected()

@@ -2629,3 +2629,104 @@ async def test_run_probe_cmd_provides_epollable_stdin_and_strips_ansi() -> None:
 
     timed_out = await _run_probe_cmd([sys.executable, "-c", "import time; time.sleep(5)"], timeout_sec=0.1)
     assert timed_out is None
+
+
+@pytest.mark.asyncio
+async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
+    import json
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    # 1) Command packet bytes & XOR checksums
+    assert bookoo.cmd_get_firmware_version() == bytes.fromhex("03 0A 0A 00 00 03")
+    assert bookoo.cmd_get_mode_config() == bytes.fromhex("03 0A 0F 00 00 06")
+    assert bookoo.cmd_switch_mode(1, 0) == bytes.fromhex("03 0A 0C 01 00 04")
+    assert bookoo.cmd_switch_mode(1, 1) == bytes.fromhex("03 0A 0C 01 01 05")
+    assert bookoo.cmd_set_mode_visibility(0x03, 0x00) == bytes.fromhex("03 0A 0E 03 00 04")
+
+    # 2) Parse 20-byte Mini 03 0E mode-info packet and 03 0C firmware packet
+    mini_mode_body = bytes([0x03, 0x0E, 0x01, 0x07] + [0x00] * 15)
+    mini_mode_pkt = mini_mode_body + bytes([bookoo.xor_checksum(mini_mode_body)])
+    parsed_mode = bookoo.parse_mode_info(mini_mode_pkt)
+    assert parsed_mode is not None
+    assert parsed_mode.current_mode == 1
+    assert parsed_mode.enabled_mask == 0x07
+    assert parsed_mode.flow_submode is None
+    assert bookoo.parse_mode_info(mini_mode_pkt[:-1] + bytes([mini_mode_pkt[-1] ^ 0xFF])) is None
+
+    ultra_mode_body = bytes([0x03, 0x0E, 0x01, 0x0F, 0x01, 0x02])
+    ultra_mode_pkt = ultra_mode_body + bytes([bookoo.xor_checksum(ultra_mode_body)])
+    parsed_ultra = bookoo.parse_mode_info(ultra_mode_pkt)
+    assert parsed_ultra is not None
+    assert parsed_ultra.flow_submode == 1
+    assert parsed_ultra.ratio_submode == 2
+
+    fw_body = bytes([0x03, 0x0C, 0x01, 0x2B] + [0x00] * 15)
+    fw_pkt = fw_body + bytes([bookoo.xor_checksum(fw_body)])
+    parsed_fw = bookoo.parse_firmware_version(fw_pkt)
+    assert parsed_fw is not None
+    assert parsed_fw.raw_u16 == 0x012B
+    assert parsed_fw.high_byte == 1 and parsed_fw.low_byte == 0x2B
+
+    # 3) BookooBleClient._handle_cmd_notify updates session and preserves mask if 0x00 arrives
+    session = BridgeSession()
+    client = BookooBleClient(session)
+    client._handle_cmd_notify(fw_pkt)
+    client._handle_cmd_notify(mini_mode_pkt)
+    assert session.bookoo_firmware_raw == 0x012B
+    assert session.bookoo_current_mode == 1
+    assert session.bookoo_enabled_modes_mask == 0x07
+
+    zero_mask_body = bytes([0x03, 0x0E, 0x02, 0x00] + [0x00] * 15)
+    client._handle_cmd_notify(zero_mask_body + bytes([bookoo.xor_checksum(zero_mask_body)]))
+    assert session.bookoo_current_mode == 2
+    assert session.bookoo_enabled_modes_mask == 0x07  # 0x00 ignored per official app guard
+
+    session.mark_bookoo_disconnected()
+    assert session.bookoo_current_mode is None
+    assert session.bookoo_enabled_modes_mask is None
+    assert session.bookoo_firmware_raw is None
+
+    # 4) Web portal mode test API endpoints
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    async def _refresh() -> bool:
+        calls.append(("refresh", ()))
+        return True
+
+    async def _switch(mode: int, submode: int) -> bool:
+        calls.append(("switch", (mode, submode)))
+        return True
+
+    async def _vis(a1: int, a2: int) -> bool:
+        calls.append(("visibility", (a1, a2)))
+        return True
+
+    srv = WebPortalServer(
+        callbacks=PortalCallbacks(
+            get_status=lambda: {"bookoo": {}, "mini": {}, "logs": []},
+            scan_bookoo=_noop,
+            bind_bookoo=_noop,
+            forget_bookoo=_noop,
+            tare_bookoo=_noop,
+            set_advertise_name=_noop,
+            set_keepalive_when_off=_noop,
+            start_pairing=_noop,
+            stop_pairing=_noop,
+            clear_logs=lambda: None,
+            refresh_bookoo_mode=_refresh,
+            switch_bookoo_mode=_switch,
+            set_bookoo_mode_visibility=_vis,
+        ),
+        port=0,
+    )
+    st, _, body = await srv._dispatch("POST", "/api/bookoo/mode/refresh", b"{}")
+    assert st == "200 OK" and json.loads(body)["ok"] is True
+    st, _, body = await srv._dispatch("POST", "/api/bookoo/mode/switch", b'{"mode":1,"submode":0}')
+    assert st == "200 OK" and json.loads(body) == {"ok": True, "mode": 1, "submode": 0}
+    st, _, body = await srv._dispatch("POST", "/api/bookoo/mode/visibility", b'{"arg1":3,"arg2":0}')
+    assert st == "200 OK" and json.loads(body) == {"ok": True, "arg1": 3, "arg2": 0}
+    assert calls == [("refresh", ()), ("switch", (1, 0)), ("visibility", (3, 0))]

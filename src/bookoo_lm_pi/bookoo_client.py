@@ -194,6 +194,30 @@ class BookooBleClient:
             self._enqueue("RESET_STANDBY_V142(0x12)", bookoo.cmd_reset_standby_countdown_legacy(), 0.06)
         return ok
 
+    async def request_mode_config(self) -> bool:
+        """Read-only probe: requests firmware version (0x0A) and mode config (0x0F)."""
+        ok_fw = self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.0)
+        ok_mode = self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.12)
+        return ok_fw or ok_mode
+
+    async def send_switch_mode(self, mode: int, submode: int = 0) -> bool:
+        """Experimental: sends 03 0A 0C <mode> <submode> and reads back 0x0F mode config."""
+        m = max(0, min(255, int(mode)))
+        sub = max(0, min(255, int(submode)))
+        ok = self._enqueue(f"SWITCH_MODE({m},{sub})", bookoo.cmd_switch_mode(m, sub), 0.0)
+        if ok:
+            self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
+        return ok
+
+    async def send_mode_visibility(self, arg1: int, arg2: int = 0) -> bool:
+        """Experimental: sends 03 0A 0E <arg1> <arg2> and reads back 0x0F mode config."""
+        a1 = max(0, min(255, int(arg1)))
+        a2 = max(0, min(255, int(arg2)))
+        ok = self._enqueue(f"MODE_VISIBILITY(0x{a1:02X},0x{a2:02X})", bookoo.cmd_set_mode_visibility(a1, a2), 0.0)
+        if ok:
+            self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
+        return ok
+
     def is_released(self, now: Optional[float] = None) -> bool:
         ts = time.monotonic() if now is None else now
         return self._released_until > ts
@@ -448,6 +472,40 @@ class BookooBleClient:
             self._enqueue_ready_chime(chime_beeps)
         return triggered_first_drop
 
+    def _handle_cmd_notify(self, raw: bytes) -> None:
+        """Processes incoming 0xFF12 command-characteristic notifications (mode info, FW version, etc.)."""
+        if not raw:
+            return
+        hex_str = raw.hex(" ").upper()
+        mode_info = bookoo.parse_mode_info(raw)
+        if mode_info is not None:
+            self._session.update_bookoo_mode_info(mode_info)
+            sub_desc = ""
+            if mode_info.flow_submode is not None or mode_info.ratio_submode is not None:
+                sub_desc = f", flow_sub={mode_info.flow_submode}, ratio_sub={mode_info.ratio_submode}"
+            log.info(
+                "BOOKOO 0xFF12 MODE_INFO: currentMode=%d, enabledMask=0x%02X%s [%dB: %s]",
+                mode_info.current_mode,
+                mode_info.enabled_mask,
+                sub_desc,
+                len(raw),
+                hex_str,
+            )
+            return
+        fw_info = bookoo.parse_firmware_version(raw)
+        if fw_info is not None:
+            self._session.update_bookoo_firmware_info(fw_info)
+            log.info(
+                "BOOKOO 0xFF12 FW_VERSION: 0x%04X (hi=%d, lo=%d) [%dB: %s]",
+                fw_info.raw_u16,
+                fw_info.high_byte,
+                fw_info.low_byte,
+                len(raw),
+                hex_str,
+            )
+            return
+        log.info("BOOKOO 0xFF12 RX [%dB]: %s", len(raw), hex_str)
+
     async def _connect_and_stream(self, device: BLEDevice) -> None:
         disconnected = asyncio.Event()
         connected_ready = False
@@ -474,6 +532,9 @@ class BookooBleClient:
                 if self._handle_measurement(m):
                     asyncio.create_task(self.send_timer(acaia.TimerAction.START, reset_before_start=False))
 
+        def _on_cmd_notify(_: object, data: bytearray) -> None:
+            self._handle_cmd_notify(bytes(data))
+
         self._parser.reset()
         self._last_scale_timer_ms = None
         self._scale_timer_advanced_at = 0.0
@@ -492,7 +553,16 @@ class BookooBleClient:
             connected_ready = True
             self._client = client
             await client.start_notify(bookoo.CHAR_NOTIFY_UUID, _on_notify)
+            try:
+                await client.start_notify(bookoo.CHAR_WRITE_UUID, _on_cmd_notify)
+                self._session.bookoo_cmd_notify_subscribed = True
+                log.info("BOOKOO 0xFF12 command notifications subscribed (%s)", device.address)
+            except Exception as exc:
+                self._session.bookoo_cmd_notify_subscribed = False
+                log.info("BOOKOO 0xFF12 notify not available (%s): %s", device.address, exc)
             log.info("BOOKOO connected & streaming weight (%s)", device.address)
+            self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.25)
+            self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.15)
             while (
                 self._running
                 and not disconnected.is_set()

@@ -67,6 +67,9 @@ class PortalCallbacks:
     set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_smoothing: Optional[Callable[[bool], Awaitable[bool]]] = None
     shutdown_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
+    refresh_bookoo_mode: Optional[Callable[[], Awaitable[bool]]] = None
+    switch_bookoo_mode: Optional[Callable[[int, int], Awaitable[bool]]] = None
+    set_bookoo_mode_visibility: Optional[Callable[[int, int], Awaitable[bool]]] = None
     release_bookoo: Optional[Callable[[float], Awaitable[int]]] = None
     resume_bookoo: Optional[Callable[[], Awaitable[None]]] = None
     ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
@@ -1892,6 +1895,40 @@ class WebPortalServer:
             ok = await self._cb.shutdown_bookoo()
             return self._json_ok({"ok": ok})
 
+        if method == "POST" and path == "/api/bookoo/mode/refresh":
+            if self._cb.refresh_bookoo_mode is None:
+                return self._json_err("501 Not Implemented", "Mode probe unavailable")
+            ok = await self._cb.refresh_bookoo_mode()
+            return self._json_ok({"ok": ok})
+
+        if method == "POST" and path == "/api/bookoo/mode/switch":
+            if self._cb.switch_bookoo_mode is None:
+                return self._json_err("501 Not Implemented", "Mode switch unavailable")
+            req = self._parse_json(body)
+            if "mode" not in req:
+                return self._json_err("400 Bad Request", "mode is required (integer 0..255)")
+            try:
+                mode_val = max(0, min(255, int(req.get("mode"))))
+                submode_val = max(0, min(255, int(req.get("submode", 0))))
+            except (TypeError, ValueError):
+                return self._json_err("400 Bad Request", "mode and submode must be integers 0..255")
+            ok = await self._cb.switch_bookoo_mode(mode_val, submode_val)
+            return self._json_ok({"ok": ok, "mode": mode_val, "submode": submode_val})
+
+        if method == "POST" and path == "/api/bookoo/mode/visibility":
+            if self._cb.set_bookoo_mode_visibility is None:
+                return self._json_err("501 Not Implemented", "Mode visibility unavailable")
+            req = self._parse_json(body)
+            if "arg1" not in req:
+                return self._json_err("400 Bad Request", "arg1 is required (integer 0..255)")
+            try:
+                arg1 = max(0, min(255, int(req.get("arg1"))))
+                arg2 = max(0, min(255, int(req.get("arg2", 0))))
+            except (TypeError, ValueError):
+                return self._json_err("400 Bad Request", "arg1 and arg2 must be integers 0..255")
+            ok = await self._cb.set_bookoo_mode_visibility(arg1, arg2)
+            return self._json_ok({"ok": ok, "arg1": arg1, "arg2": arg2})
+
         if method == "POST" and path == "/api/bookoo/release":
             if self._cb.release_bookoo is None:
                 return self._json_err("501 Not Implemented", "Release control unavailable")
@@ -2050,6 +2087,9 @@ class WebPortalServer:
             bookoo.get("standby_minutes"),
             bookoo.get("buzzer_level"),
             bookoo.get("flow_smoothing"),
+            bookoo.get("firmware_raw"),
+            bookoo.get("current_mode"),
+            bookoo.get("enabled_modes_mask"),
             bool((bookoo.get("released_remaining_s") or 0) > 0),
             bool(mini.get("advertising")),
             bool(mini.get("connected")),
