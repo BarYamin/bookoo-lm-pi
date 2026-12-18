@@ -2088,6 +2088,8 @@ class WebPortalServer:
             bookoo.get("buzzer_level"),
             bookoo.get("flow_smoothing"),
             bookoo.get("firmware_raw"),
+            bookoo.get("firmware_version"),
+            bookoo.get("serial_number"),
             bookoo.get("current_mode"),
             bookoo.get("enabled_modes_mask"),
             bool((bookoo.get("released_remaining_s") or 0) > 0),

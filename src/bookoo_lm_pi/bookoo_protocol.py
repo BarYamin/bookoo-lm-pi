@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 SERVICE_UUID = "00000ffe-0000-1000-8000-00805f9b34fb"
 CHAR_NOTIFY_UUID = "0000ff11-0000-1000-8000-00805f9b34fb"
@@ -35,11 +36,23 @@ class BookooModeInfo:
 
 @dataclass(frozen=True)
 class BookooFirmwareInfo:
-    """Decoded BOOKOO 0x03 0x0C firmware version packet received on 0xFF12."""
+    """Decoded BOOKOO 0x03 0x0C firmware version packet received on 0xFF11/0xFF12."""
 
     raw_u16: int
     high_byte: int
     low_byte: int
+    version: str = ""
+    is_beta: bool = False
+    extra_ascii: str = ""
+    raw_hex: str = ""
+
+
+@dataclass(frozen=True)
+class BookooSnPart:
+    """Decoded BOOKOO 0x03 0x23 (prefix) or 0x03 0x24 (suffix) 12-byte production SN packet."""
+
+    is_prefix: bool
+    text: str
     raw_hex: str = ""
 
 
@@ -106,8 +119,9 @@ def parse_measurement(data: bytes) -> BookooMeasurement | None:
 class BookooStreamParser:
     """Stateful byte-stream reassembler for 20-byte BOOKOO frames."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_non_weight_frame: Callable[[bytes], None] | None = None) -> None:
         self._buf = bytearray()
+        self._on_non_weight_frame = on_non_weight_frame
 
     def reset(self) -> None:
         self._buf.clear()
@@ -124,8 +138,9 @@ class BookooStreamParser:
             self._buf.clear()
             if xor_checksum(frame, 19) != frame[19]:
                 continue
-            # Ignore BOOKOO Ultra auxiliary packets (15 = powder, 13 = auto-mode)
-            if frame[1] in (13, 15):
+            if frame[1] != 11:
+                if self._on_non_weight_frame is not None:
+                    self._on_non_weight_frame(frame)
                 continue
             m = parse_measurement(frame)
             if m is not None:
@@ -153,7 +168,7 @@ def parse_mode_info(data: bytes) -> BookooModeInfo | None:
 
 
 def parse_firmware_version(data: bytes) -> BookooFirmwareInfo | None:
-    """Parses a BOOKOO 0x03 0x0C firmware-version reply packet from 0xFF12 notifications."""
+    """Parses a BOOKOO 0x03 0x0C firmware-version reply packet from 0xFF11/0xFF12 notifications."""
     if len(data) < 5:
         return None
     if data[0] != 0x03 or data[1] != 0x0C:
@@ -161,10 +176,38 @@ def parse_firmware_version(data: bytes) -> BookooFirmwareInfo | None:
     if xor_checksum(data, len(data) - 1) != data[-1]:
         return None
     hi, lo = data[2], data[3]
+    raw_u16 = (hi << 8) | lo
+    version = f"{(raw_u16 // 100) % 10}.{(raw_u16 // 10) % 10}.{raw_u16 % 10}"
+    is_beta = len(data) >= 20 and data[18] == 0x01
+    extra_ascii = ""
+    if len(data) >= 20:
+        extra_bytes = bytes(b for b in data[4:18] if 32 <= b < 127)
+        extra_ascii = extra_bytes.decode("ascii", errors="ignore").strip()
     return BookooFirmwareInfo(
-        raw_u16=(hi << 8) | lo,
+        raw_u16=raw_u16,
         high_byte=hi,
         low_byte=lo,
+        version=version,
+        is_beta=is_beta,
+        extra_ascii=extra_ascii,
+        raw_hex=data.hex(" ").upper(),
+    )
+
+
+def parse_production_sn_part(data: bytes) -> BookooSnPart | None:
+    """Parses a 12-byte BOOKOO 0x03 0x23 (prefix) or 0x03 0x24 (suffix) production SN packet."""
+    if len(data) != 12:
+        return None
+    if data[0] != 0x03 or data[1] not in (0x23, 0x24):
+        return None
+    if xor_checksum(data, 11) != data[11]:
+        return None
+    payload = data[2:11]
+    if not all(32 <= b < 127 for b in payload):
+        return None
+    return BookooSnPart(
+        is_prefix=data[1] == 0x23,
+        text=payload.decode("ascii").strip(),
         raw_hex=data.hex(" ").upper(),
     )
 
@@ -249,3 +292,13 @@ def cmd_set_mode_visibility(arg1: int, arg2: int = 0x00) -> bytes:
 def cmd_get_mode_config() -> bytes:
     """Request current mode & enabled-modes mask (0x0F -> scale replies 03 0E on 0xFF12)."""
     return _command(0x0F)
+
+
+def cmd_get_production_sn_prefix() -> bytes:
+    """Request production SN prefix (0x23 -> scale replies 12-byte 03 23 on 0xFF12)."""
+    return _command(0x23)
+
+
+def cmd_get_production_sn_suffix() -> bytes:
+    """Request production SN suffix (0x24 -> scale replies 12-byte 03 24 on 0xFF12)."""
+    return _command(0x24)

@@ -79,7 +79,9 @@ class BookooBleClient:
         if self._persisted_battery is not None:
             self._session.set_battery_percent(self._persisted_battery)
 
-        self._parser = bookoo.BookooStreamParser()
+        self._parser = bookoo.BookooStreamParser(
+            on_non_weight_frame=lambda frame: self._handle_cmd_notify(frame, source="0xFF11")
+        )
         self._client: Optional[BleakClient] = None
         self._cmd_queue: asyncio.Queue[tuple[str, bytes, float]] = asyncio.Queue(maxsize=16)
         self._running = False
@@ -195,10 +197,12 @@ class BookooBleClient:
         return ok
 
     async def request_mode_config(self) -> bool:
-        """Read-only probe: requests firmware version (0x0A) and mode config (0x0F)."""
+        """Read-only probe: requests firmware version (0x0A), mode config (0x0F), and production SN (0x23/0x24)."""
         ok_fw = self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.0)
         ok_mode = self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.12)
-        return ok_fw or ok_mode
+        ok_sn1 = self._enqueue("GET_SN_PREFIX(0x23)", bookoo.cmd_get_production_sn_prefix(), 0.12)
+        ok_sn2 = self._enqueue("GET_SN_SUFFIX(0x24)", bookoo.cmd_get_production_sn_suffix(), 0.12)
+        return ok_fw or ok_mode or ok_sn1 or ok_sn2
 
     async def send_switch_mode(self, mode: int, submode: int = 0) -> bool:
         """Experimental: sends 03 0A 0C <mode> <submode> and reads back 0x0F mode config."""
@@ -472,19 +476,20 @@ class BookooBleClient:
             self._enqueue_ready_chime(chime_beeps)
         return triggered_first_drop
 
-    def _handle_cmd_notify(self, raw: bytes) -> None:
-        """Processes incoming 0xFF12 command-characteristic notifications (mode info, FW version, etc.)."""
+    def _handle_cmd_notify(self, raw: bytes, source: str = "0xFF12") -> None:
+        """Processes incoming 0xFF11/0xFF12 non-weight notifications (mode info, FW version, SN, etc.)."""
         if not raw:
             return
         hex_str = raw.hex(" ").upper()
         mode_info = bookoo.parse_mode_info(raw)
         if mode_info is not None:
-            self._session.update_bookoo_mode_info(mode_info)
+            self._session.update_bookoo_mode_info(mode_info, source=source)
             sub_desc = ""
             if mode_info.flow_submode is not None or mode_info.ratio_submode is not None:
                 sub_desc = f", flow_sub={mode_info.flow_submode}, ratio_sub={mode_info.ratio_submode}"
             log.info(
-                "BOOKOO 0xFF12 MODE_INFO: currentMode=%d, enabledMask=0x%02X%s [%dB: %s]",
+                "BOOKOO %s MODE_INFO: currentMode=%d, enabledMask=0x%02X%s [%dB: %s]",
+                source,
                 mode_info.current_mode,
                 mode_info.enabled_mask,
                 sub_desc,
@@ -494,17 +499,34 @@ class BookooBleClient:
             return
         fw_info = bookoo.parse_firmware_version(raw)
         if fw_info is not None:
-            self._session.update_bookoo_firmware_info(fw_info)
+            self._session.update_bookoo_firmware_info(fw_info, source=source)
+            extra_desc = f", extra='{fw_info.extra_ascii}'" if fw_info.extra_ascii else ""
+            beta_desc = ", beta=True" if fw_info.is_beta else ""
             log.info(
-                "BOOKOO 0xFF12 FW_VERSION: 0x%04X (hi=%d, lo=%d) [%dB: %s]",
+                "BOOKOO %s FW_VERSION: v%s (raw=0x%04X/%d%s%s) [%dB: %s]",
+                source,
+                fw_info.version,
                 fw_info.raw_u16,
-                fw_info.high_byte,
-                fw_info.low_byte,
+                fw_info.raw_u16,
+                beta_desc,
+                extra_desc,
                 len(raw),
                 hex_str,
             )
             return
-        log.info("BOOKOO 0xFF12 RX [%dB]: %s", len(raw), hex_str)
+        sn_part = bookoo.parse_production_sn_part(raw)
+        if sn_part is not None:
+            full_sn = self._session.update_bookoo_sn_part(sn_part, source=source)
+            kind = "PREFIX" if sn_part.is_prefix else "SUFFIX"
+            if full_sn:
+                log.info("BOOKOO %s SN_%s='%s' -> full SN=%s", source, kind, sn_part.text, full_sn)
+            else:
+                log.info("BOOKOO %s SN_%s='%s' [%dB: %s]", source, kind, sn_part.text, len(raw), hex_str)
+            return
+        if len(raw) >= 2 and raw[0] == 0x03 and raw[1] in (13, 15):
+            log.debug("BOOKOO %s AUX(0x%02X) [%dB]: %s", source, raw[1], len(raw), hex_str)
+            return
+        log.info("BOOKOO %s RX [%dB]: %s", source, len(raw), hex_str)
 
     async def _connect_and_stream(self, device: BLEDevice) -> None:
         disconnected = asyncio.Event()
@@ -527,13 +549,22 @@ class BookooBleClient:
 
         def _on_notify(_: object, data: bytearray) -> None:
             nonlocal rx_frames
-            for m in self._parser.feed(bytes(data)):
+            raw = bytes(data)
+            if len(raw) != 20 and len(raw) >= 6 and raw[0] == 0x03:
+                if (
+                    bookoo.parse_production_sn_part(raw) is not None
+                    or bookoo.parse_mode_info(raw) is not None
+                    or bookoo.parse_firmware_version(raw) is not None
+                ):
+                    self._handle_cmd_notify(raw, source="0xFF11")
+                    return
+            for m in self._parser.feed(raw):
                 rx_frames += 1
                 if self._handle_measurement(m):
                     asyncio.create_task(self.send_timer(acaia.TimerAction.START, reset_before_start=False))
 
         def _on_cmd_notify(_: object, data: bytearray) -> None:
-            self._handle_cmd_notify(bytes(data))
+            self._handle_cmd_notify(bytes(data), source="0xFF12")
 
         self._parser.reset()
         self._last_scale_timer_ms = None
@@ -563,6 +594,8 @@ class BookooBleClient:
             log.info("BOOKOO connected & streaming weight (%s)", device.address)
             self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.25)
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.15)
+            self._enqueue("GET_SN_PREFIX(0x23)", bookoo.cmd_get_production_sn_prefix(), 0.15)
+            self._enqueue("GET_SN_SUFFIX(0x24)", bookoo.cmd_get_production_sn_suffix(), 0.15)
             while (
                 self._running
                 and not disconnected.is_set()

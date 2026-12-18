@@ -2643,8 +2643,10 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert bookoo.cmd_switch_mode(1, 0) == bytes.fromhex("03 0A 0C 01 00 04")
     assert bookoo.cmd_switch_mode(1, 1) == bytes.fromhex("03 0A 0C 01 01 05")
     assert bookoo.cmd_set_mode_visibility(0x03, 0x00) == bytes.fromhex("03 0A 0E 03 00 04")
+    assert bookoo.cmd_get_production_sn_prefix() == bytes.fromhex("03 0A 23 00 00 2A")
+    assert bookoo.cmd_get_production_sn_suffix() == bytes.fromhex("03 0A 24 00 00 2D")
 
-    # 2) Parse 20-byte Mini 03 0E mode-info packet and 03 0C firmware packet
+    # 2) Parse 20-byte Mini 03 0E mode-info packet, 03 0C firmware packet, and 12-byte 03 23/24 SN
     mini_mode_body = bytes([0x03, 0x0E, 0x01, 0x07] + [0x00] * 15)
     mini_mode_pkt = mini_mode_body + bytes([bookoo.xor_checksum(mini_mode_body)])
     parsed_mode = bookoo.parse_mode_info(mini_mode_pkt)
@@ -2661,21 +2663,41 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert parsed_ultra.flow_submode == 1
     assert parsed_ultra.ratio_submode == 2
 
-    fw_body = bytes([0x03, 0x0C, 0x01, 0x2B] + [0x00] * 15)
+    fw_body = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"20261218\x00\x00\x00\x00\x00\x00" + bytes([0x01])
     fw_pkt = fw_body + bytes([bookoo.xor_checksum(fw_body)])
     parsed_fw = bookoo.parse_firmware_version(fw_pkt)
     assert parsed_fw is not None
-    assert parsed_fw.raw_u16 == 0x012B
-    assert parsed_fw.high_byte == 1 and parsed_fw.low_byte == 0x2B
+    assert parsed_fw.raw_u16 == 143
+    assert parsed_fw.version == "1.4.3"
+    assert parsed_fw.is_beta is True
+    assert parsed_fw.extra_ascii == "20261218"
 
-    # 3) BookooBleClient._handle_cmd_notify updates session and preserves mask if 0x00 arrives
+    sn1_body = bytes([0x03, 0x23]) + b"BKMINI260"
+    sn1_pkt = sn1_body + bytes([bookoo.xor_checksum(sn1_body)])
+    sn2_body = bytes([0x03, 0x24]) + b"123456789"
+    sn2_pkt = sn2_body + bytes([bookoo.xor_checksum(sn2_body)])
+    assert bookoo.parse_production_sn_part(sn1_pkt).text == "BKMINI260"
+    assert bookoo.parse_production_sn_part(sn2_pkt).text == "123456789"
+
+    # 3) BookooBleClient handles both 0xFF11 stream-parser routing and 0xFF12 notifications
     session = BridgeSession()
     client = BookooBleClient(session)
-    client._handle_cmd_notify(fw_pkt)
-    client._handle_cmd_notify(mini_mode_pkt)
-    assert session.bookoo_firmware_raw == 0x012B
+    # 20-byte 03 0C & 03 0E arriving on 0xFF11 are routed via BookooStreamParser callback
+    assert client._parser.feed(fw_pkt) == []
+    assert client._parser.feed(mini_mode_pkt) == []
+    assert session.bookoo_firmware_raw == 143
+    assert session.bookoo_firmware_version == "1.4.3"
+    assert session.bookoo_firmware_is_beta is True
+    assert session.bookoo_firmware_extra == "20261218"
+    assert session.bookoo_cmd_rx_source == "0xFF11"
     assert session.bookoo_current_mode == 1
     assert session.bookoo_enabled_modes_mask == 0x07
+
+    client._handle_cmd_notify(sn1_pkt, source="0xFF12")
+    assert session.bookoo_serial_number is None
+    client._handle_cmd_notify(sn2_pkt, source="0xFF12")
+    assert session.bookoo_serial_number == "BKMINI260123456789"
+    assert session.bookoo_cmd_rx_source == "0xFF12"
 
     zero_mask_body = bytes([0x03, 0x0E, 0x02, 0x00] + [0x00] * 15)
     client._handle_cmd_notify(zero_mask_body + bytes([bookoo.xor_checksum(zero_mask_body)]))
@@ -2686,6 +2708,8 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert session.bookoo_current_mode is None
     assert session.bookoo_enabled_modes_mask is None
     assert session.bookoo_firmware_raw is None
+    assert session.bookoo_firmware_version is None
+    assert session.bookoo_serial_number is None
 
     # 4) Web portal mode test API endpoints
     calls: list[tuple[str, tuple[int, ...]]] = []

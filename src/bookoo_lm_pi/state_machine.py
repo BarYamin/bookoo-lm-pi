@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from . import acaia_protocol as acaia
-from .bookoo_protocol import BookooFirmwareInfo, BookooMeasurement, BookooModeInfo
+from .bookoo_protocol import BookooFirmwareInfo, BookooMeasurement, BookooModeInfo, BookooSnPart
 from .shot_tracker import (
     BBT_DEFAULT_TIME_SEC,
     BBT_MAX_TIME_SEC,
@@ -81,7 +81,14 @@ class BridgeSession:
         self.buzzer_level: int | None = None
         self.flow_smoothing: bool | None = None
         self.bookoo_cmd_notify_subscribed = False
+        self.bookoo_cmd_rx_source: str | None = None
         self.bookoo_firmware_raw: int | None = None
+        self.bookoo_firmware_version: str | None = None
+        self.bookoo_firmware_is_beta: bool | None = None
+        self.bookoo_firmware_extra: str | None = None
+        self.bookoo_sn_prefix: str | None = None
+        self.bookoo_sn_suffix: str | None = None
+        self.bookoo_serial_number: str | None = None
         self.bookoo_current_mode: int | None = None
         self.bookoo_enabled_modes_mask: int | None = None
         self.bookoo_flow_submode: int | None = None
@@ -294,7 +301,7 @@ class BridgeSession:
                 return True
         return False
 
-    def update_bookoo_mode_info(self, info: BookooModeInfo) -> None:
+    def update_bookoo_mode_info(self, info: BookooModeInfo, source: str | None = None) -> None:
         self.bookoo_current_mode = info.current_mode
         if info.enabled_mask != 0:
             self.bookoo_enabled_modes_mask = info.enabled_mask
@@ -303,9 +310,28 @@ class BridgeSession:
         if info.ratio_submode is not None:
             self.bookoo_ratio_submode = info.ratio_submode
         self.bookoo_mode_raw_hex = info.raw_hex or None
+        if source:
+            self.bookoo_cmd_rx_source = source
 
-    def update_bookoo_firmware_info(self, info: BookooFirmwareInfo) -> None:
+    def update_bookoo_firmware_info(self, info: BookooFirmwareInfo, source: str | None = None) -> None:
         self.bookoo_firmware_raw = info.raw_u16
+        self.bookoo_firmware_version = info.version or None
+        self.bookoo_firmware_is_beta = info.is_beta
+        self.bookoo_firmware_extra = info.extra_ascii or None
+        if source:
+            self.bookoo_cmd_rx_source = source
+
+    def update_bookoo_sn_part(self, part: BookooSnPart, source: str | None = None) -> str | None:
+        if part.is_prefix:
+            self.bookoo_sn_prefix = part.text
+        else:
+            self.bookoo_sn_suffix = part.text
+        if source:
+            self.bookoo_cmd_rx_source = source
+        if self.bookoo_sn_prefix and self.bookoo_sn_suffix:
+            self.bookoo_serial_number = f"{self.bookoo_sn_prefix}{self.bookoo_sn_suffix}"
+            return self.bookoo_serial_number
+        return None
 
     def mark_bookoo_disconnected(self) -> None:
         self.flow_gps = 0.0
@@ -317,7 +343,14 @@ class BridgeSession:
         self.buzzer_level = None
         self.flow_smoothing = None
         self.bookoo_cmd_notify_subscribed = False
+        self.bookoo_cmd_rx_source = None
         self.bookoo_firmware_raw = None
+        self.bookoo_firmware_version = None
+        self.bookoo_firmware_is_beta = None
+        self.bookoo_firmware_extra = None
+        self.bookoo_sn_prefix = None
+        self.bookoo_sn_suffix = None
+        self.bookoo_serial_number = None
         self.bookoo_current_mode = None
         self.bookoo_enabled_modes_mask = None
         self.bookoo_flow_submode = None
