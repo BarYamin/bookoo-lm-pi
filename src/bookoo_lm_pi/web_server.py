@@ -393,7 +393,7 @@ PORTAL_HTML = """<!doctype html>
     </div>
 
     <div class="card">
-      <h2>Scale Settings &amp; Modes</h2>
+      <h2>BOOKOO Scale Controls</h2>
       <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
         <input type="checkbox" id="smoothCheck" onchange="toggleSmoothing(this.checked)" disabled />
         <span>Flow rate smoothing <span class="sub">(turn OFF for lowest BBW lag)</span></span>
@@ -743,7 +743,7 @@ async function poll() {
       ? `Released for official BOOKOO app (${fmtCountdown(relRem)} left)`
       : (d.bookoo.connected
         ? `Connected (${d.bookoo.battery}%)${bkMetaStr} · ${d.bookoo.bound_mac || ''}`
-        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired yet'));
+        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired — click Scan BOOKOO to choose one'));
     const pairShortcut = document.getElementById('pairShortcut');
     if (pairShortcut) pairShortcut.style.display = d.bookoo.bound_mac ? 'none' : 'inline-block';
     const scaleTabDot = document.getElementById('scaleTabDot');
