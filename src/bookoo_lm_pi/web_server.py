@@ -252,6 +252,37 @@ PORTAL_HTML = """<!doctype html>
   }
   .exp-prog > div { height: 100%; background: #4fc3f7; transition: width 0.25s; }
   .exp-prog.ready > div { background: var(--green); }
+  .tabs {
+    position: sticky; top: 8px; z-index: 20;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px;
+    padding: 5px; margin-bottom: 14px;
+    background: rgba(20, 24, 30, 0.94); backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 14px;
+  }
+  .tab-btn {
+    position: relative; flex: none; min-width: 0; width: 100%;
+    padding: 9px 4px; border: none; border-radius: 10px;
+    background: transparent; color: var(--muted);
+    font-size: 0.8rem; font-weight: 600; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    transition: background 0.15s, color 0.15s;
+  }
+  .tab-btn:hover { background: rgba(255, 255, 255, 0.05); color: var(--text); }
+  .tab-btn.active { background: #1e88e5; color: #fff; }
+  .tab-dot {
+    display: none; width: 6px; height: 6px; border-radius: 50%;
+    position: absolute; top: 6px; right: 6px; background: var(--amber);
+  }
+  .tab-dot.show { display: inline-block; }
+  .tab-dot.cyan { background: var(--cyan); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .quick-link {
+    display: inline-block; margin-top: 6px; font-size: 0.78rem;
+    color: var(--cyan); cursor: pointer; text-decoration: none;
+  }
+  .quick-link:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -261,285 +292,328 @@ PORTAL_HTML = """<!doctype html>
     <span class="ver" id="ver">RPi Bridge</span>
   </header>
 
-  <div class="card">
-    <div class="weight stale" id="weight">--.- g</div>
-    <div class="metrics">
-      <div><span class="m-lbl">TIMER</span><span class="timer" id="timer">00:00.0</span></div>
-      <div><span class="m-lbl">FLOW</span><span class="flow" id="flow">0.00 g/s</span></div>
-      <div><span class="m-lbl">BATTERY</span><span id="batt">--%</span></div>
-    </div>
-  </div>
+  <nav class="tabs" role="tablist" aria-label="Bridge sections">
+    <button class="tab-btn active" role="tab" aria-selected="true" data-tab="live" onclick="switchTab('live')">Live</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="scale" onclick="switchTab('scale')">Scale<span class="tab-dot" id="scaleTabDot"></span></button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="brew" onclick="switchTab('brew')">Brew &amp; Bridge</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="system" onclick="switchTab('system')">System<span class="tab-dot cyan" id="sysTabDot"></span></button>
+  </nav>
 
-  <div class="card" id="shotCard">
-    <div class="shot-hdr">
-      <h2>Last Shot &amp; Dial-In</h2>
-      <span class="badge" id="shotBadge">No shots yet</span>
-    </div>
-    <div class="sub" id="shotHint" style="margin-bottom:8px">Pull an espresso shot (&gt;= 5 g) to record extraction curve, drip-tail, and dial-in hints.</div>
-    <div id="shotBody" style="display:none">
-      <div class="shot-grid">
-        <div class="shot-stat"><span class="m-lbl">YIELD (CUT + DRIP)</span><strong id="shotYield">--</strong></div>
-        <div class="shot-stat"><span class="m-lbl">1ST DROP / EXTRACTION</span><strong id="shotTime">--</strong></div>
-        <div class="shot-stat"><span class="m-lbl">AVG / PEAK FLOW</span><strong id="shotFlow">--</strong></div>
-        <div class="shot-stat"><span class="m-lbl">VALVE TIME / RECORDED</span><strong id="shotValve">--</strong></div>
+  <section class="tab-panel active" id="tab-live" role="tabpanel">
+    <div class="card">
+      <div class="weight stale" id="weight">--.- g</div>
+      <div class="metrics">
+        <div><span class="m-lbl">TIMER</span><span class="timer" id="timer">00:00.0</span></div>
+        <div><span class="m-lbl">FLOW</span><span class="flow" id="flow">0.00 g/s</span></div>
+        <div><span class="m-lbl">BATTERY</span><span id="batt">--%</span></div>
       </div>
-      <div class="chart-bar">
-        <div class="chart-readout" id="shotReadout">Hover or drag to inspect · scroll/pinch to zoom</div>
-        <div class="chart-tools">
-          <button class="chart-btn" id="zoomOutBtn" onclick="zoomShotChart(1.5)" title="Zoom out">−</button>
-          <button class="chart-btn" id="zoomInBtn" onclick="zoomShotChart(0.65)" title="Zoom in">+</button>
-          <button class="chart-btn" id="zoomResetBtn" onclick="resetShotZoom()" disabled>Reset</button>
+      <div class="actions" style="margin-top:12px">
+        <button class="primary" id="tareBtn" onclick="tareScale()">Tare</button>
+        <button id="tareStartBtn" onclick="tareStartScale()" disabled>Tare + Start</button>
+        <button class="danger" id="shutdownBtn" onclick="shutdownScale()" disabled>Power Off</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Connection Status</h2>
+      <div class="row">
+        <span class="dot" id="bkDot"></span>
+        <div class="info">
+          <strong id="bkTitle">BOOKOO Scale</strong>
+          <div class="sub" id="bkSub">Loading...</div>
+          <a class="quick-link" id="pairShortcut" style="display:none" onclick="switchTab('scale')">Pair a BOOKOO scale →</a>
         </div>
       </div>
-      <svg class="shot-curve" id="shotCurve" viewBox="0 0 480 175"></svg>
-      <div class="sub" style="display:flex;justify-content:space-between;margin-bottom:6px">
-        <span><span style="color:#ffd54f">■</span> Weight (g) · <span style="color:#4fc3f7">■</span> Flow (g/s)</span>
-        <span id="shotLegend"></span>
-      </div>
-      <div class="shot-hist" id="shotHist"></div>
-      <div class="actions" style="margin-top:8px">
-        <button class="primary" onclick="downloadShotsCsv()">Export CSV</button>
-        <button onclick="clearShotHistory()">Clear Shot History</button>
+      <div class="row">
+        <span class="dot" id="lmDot"></span>
+        <div class="info">
+          <strong id="lmTitle">Linea Mini (LMZ-BOOKOO)</strong>
+          <div class="sub" id="lmSub">Loading...</div>
+        </div>
       </div>
     </div>
-  </div>
 
-  <div class="card">
-    <h2>Connection Status</h2>
-    <div class="row">
-      <span class="dot" id="bkDot"></span>
-      <div class="info">
-        <strong id="bkTitle">BOOKOO Scale</strong>
-        <div class="sub" id="bkSub">Loading...</div>
+    <div class="card" id="shotCard">
+      <div class="shot-hdr">
+        <h2>Last Shot &amp; Dial-In</h2>
+        <span class="badge" id="shotBadge">No shots yet</span>
+      </div>
+      <div class="sub" id="shotHint" style="margin-bottom:8px">Pull an espresso shot (&gt;= 5 g) to record extraction curve, drip-tail, and dial-in hints.</div>
+      <div id="shotBody" style="display:none">
+        <div class="shot-grid">
+          <div class="shot-stat"><span class="m-lbl">YIELD (CUT + DRIP)</span><strong id="shotYield">--</strong></div>
+          <div class="shot-stat"><span class="m-lbl">1ST DROP / EXTRACTION</span><strong id="shotTime">--</strong></div>
+          <div class="shot-stat"><span class="m-lbl">AVG / PEAK FLOW</span><strong id="shotFlow">--</strong></div>
+          <div class="shot-stat"><span class="m-lbl">VALVE TIME / RECORDED</span><strong id="shotValve">--</strong></div>
+        </div>
+        <div class="chart-bar">
+          <div class="chart-readout" id="shotReadout">Hover or drag to inspect · scroll/pinch to zoom</div>
+          <div class="chart-tools">
+            <button class="chart-btn" id="zoomOutBtn" onclick="zoomShotChart(1.5)" title="Zoom out">−</button>
+            <button class="chart-btn" id="zoomInBtn" onclick="zoomShotChart(0.65)" title="Zoom in">+</button>
+            <button class="chart-btn" id="zoomResetBtn" onclick="resetShotZoom()" disabled>Reset</button>
+          </div>
+        </div>
+        <svg class="shot-curve" id="shotCurve" viewBox="0 0 480 175"></svg>
+        <div class="sub" style="display:flex;justify-content:space-between;margin-bottom:6px">
+          <span><span style="color:#ffd54f">■</span> Weight (g) · <span style="color:#4fc3f7">■</span> Flow (g/s)</span>
+          <span id="shotLegend"></span>
+        </div>
+        <div class="shot-hist" id="shotHist"></div>
+        <div class="actions" style="margin-top:8px">
+          <button class="primary" onclick="downloadShotsCsv()">Export CSV</button>
+          <button onclick="clearShotHistory()">Clear Shot History</button>
+        </div>
       </div>
     </div>
-    <div class="row">
-      <span class="dot" id="lmDot"></span>
-      <div class="info">
-        <strong id="lmTitle">Linea Mini (LMZ-BOOKOO)</strong>
-        <div class="sub" id="lmSub">Loading...</div>
+  </section>
+
+  <section class="tab-panel" id="tab-scale" role="tabpanel">
+    <div class="card">
+      <h2>Scale Pairing &amp; App Release</h2>
+      <div class="actions" style="margin-top:0">
+        <button class="primary" id="scanBtn" onclick="scanScales()">Scan BOOKOO</button>
+        <button class="danger" id="forgetBtn" onclick="forgetScale()" disabled>Forget Scale</button>
+      </div>
+      <div id="scanPicker" style="display:none;margin-top:10px">
+        <div class="inline">
+          <select id="scanSelect"></select>
+          <button class="primary" id="bindSelBtn" onclick="bindSelectedScale()">Pair Scale</button>
+        </div>
+      </div>
+      <div class="sub" id="scanMsg" style="margin-top:6px"></div>
+      <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
+        <div class="sub" style="margin-bottom:6px">
+          Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
+        </div>
+        <div class="actions" style="margin-top:0">
+          <button id="releaseBtn" onclick="toggleRelease()">Release BOOKOO (5 min)</button>
+        </div>
       </div>
     </div>
-    <div class="actions">
-      <button class="primary" id="tareBtn" onclick="tareScale()">Tare BOOKOO</button>
-      <button id="scanBtn" onclick="scanScales()">Scan BOOKOO</button>
-      <button class="danger" id="forgetBtn" onclick="forgetScale()" disabled>Forget Scale</button>
+
+    <div class="card">
+      <h2>Scale Settings &amp; Modes</h2>
+      <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
+        <input type="checkbox" id="smoothCheck" onchange="toggleSmoothing(this.checked)" disabled />
+        <span>Flow rate smoothing <span class="sub">(turn OFF for lowest BBW lag)</span></span>
+      </label>
+      <div class="ctl-row">
+        <span>Buzzer volume</span>
+        <div class="ctl-right">
+          <select id="beepSelect" onchange="setBeepLevel(this.value)" disabled>
+            <option value="0">0 · Mute</option>
+            <option value="1">1 · Quiet</option>
+            <option value="2">2 · Low</option>
+            <option value="3">3 · Medium</option>
+            <option value="4">4 · Loud</option>
+            <option value="5">5 · Max</option>
+          </select>
+        </div>
+      </div>
+      <div class="ctl-row">
+        <span>Auto-standby <span class="sub">(5–30 min)</span></span>
+        <div class="ctl-right">
+          <input type="number" id="standbyInput" min="5" max="30" placeholder="10" disabled />
+          <button id="standbyBtn" onclick="setStandbyMinutes()" disabled>Set</button>
+        </div>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
+        <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>
+      </label>
+      <div id="bkModeSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
+        <div class="ctl-row" style="margin-top:0">
+          <span>Scale mode <strong id="bkModeBadge" style="color:var(--cyan);margin-left:4px">--</strong></span>
+          <div class="ctl-right">
+            <select id="bkModeSelect" onchange="switchBookooMode(this.value)">
+              <option value="0">Weight</option>
+              <option value="1">Timing (BBW)</option>
+              <option value="2" id="bkModeOpt2">Auto</option>
+            </select>
+          </div>
+        </div>
+        <div class="sub" style="margin:6px 0 4px">Enabled modes on scale:</div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:13px">
+          <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis0" onchange="toggleBookooModeVis(0, this.checked)" /> Weight</label>
+          <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis1" onchange="toggleBookooModeVis(1, this.checked)" /> Timing (BBW)</label>
+          <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis2" onchange="toggleBookooModeVis(2, this.checked)" /> <span id="modeVis2Lbl">Auto</span></label>
+          <label id="modeVis3Wrap" style="display:none;align-items:center;gap:5px"><input type="checkbox" id="modeVis3" onchange="toggleBookooModeVis(3, this.checked)" /> Auto</label>
+        </div>
+      </div>
+      <div id="bkUltraSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
+        <div class="sub" style="margin-bottom:4px;color:var(--cyan)">BOOKOO Ultra Settings</div>
+        <div class="ctl-row">
+          <span>Weight limit</span>
+          <div class="ctl-right">
+            <select id="ultraWeightLimitSel" onchange="setUltraSetting({weight_limit_code: Number(this.value)})">
+              <option value="1">Limit 1</option>
+              <option value="2">Limit 2</option>
+            </select>
+          </div>
+        </div>
+        <div class="ctl-row">
+          <span>Body color</span>
+          <div class="ctl-right">
+            <select id="ultraBodyColorSel" onchange="setUltraSetting({body_color_code: Number(this.value)})">
+              <option value="1">Color 1</option>
+              <option value="2">Color 2</option>
+            </select>
+          </div>
+        </div>
+        <div class="ctl-row">
+          <span>Auto-stop (Timing)</span>
+          <div class="ctl-right">
+            <select id="ultraAutoStopSel" onchange="setUltraSetting({auto_stop_timing: Number(this.value)})">
+              <option value="0">0 · Flow stop</option>
+              <option value="1">1 · Cup/filter removed</option>
+              <option value="2">2 · Server removed</option>
+            </select>
+          </div>
+        </div>
+      </div>
     </div>
-    <div id="scanPicker" style="display:none;margin-top:10px">
+  </section>
+
+  <section class="tab-panel" id="tab-brew" role="tabpanel">
+    <div class="card">
+      <h2>Brew Automations</h2>
+      <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
+        <input type="checkbox" id="autoShutdownCheck" onchange="toggleAutoShutdown(this.checked)" />
+        <span>Auto power-off BOOKOO when Linea Mini enters standby</span>
+      </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="readyChimeCheck" onchange="toggleReadyChime(this.checked)" />
+        <span>Chime BOOKOO when BBW/BBT ready <span class="sub">(1 beep = BBW · 2 beeps = BBT)</span></span>
+      </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="firstDropCheck" onchange="toggleFirstDrop(this.checked)" />
+        <span>Start scale timer on 1st drop <span class="sub">(OFF = sync with machine valve)</span></span>
+      </label>
+      <div class="ctl-row">
+        <span>1st-drop weight threshold <span class="sub">(0.1–2.0 g)</span></span>
+        <div class="ctl-right">
+          <input type="number" id="firstDropInput" min="0.1" max="2.0" step="0.1" placeholder="0.3" />
+          <button id="firstDropBtn" onclick="setFirstDropThreshold()">Set</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="shot-hdr">
+        <h2>Brew-by-Time</h2>
+        <span class="badge fast">EXPERIMENTAL</span>
+      </div>
+      <div class="exp-box">
+        <strong>Experimental disclaimer:</strong> Streams a synthetic weight curve shaped from your real BBW shots so the Linea Mini closes its valve at your target time while landing on your active Dose target (0.0 g error). Requires <strong>Dose 1</strong> or <strong>Dose 2</strong> mode (not Continuous). Although shaped to preserve La Marzocco's adaptive drip predictor, synthetic curves may still affect drip prediction over time — monitor your next BBW shot after switching back.
+      </div>
+      <div class="sub" id="bbtStatusText">Checking BBW reference data...</div>
+      <div class="exp-prog" id="bbtProg"><div id="bbtProgBar" style="width:0%"></div></div>
+      <label class="toggle-row" style="margin-top:6px">
+        <input type="checkbox" id="bbtEnableCheck" onchange="toggleBbtEnabled(this.checked)" disabled />
+        <span>Enable Brew-by-Time (Experimental) <span class="sub" id="bbtDoseHint"></span></span>
+      </label>
+      <div class="ctl-row">
+        <span>Target brew time <span class="sub">(5–60 s)</span></span>
+        <div class="ctl-right">
+          <input type="number" id="bbtSecInput" min="5" max="60" step="0.5" placeholder="28.0" />
+          <button id="bbtSecBtn" onclick="setBbtSec()">Set</button>
+        </div>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="bbtFirstDropCheck" onchange="toggleBbtFirstDrop(this.checked)" />
+        <span>Count time from 1st drop <span class="sub">(requires BOOKOO on; falls back to valve open if off)</span></span>
+      </label>
+    </div>
+
+    <div class="card">
+      <h2>Bridge Identity &amp; Standby</h2>
+      <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
       <div class="inline">
-        <select id="scanSelect"></select>
-        <button class="primary" id="bindSelBtn" onclick="bindSelectedScale()">Pair Scale</button>
+        <input type="text" id="advName" maxlength="20" placeholder="LMZ-BOOKOO" />
+        <button class="primary" onclick="saveName()">Save</button>
       </div>
+      <div class="actions">
+        <button id="pairBtn" onclick="togglePairing()">Pairing / Test Mode (3m)</button>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
+        <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
+      </label>
     </div>
-    <div class="sub" id="scanMsg" style="margin-top:6px"></div>
-  </div>
+  </section>
 
-  <div class="card">
-    <h2>BOOKOO Scale Controls</h2>
-    <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
-      <input type="checkbox" id="smoothCheck" onchange="toggleSmoothing(this.checked)" disabled />
-      <span>Flow rate smoothing <span class="sub">(turn OFF for lowest BBW lag)</span></span>
-    </label>
-    <div class="ctl-row">
-      <span>Buzzer volume</span>
-      <div class="ctl-right">
-        <select id="beepSelect" onchange="setBeepLevel(this.value)" disabled>
-          <option value="0">0 · Mute</option>
-          <option value="1">1 · Quiet</option>
-          <option value="2">2 · Low</option>
-          <option value="3">3 · Medium</option>
-          <option value="4">4 · Loud</option>
-          <option value="5">5 · Max</option>
-        </select>
-      </div>
-    </div>
-    <div class="ctl-row">
-      <span>Auto-standby <span class="sub">(5–30 min)</span></span>
-      <div class="ctl-right">
-        <input type="number" id="standbyInput" min="5" max="30" placeholder="10" disabled />
-        <button id="standbyBtn" onclick="setStandbyMinutes()" disabled>Set</button>
-      </div>
-    </div>
-    <div class="actions">
-      <button id="tareStartBtn" onclick="tareStartScale()" disabled>Tare + Start</button>
-      <button class="danger" id="shutdownBtn" onclick="shutdownScale()" disabled>Power Off Scale</button>
-    </div>
-    <label class="toggle-row">
-      <input type="checkbox" id="autoShutdownCheck" onchange="toggleAutoShutdown(this.checked)" />
-      <span>Auto power-off BOOKOO when Linea Mini enters standby</span>
-    </label>
-    <label class="toggle-row">
-      <input type="checkbox" id="readyChimeCheck" onchange="toggleReadyChime(this.checked)" />
-      <span>Chime BOOKOO when BBW/BBT ready <span class="sub">(1 beep = BBW · 2 beeps = BBT)</span></span>
-    </label>
-    <label class="toggle-row">
-      <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
-      <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>
-    </label>
-    <div id="bkModeSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
-      <div class="ctl-row" style="margin-top:0">
-        <span>Scale mode <strong id="bkModeBadge" style="color:var(--cyan);margin-left:4px">--</strong></span>
-        <div class="ctl-right">
-          <select id="bkModeSelect" onchange="switchBookooMode(this.value)">
-            <option value="0">Weight</option>
-            <option value="1">Timing (BBW)</option>
-            <option value="2" id="bkModeOpt2">Auto</option>
-          </select>
-        </div>
-      </div>
-      <div class="sub" style="margin:6px 0 4px">Enabled modes on scale:</div>
-      <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:13px">
-        <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis0" onchange="toggleBookooModeVis(0, this.checked)" /> Weight</label>
-        <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis1" onchange="toggleBookooModeVis(1, this.checked)" /> Timing (BBW)</label>
-        <label style="display:flex;align-items:center;gap:5px"><input type="checkbox" id="modeVis2" onchange="toggleBookooModeVis(2, this.checked)" /> <span id="modeVis2Lbl">Auto</span></label>
-        <label id="modeVis3Wrap" style="display:none;align-items:center;gap:5px"><input type="checkbox" id="modeVis3" onchange="toggleBookooModeVis(3, this.checked)" /> Auto</label>
-      </div>
-    </div>
-    <div id="bkUltraSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
-      <div class="sub" style="margin-bottom:4px;color:var(--cyan)">BOOKOO Ultra Settings</div>
-      <div class="ctl-row">
-        <span>Weight limit</span>
-        <div class="ctl-right">
-          <select id="ultraWeightLimitSel" onchange="setUltraSetting({weight_limit_code: Number(this.value)})">
-            <option value="1">Limit 1</option>
-            <option value="2">Limit 2</option>
-          </select>
-        </div>
-      </div>
-      <div class="ctl-row">
-        <span>Body color</span>
-        <div class="ctl-right">
-          <select id="ultraBodyColorSel" onchange="setUltraSetting({body_color_code: Number(this.value)})">
-            <option value="1">Color 1</option>
-            <option value="2">Color 2</option>
-          </select>
-        </div>
-      </div>
-      <div class="ctl-row">
-        <span>Auto-stop (Timing)</span>
-        <div class="ctl-right">
-          <select id="ultraAutoStopSel" onchange="setUltraSetting({auto_stop_timing: Number(this.value)})">
-            <option value="0">0 · Flow stop</option>
-            <option value="1">1 · Cup/filter removed</option>
-            <option value="2">2 · Server removed</option>
-          </select>
-        </div>
-      </div>
-    </div>
-    <label class="toggle-row">
-      <input type="checkbox" id="firstDropCheck" onchange="toggleFirstDrop(this.checked)" />
-      <span>Start scale timer on 1st drop <span class="sub">(OFF = sync with machine valve)</span></span>
-    </label>
-    <div class="ctl-row">
-      <span>1st-drop weight threshold <span class="sub">(0.1–2.0 g)</span></span>
-      <div class="ctl-right">
-        <input type="number" id="firstDropInput" min="0.1" max="2.0" step="0.1" placeholder="0.3" />
-        <button id="firstDropBtn" onclick="setFirstDropThreshold()">Set</button>
-      </div>
-    </div>
-    <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
+  <section class="tab-panel" id="tab-system" role="tabpanel">
+    <div class="card">
+      <h2>Software Update (OTA)</h2>
       <div class="sub" style="margin-bottom:6px">
-        Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
+        GitHub Actions Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">No token</strong>)
+      </div>
+      <div class="inline" style="margin-bottom:8px">
+        <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
+        <button onclick="saveGhToken()">Save PAT</button>
+      </div>
+      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Auto-checks every 2 min when PAT is saved</div>
+      <div class="actions" style="margin-top:0">
+        <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
+        <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
+      </div>
+      <div class="ota-banner" id="otaBanner"></div>
+    </div>
+
+    <div class="card">
+      <h2>Diagnostics Export</h2>
+      <div class="sub" style="margin-bottom:8px">
+        Download a scrubbed JSON diagnostics bundle (logs, BlueZ info, recent shots — zero PATs/tokens) to attach to a bug report.
+      </div>
+      <div class="inline" style="margin-bottom:8px">
+        <input type="text" id="diagNote" maxlength="200" placeholder="Optional note (e.g. shot stopped early at 28g)" />
       </div>
       <div class="actions" style="margin-top:0">
-        <button id="releaseBtn" onclick="toggleRelease()">Release BOOKOO (5 min)</button>
+        <button class="primary" onclick="downloadDiagnostics()">Download Diagnostics JSON</button>
       </div>
     </div>
-  </div>
 
-  <div class="card">
-    <div class="shot-hdr">
-      <h2>Brew-by-Time</h2>
-      <span class="badge fast">EXPERIMENTAL</span>
-    </div>
-    <div class="exp-box">
-      <strong>Experimental disclaimer:</strong> Streams a synthetic weight curve shaped from your real BBW shots so the Linea Mini closes its valve at your target time while landing on your active Dose target (0.0 g error). Requires <strong>Dose 1</strong> or <strong>Dose 2</strong> mode (not Continuous). Although shaped to preserve La Marzocco's adaptive drip predictor, synthetic curves may still affect drip prediction over time — monitor your next BBW shot after switching back.
-    </div>
-    <div class="sub" id="bbtStatusText">Checking BBW reference data...</div>
-    <div class="exp-prog" id="bbtProg"><div id="bbtProgBar" style="width:0%"></div></div>
-    <label class="toggle-row" style="margin-top:6px">
-      <input type="checkbox" id="bbtEnableCheck" onchange="toggleBbtEnabled(this.checked)" disabled />
-      <span>Enable Brew-by-Time (Experimental) <span class="sub" id="bbtDoseHint"></span></span>
-    </label>
-    <div class="ctl-row">
-      <span>Target brew time <span class="sub">(5–60 s)</span></span>
-      <div class="ctl-right">
-        <input type="number" id="bbtSecInput" min="5" max="60" step="0.5" placeholder="28.0" />
-        <button id="bbtSecBtn" onclick="setBbtSec()">Set</button>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+        <h2 style="margin:0">Live Bridge Log</h2>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button style="flex:0 0 auto;min-width:54px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
+          <button style="flex:0 0 auto;min-width:68px;padding:5px 10px;font-size:0.75rem" onclick="downloadLogs()">Download</button>
+          <button style="flex:0 0 auto;min-width:50px;padding:5px 10px;font-size:0.75rem" onclick="window.open('/api/logs.txt','_blank')">Raw</button>
+          <button style="flex:0 0 auto;min-width:54px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
+        </div>
       </div>
+      <label class="toggle-row" style="margin-top:0;margin-bottom:8px;padding-top:0;border-top:none">
+        <input type="checkbox" id="bleDebugCheck" onchange="toggleBleDebug(this.checked)" />
+        <span>Verbose BLE packet log (captures all RX/TX, 0x26, 4C8A &amp; Air Patch hex)</span>
+      </label>
+      <div class="log-box" id="logBox"></div>
     </div>
-    <label class="toggle-row">
-      <input type="checkbox" id="bbtFirstDropCheck" onchange="toggleBbtFirstDrop(this.checked)" />
-      <span>Count time from 1st drop <span class="sub">(requires BOOKOO on; falls back to valve open if off)</span></span>
-    </label>
-  </div>
-
-  <div class="card">
-    <h2>Bridge Identity &amp; Standby</h2>
-    <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
-    <div class="inline">
-      <input type="text" id="advName" maxlength="20" placeholder="LMZ-BOOKOO" />
-      <button class="primary" onclick="saveName()">Save</button>
-    </div>
-    <div class="actions">
-      <button id="pairBtn" onclick="togglePairing()">Pairing / Test Mode (3m)</button>
-    </div>
-    <label class="toggle-row">
-      <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
-      <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
-    </label>
-  </div>
-
-  <div class="card">
-    <h2>Software Update (OTA)</h2>
-    <div class="sub" style="margin-bottom:6px">
-      GitHub Actions Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">No token</strong>)
-    </div>
-    <div class="inline" style="margin-bottom:8px">
-      <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
-      <button onclick="saveGhToken()">Save PAT</button>
-    </div>
-    <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Auto-checks every 2 min when PAT is saved</div>
-    <div class="actions" style="margin-top:0">
-      <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
-      <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
-    </div>
-    <div class="ota-banner" id="otaBanner"></div>
-  </div>
-
-  <div class="card">
-    <h2>Diagnostics Export</h2>
-    <div class="sub" style="margin-bottom:8px">
-      Download a scrubbed JSON diagnostics bundle (logs, BlueZ info, recent shots — zero PATs/tokens) to attach to a bug report.
-    </div>
-    <div class="inline" style="margin-bottom:8px">
-      <input type="text" id="diagNote" maxlength="200" placeholder="Optional note (e.g. shot stopped early at 28g)" />
-    </div>
-    <div class="actions" style="margin-top:0">
-      <button class="primary" onclick="downloadDiagnostics()">Download Diagnostics JSON</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-      <h2 style="margin:0">Live Bridge Log</h2>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button style="flex:0 0 auto;min-width:54px;padding:5px 10px;font-size:0.75rem" onclick="copyLogs()">Copy</button>
-        <button style="flex:0 0 auto;min-width:68px;padding:5px 10px;font-size:0.75rem" onclick="downloadLogs()">Download</button>
-        <button style="flex:0 0 auto;min-width:50px;padding:5px 10px;font-size:0.75rem" onclick="window.open('/api/logs.txt','_blank')">Raw</button>
-        <button style="flex:0 0 auto;min-width:54px;padding:5px 10px;font-size:0.75rem" onclick="clearLogs()">Clear</button>
-      </div>
-    </div>
-    <label class="toggle-row" style="margin-top:0;margin-bottom:8px;padding-top:0;border-top:none">
-      <input type="checkbox" id="bleDebugCheck" onchange="toggleBleDebug(this.checked)" />
-      <span>Verbose BLE packet log (captures all RX/TX, 0x26, 4C8A &amp; Air Patch hex)</span>
-    </label>
-    <div class="log-box" id="logBox"></div>
-  </div>
+  </section>
 </div>
 <div class="toast" id="toast"></div>
 
 <script>
+const VALID_TABS = ['live', 'scale', 'brew', 'system'];
+function switchTab(tabId) {
+  const next = VALID_TABS.includes(tabId) ? tabId : 'live';
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    const active = btn.dataset.tab === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.tab-panel').forEach(panel => {
+    panel.classList.toggle('active', panel.id === 'tab-' + next);
+  });
+  try { sessionStorage.setItem('bk_active_tab', next); } catch (_) {}
+}
+(function initTab() {
+  const hashTab = (window.location.hash || '').replace('#', '');
+  let saved = '';
+  try { saved = sessionStorage.getItem('bk_active_tab') || ''; } catch (_) {}
+  switchTab(VALID_TABS.includes(hashTab) ? hashTab : (VALID_TABS.includes(saved) ? saved : 'live'));
+})();
 let nameDirty = false;
 let standbyDirty = false;
 let firstDropDirty = false;
@@ -669,7 +743,11 @@ async function poll() {
       ? `Released for official BOOKOO app (${fmtCountdown(relRem)} left)`
       : (d.bookoo.connected
         ? `Connected (${d.bookoo.battery}%)${bkMetaStr} · ${d.bookoo.bound_mac || ''}`
-        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired — click Scan BOOKOO to choose one'));
+        : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired yet'));
+    const pairShortcut = document.getElementById('pairShortcut');
+    if (pairShortcut) pairShortcut.style.display = d.bookoo.bound_mac ? 'none' : 'inline-block';
+    const scaleTabDot = document.getElementById('scaleTabDot');
+    if (scaleTabDot) scaleTabDot.classList.toggle('show', releaseActive || d.bookoo.bbw_compatible_mode === false);
     document.getElementById('autoCompatibleModeCheck').checked = d.bookoo.auto_compatible_mode !== false;
     const bkModeSec = document.getElementById('bkModeSection');
     const hasMode = bkConn && d.bookoo.current_mode !== null && d.bookoo.current_mode !== undefined;
@@ -806,6 +884,8 @@ async function poll() {
       checkBtn.disabled = !hasTok || checking || ghBusy === 'pull';
       checkBtn.textContent = checking ? 'Checking...' : 'Check Latest';
       pullBtn.disabled = !updAvail || checking || !!ghBusy;
+      const sysTabDot = document.getElementById('sysTabDot');
+      if (sysTabDot) sysTabDot.classList.toggle('show', !!updAvail);
       pullBtn.textContent = ghBusy === 'pull'
         ? 'Installing...'
         : (updAvail && latestVer ? `Pull & Install v${latestVer}` : 'Pull & Install');
