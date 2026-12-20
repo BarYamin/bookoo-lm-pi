@@ -31,6 +31,7 @@ APP_ROOT_PATH = "/com/bookoolm/bridge"
 ADV_PATH = "/com/bookoolm/bridge/advertisement0"
 UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC = 75.0
 STANDBY_SHUTDOWN_DELAY_SEC = 5.0
+SMART_STANDBY_DISCONNECT_GRACE_SEC = 5.0
 PRIORITY_TX_HOLD_SEC = 0.25
 PRIORITY_FRAME_GAP_SEC = 0.035
 BOOKOO_RELAY_DELAY_SEC = 0.035
@@ -647,6 +648,7 @@ class LineaMiniBluezServer:
         exclude_disconnect_mac: Optional[Callable[[], Optional[str]]] = None,
         unidentified_timeout_sec: float = UNIDENTIFIED_SUBSCRIBE_TIMEOUT_SEC,
         standby_shutdown_delay_sec: float = STANDBY_SHUTDOWN_DELAY_SEC,
+        smart_standby_disconnect_grace_sec: float = SMART_STANDBY_DISCONNECT_GRACE_SEC,
     ) -> None:
         self._session = session
         self._advertise_name = advertise_name.strip()[:20] or acaia.DEFAULT_ADVERTISE_NAME
@@ -658,6 +660,8 @@ class LineaMiniBluezServer:
         self._exclude_disconnect_mac = exclude_disconnect_mac
         self._unidentified_timeout_sec = max(0.0, float(unidentified_timeout_sec))
         self._standby_shutdown_delay_sec = max(0.0, float(standby_shutdown_delay_sec))
+        self._smart_standby_disconnect_grace_sec = max(0.0, float(smart_standby_disconnect_grace_sec))
+        self._bookoo_offline_since: Optional[float] = None
 
         self._bus: Optional[MessageBus] = None
         self._adapter_props = None
@@ -973,10 +977,47 @@ class LineaMiniBluezServer:
             except Exception as exc:
                 log.error("Failed to re-register advertisement: %s", exc)
 
+    async def check_smart_standby_disconnect(self, now: Optional[float] = None) -> bool:
+        """Drops a zombie Linea Mini link if BOOKOO stays offline in Smart Standby."""
+        ts = time.monotonic() if now is None else now
+        if (
+            not self._running
+            or not self._session.subscribed
+            or self._session.should_advertise()
+            or self._session.brew_by_time_active
+        ):
+            self._bookoo_offline_since = None
+            return False
+        if self._bookoo_offline_since is None:
+            self._bookoo_offline_since = ts
+            if self._smart_standby_disconnect_grace_sec > 0.0:
+                return False
+        if (ts - self._bookoo_offline_since) < self._smart_standby_disconnect_grace_sec:
+            return False
+        self._bookoo_offline_since = None
+        disconnected = await self._disconnect_stale_centrals()
+        if disconnected:
+            log.info(
+                "Smart Standby: BOOKOO offline for %.0fs — disconnected Linea Mini (%s) so BBW won't stall and BLE radio can reconnect to BOOKOO",
+                self._smart_standby_disconnect_grace_sec,
+                ", ".join(disconnected),
+            )
+        else:
+            log.info(
+                "Smart Standby: BOOKOO offline for %.0fs — resetting stale Linea Mini session",
+                self._smart_standby_disconnect_grace_sec,
+            )
+            if self._notify_char is not None:
+                self._notify_char.stop_notify()
+            else:
+                self._handle_stop_notify()
+        return True
+
     async def _adv_sync_loop(self) -> None:
         while self._running:
             try:
                 await self.sync_advertising()
+                await self.check_smart_standby_disconnect()
             except Exception as exc:
                 log.debug("Advertising sync warning: %s", exc)
             await asyncio.sleep(0.5)
@@ -1044,13 +1085,14 @@ class LineaMiniBluezServer:
         if self._standby_shutdown_task and not self._standby_shutdown_task.done():
             self._standby_shutdown_task.cancel()
         self._session.on_mini_unsubscribed()
+        self._bookoo_offline_since = None
         self._priority_tx_until = 0.0
         while not self._priority_tx_queue.empty():
             try:
                 self._priority_tx_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-        if self._on_mini_disconnected:
+        if self._on_mini_disconnected and self._session.should_advertise():
             self._on_mini_disconnected()
         if (
             was_standby

@@ -22,6 +22,9 @@ log = logging.getLogger(__name__)
 SCAN_WINDOW_SEC = 3.0
 SCAN_PAUSE_SEC = 2.0
 RECONNECT_DELAY_SEC = 1.5
+DIRECT_CONNECT_AFTER_MISSES = 2
+DIRECT_CONNECT_BACKOFF_SEC = 30.0
+DIRECT_CONNECT_TIMEOUT_SEC = 6.0
 TARE_DEBOUNCE_SEC = 1.8
 TIMER_START_DEBOUNCE_SEC = 2.0
 MIN_WRITE_SPACING_SEC = 0.08
@@ -100,6 +103,9 @@ class BookooBleClient:
         self._auto_mode_attempts: int = 0
         self._ultra_feature_probed: bool = False
         self._sn_probed: bool = False
+        self._scan_misses: int = 0
+        self._last_direct_connect_at: float = 0.0
+        self._prefer_direct_reconnect: bool = False
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -549,6 +555,17 @@ class BookooBleClient:
         self._scan_paused_until = max(self._scan_paused_until, time.monotonic() + max(0.0, seconds))
         log.debug("Paused BOOKOO background scanning for %.0fs", seconds)
 
+    def _should_try_direct_connect(self, now: Optional[float] = None) -> bool:
+        if not self._bound_mac:
+            return False
+        if self._prefer_direct_reconnect:
+            return True
+        ts = time.monotonic() if now is None else now
+        return (
+            self._scan_misses >= DIRECT_CONNECT_AFTER_MISSES
+            and (self._last_direct_connect_at == 0.0 or (ts - self._last_direct_connect_at) >= DIRECT_CONNECT_BACKOFF_SEC)
+        )
+
     async def _connection_loop(self) -> None:
         log.info(
             "BOOKOO listener active (%s)",
@@ -567,10 +584,24 @@ class BookooBleClient:
 
                 device = await self._discover_once()
                 if device is None:
-                    await asyncio.sleep(SCAN_PAUSE_SEC)
+                    self._scan_misses += 1
+                    now = time.monotonic()
+                    if self._should_try_direct_connect(now):
+                        self._prefer_direct_reconnect = False
+                        self._last_direct_connect_at = now
+                        try:
+                            await self._connect_and_stream(self._bound_mac, direct=True)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            log.debug("BOOKOO direct-connect fallback (%s) did not connect: %s", self._bound_mac, exc)
+                    else:
+                        await asyncio.sleep(SCAN_PAUSE_SEC)
                     continue
 
-                await self._connect_and_stream(device)
+                self._scan_misses = 0
+                self._prefer_direct_reconnect = False
+                await self._connect_and_stream(device, direct=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -695,16 +726,21 @@ class BookooBleClient:
             return
         log.info("BOOKOO %s RX [%dB]: %s", source, len(raw), hex_str)
 
-    async def _connect_and_stream(self, device: BLEDevice) -> None:
+    async def _connect_and_stream(self, device: BLEDevice | str, *, direct: bool = False) -> None:
         disconnected = asyncio.Event()
         connected_ready = False
         rx_frames = 0
+        addr = device.address if isinstance(device, BLEDevice) else str(device)
+        label_name = (device.name if isinstance(device, BLEDevice) else None) or self._bound_name or "BOOKOO"
 
         def _on_disconnect(_: BleakClient) -> None:
             if not connected_ready:
-                log.debug("Ignoring transient pre-ready BOOKOO disconnect callback (%s)", device.address)
+                log.debug("Ignoring transient pre-ready BOOKOO disconnect callback (%s)", addr)
                 return
-            log.info("BOOKOO disconnected (%s, rx=%d frames)", device.address, rx_frames)
+            log.info("BOOKOO disconnected (%s, rx=%d frames)", addr, rx_frames)
+            if rx_frames > 0 and self._running and not self.is_released():
+                self._prefer_direct_reconnect = True
+                self._last_direct_connect_at = 0.0
             self._last_scale_timer_ms = None
             self._scale_timer_advanced_at = 0.0
             self._last_tare_tx_at = 0.0
@@ -746,25 +782,34 @@ class BookooBleClient:
         self._auto_mode_attempts = 0
         self._ultra_feature_probed = False
         self._sn_probed = False
-        log.info("Connecting to BOOKOO '%s' (%s)...", device.name or "BOOKOO", device.address)
+        if direct:
+            log.debug("Trying direct BLE connect to BOOKOO '%s' (%s)...", label_name, addr)
+        else:
+            log.info("Connecting to BOOKOO '%s' (%s)...", label_name, addr)
         async with BleakClient(
             device,
             disconnected_callback=_on_disconnect,
             adapter=self._adapter,
-            timeout=10.0,
+            timeout=DIRECT_CONNECT_TIMEOUT_SEC if direct else 10.0,
         ) as client:
             disconnected.clear()
             connected_ready = True
+            self._scan_misses = 0
+            self._prefer_direct_reconnect = False
             self._client = client
             await client.start_notify(bookoo.CHAR_NOTIFY_UUID, _on_notify)
             try:
                 await client.start_notify(bookoo.CHAR_WRITE_UUID, _on_cmd_notify)
                 self._session.bookoo_cmd_notify_subscribed = True
-                log.info("BOOKOO 0xFF12 command notifications subscribed (%s)", device.address)
+                log.info("BOOKOO 0xFF12 command notifications subscribed (%s)", addr)
             except Exception as exc:
                 self._session.bookoo_cmd_notify_subscribed = False
-                log.info("BOOKOO 0xFF12 notify not available (%s): %s", device.address, exc)
-            log.info("BOOKOO connected & streaming weight (%s)", device.address)
+                log.info("BOOKOO 0xFF12 notify not available (%s): %s", addr, exc)
+            log.info(
+                "BOOKOO connected%s & streaming weight (%s)",
+                " via direct fallback" if direct else "",
+                addr,
+            )
             self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.25)
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.15)
             while (
@@ -776,7 +821,7 @@ class BookooBleClient:
                 await asyncio.sleep(0.5)
             if not disconnected.is_set():
                 reason = "stopping" if not self._running else "client.is_connected=False"
-                log.info("BOOKOO stream ended (%s, reason=%s, rx=%d frames)", device.address, reason, rx_frames)
+                log.info("BOOKOO stream ended (%s, reason=%s, rx=%d frames)", addr, reason, rx_frames)
         self._client = None
 
     async def _disconnect_quietly(self) -> None:

@@ -2895,3 +2895,77 @@ async def test_bbw_auto_guard_fw_aware_commands_and_ultra_features() -> None:
         bookoo.cmd_set_auto_stop_modern(1, 2),
         bookoo.cmd_get_ultra_feature_info(),
     ]
+
+
+@pytest.mark.asyncio
+async def test_smart_standby_offline_bookoo_no_fake_acks_zombie_disconnect_and_direct_fallback() -> None:
+    from bookoo_lm_pi.bluez_gatt import LineaMiniBluezServer
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    session.keepalive_when_off = False
+    session.on_mini_subscribed()
+    session.paired = True
+    session.streaming_enabled = True
+
+    start_pkt = bytes.fromhex("EF DD 26 00 00 00 00 00")
+    tare_pkt = bytes.fromhex("EF DD 04 00 00 00")
+    stop_pkt = bytes.fromhex("EF DD 26 00 00 01 01 00")
+
+    a_start = session.handle_mini_write(start_pkt)
+    assert a_start.notify_frames == []
+    assert a_start.send_bookoo_timer is None
+    assert not session.valve_is_open
+
+    a_tare = session.handle_mini_write(tare_pkt)
+    assert a_tare.notify_frames == []
+    assert a_tare.send_bookoo_tare is False
+
+    a_stop = session.handle_mini_write(stop_pkt)
+    assert a_stop.notify_frames == []
+    assert a_stop.send_bookoo_timer is None
+
+    disconnected_peers: list[str] = []
+    scan_pauses: list[int] = []
+    srv = LineaMiniBluezServer(
+        session=session,
+        advertise_name="LMZ-TEST",
+        on_mini_disconnected=lambda: scan_pauses.append(1),
+        smart_standby_disconnect_grace_sec=5.0,
+    )
+    srv._running = True
+
+    async def _fake_disconnect() -> list[str]:
+        disconnected_peers.append("AA:BB:CC:DD:EE:FF")
+        srv._handle_stop_notify()
+        return ["AA:BB:CC:DD:EE:FF (Linea Mini)"]
+
+    srv._disconnect_stale_centrals = _fake_disconnect  # type: ignore[method-assign]
+
+    assert await srv.check_smart_standby_disconnect(now=100.0) is False
+    assert await srv.check_smart_standby_disconnect(now=104.9) is False
+    assert disconnected_peers == []
+
+    assert await srv.check_smart_standby_disconnect(now=105.0) is True
+    assert disconnected_peers == ["AA:BB:CC:DD:EE:FF"]
+    assert not session.subscribed
+    assert scan_pauses == []
+
+    session.keepalive_when_off = True
+    session.on_mini_subscribed()
+    assert await srv.check_smart_standby_disconnect(now=200.0) is False
+    assert await srv.check_smart_standby_disconnect(now=220.0) is False
+    assert session.subscribed
+
+    client = BookooBleClient(session, pinned_mac="E7:B2:07:83:72:5E")
+    assert client._should_try_direct_connect(now=10.0) is False
+    client._scan_misses = 2
+    assert client._should_try_direct_connect(now=10.0) is True
+    client._last_direct_connect_at = 10.0
+    assert client._should_try_direct_connect(now=20.0) is False
+    assert client._should_try_direct_connect(now=41.0) is True
+    client._scan_misses = 1
+    client._last_direct_connect_at = 41.0
+    client._prefer_direct_reconnect = True
+    assert client._should_try_direct_connect(now=42.0) is True

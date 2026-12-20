@@ -528,6 +528,11 @@ class BridgeSession:
 
             elif isinstance(cmd, acaia.CmdTare):
                 now = self._clock()
+                if not self.is_weight_fresh() and not self.should_emit_zero_keepalive() and not self._bbt_synth.active:
+                    log.warning(
+                        "BOOKOO offline — ignoring Linea Mini TARE (not ACKing without live scale)"
+                    )
+                    continue
                 if self._is_brew_cycle_active(now) and self._brew_cycle_tare_done:
                     log.info("Ignoring duplicate mid-shot Linea Mini TARE (ACK + current weight only)")
                     actions.notify_frames.append(acaia.build_ack(0x80))
@@ -562,6 +567,17 @@ class BridgeSession:
                             cmd.source,
                         )
                         actions.notify_frames.append(acaia.build_ack(cmd.action.ack_kind))
+                        continue
+                    can_bbt_offline = (
+                        self.brew_by_time_enabled
+                        and self.bbt_reference_profile().ready
+                        and self.target_dose_g is not None
+                    )
+                    if not self.is_weight_fresh() and not self.should_emit_zero_keepalive() and not can_bbt_offline:
+                        log.warning(
+                            "BOOKOO offline — ignoring Linea Mini TIMER START (%s, not ACKing without live scale)",
+                            cmd.source,
+                        )
                         continue
                     if self._valve_open_at is not None:
                         self._bbt_synth.reset()
@@ -606,6 +622,17 @@ class BridgeSession:
                             target_dose_g=self.target_dose_g,
                         )
                 elif cmd.action == acaia.TimerAction.STOP:
+                    if (
+                        self._valve_open_at is None
+                        and not self.is_weight_fresh()
+                        and not self.should_emit_zero_keepalive()
+                        and not self._bbt_synth.active
+                    ):
+                        log.info(
+                            "BOOKOO offline — ignoring Linea Mini TIMER STOP (%s, no active brew cycle)",
+                            cmd.source,
+                        )
+                        continue
                     self._bbt_synth.on_valve_close()
                     if self.shot_tracker is not None:
                         self.shot_tracker.on_valve_close()
