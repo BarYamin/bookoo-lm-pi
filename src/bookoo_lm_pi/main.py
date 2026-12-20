@@ -16,6 +16,7 @@ from . import acaia_protocol as acaia
 from .bluez_gatt import LineaMiniBluezServer
 from .bookoo_client import BookooBleClient
 from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
+from .hci_monitor import HciDisconnectMonitor
 from .ota_updater import DEFAULT_GITHUB_REPO, OtaUpdater
 from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
@@ -126,12 +127,15 @@ async def run_daemon(
         env_token=github_token,
     )
 
+    hci_monitor = HciDisconnectMonitor(adapter=adapter)
     bookoo_client = BookooBleClient(
         session=session,
         adapter=adapter,
         pinned_mac=bookoo_mac,
         state_file=state_file,
+        hci_monitor=hci_monitor,
     )
+    hci_monitor._bookoo_mac_getter = lambda: bookoo_client.bound_mac
 
     async def _relay_tare() -> None:
         await bookoo_client.send_tare()
@@ -354,6 +358,8 @@ async def run_daemon(
             state_file_data=_load_state(state_file),
             recent_shots=shot_tracker.get_history()[:10],
             bluetooth_probe=bt_probe,
+            hci_monitor_active=hci_monitor.active,
+            hci_disconnects=hci_monitor.recent_events(),
             note=note,
         )
 
@@ -410,6 +416,7 @@ async def run_daemon(
         except NotImplementedError:
             pass
 
+    hci_monitor.start()
     await lm_server.start()
     bookoo_client.start()
     await web_server.start()
@@ -424,6 +431,7 @@ async def run_daemon(
         await web_server.stop()
         await bookoo_client.stop()
         await lm_server.stop()
+        hci_monitor.stop()
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:

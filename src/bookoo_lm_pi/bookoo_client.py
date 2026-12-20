@@ -7,7 +7,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
@@ -25,6 +25,7 @@ RECONNECT_DELAY_SEC = 1.5
 DIRECT_CONNECT_AFTER_MISSES = 2
 DIRECT_CONNECT_BACKOFF_SEC = 30.0
 DIRECT_CONNECT_TIMEOUT_SEC = 6.0
+HOT_RECONNECT_LOG_WINDOW_SEC = 120.0
 TARE_DEBOUNCE_SEC = 1.8
 TIMER_START_DEBOUNCE_SEC = 2.0
 MIN_WRITE_SPACING_SEC = 0.08
@@ -65,12 +66,14 @@ class BookooBleClient:
         pinned_mac: Optional[str] = None,
         state_file: Optional[Path] = None,
         on_battery_changed: Optional[Callable[[int], None]] = None,
+        hci_monitor: Optional[Any] = None,
     ) -> None:
         self._session = session
         self._adapter = adapter
         self._pinned_mac = pinned_mac.strip().upper() if pinned_mac else None
         self._state_file = state_file
         self.on_battery_changed: Optional[Callable[[int], None]] = on_battery_changed
+        self._hci_monitor = hci_monitor
         saved_mac, saved_name = self._load_saved_scale()
         if saved_name and saved_name.strip().upper().startswith(("LMZ-", "LUNAR-", "ACAIA")):
             log.info("Ignoring previously auto-bound virtual scale '%s' (%s)", saved_name, saved_mac)
@@ -106,6 +109,11 @@ class BookooBleClient:
         self._scan_misses: int = 0
         self._last_direct_connect_at: float = 0.0
         self._prefer_direct_reconnect: bool = False
+        self._last_scan_total: int = 0
+        self._last_rssi: Optional[int] = None
+        self._unexpected_drop_at: Optional[float] = None
+        self._reconnect_attempt_num: int = 0
+        self._scan_pause_logged_until: float = 0.0
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -555,6 +563,12 @@ class BookooBleClient:
         self._scan_paused_until = max(self._scan_paused_until, time.monotonic() + max(0.0, seconds))
         log.debug("Paused BOOKOO background scanning for %.0fs", seconds)
 
+    def _in_hot_reconnect_window(self, now: Optional[float] = None) -> bool:
+        if self._unexpected_drop_at is None:
+            return False
+        ts = time.monotonic() if now is None else now
+        return 0.0 <= (ts - self._unexpected_drop_at) <= HOT_RECONNECT_LOG_WINDOW_SEC
+
     def _should_try_direct_connect(self, now: Optional[float] = None) -> bool:
         if not self._bound_mac:
             return False
@@ -577,8 +591,18 @@ class BookooBleClient:
                     await asyncio.sleep(0.5)
                     continue
 
-                pause_rem = max(self._scan_paused_until, self._released_until) - time.monotonic()
+                pause_until = max(self._scan_paused_until, self._released_until)
+                pause_rem = pause_until - time.monotonic()
                 if pause_rem > 0:
+                    if self._in_hot_reconnect_window() and pause_until > self._scan_pause_logged_until + 0.1:
+                        self._scan_pause_logged_until = pause_until
+                        why = "released" if self._released_until >= self._scan_paused_until else "scan_paused"
+                        log.info(
+                            "BOOKOO reconnect waiting %.1fs (%s) before scanning for %s",
+                            pause_rem,
+                            why,
+                            self._bound_mac,
+                        )
                     await asyncio.sleep(min(pause_rem, 1.0))
                     continue
 
@@ -586,7 +610,20 @@ class BookooBleClient:
                 if device is None:
                     self._scan_misses += 1
                     now = time.monotonic()
-                    if self._should_try_direct_connect(now):
+                    hot = self._in_hot_reconnect_window(now)
+                    will_direct = self._should_try_direct_connect(now)
+                    if hot:
+                        self._reconnect_attempt_num += 1
+                        elapsed = now - (self._unexpected_drop_at or now)
+                        log.info(
+                            "BOOKOO reconnect #%d (+%.1fs): not in %.0fs BLE scan (%d nearby BLE device(s)) — %s",
+                            self._reconnect_attempt_num,
+                            elapsed,
+                            SCAN_WINDOW_SEC,
+                            self._last_scan_total,
+                            "trying direct connect" if will_direct else f"retrying scan in {SCAN_PAUSE_SEC:.0f}s",
+                        )
+                    if will_direct:
                         self._prefer_direct_reconnect = False
                         self._last_direct_connect_at = now
                         try:
@@ -594,7 +631,19 @@ class BookooBleClient:
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            log.debug("BOOKOO direct-connect fallback (%s) did not connect: %s", self._bound_mac, exc)
+                            if hot:
+                                log.info(
+                                    "BOOKOO direct-connect fallback (%s) failed: %s: %s",
+                                    self._bound_mac,
+                                    type(exc).__name__,
+                                    exc,
+                                )
+                            else:
+                                log.debug(
+                                    "BOOKOO direct-connect fallback (%s) did not connect: %s",
+                                    self._bound_mac,
+                                    exc,
+                                )
                     else:
                         await asyncio.sleep(SCAN_PAUSE_SEC)
                     continue
@@ -605,7 +654,7 @@ class BookooBleClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.warning("BOOKOO connection cycle error: %s", exc)
+                log.warning("BOOKOO connection cycle error (%s): %s: %s", self._bound_mac, type(exc).__name__, exc)
             finally:
                 self._session.mark_bookoo_disconnected()
 
@@ -625,6 +674,7 @@ class BookooBleClient:
                 )
             finally:
                 self._scanning = False
+        self._last_scan_total = len(found)
         best_device: Optional[BLEDevice] = None
         best_rssi = -999
         for device, adv in found.values():
@@ -633,6 +683,8 @@ class BookooBleClient:
                 if rssi > best_rssi:
                     best_rssi = rssi
                     best_device = device
+        if best_device is not None:
+            self._last_rssi = best_rssi
         return best_device
 
     def _handle_measurement(self, m: bookoo.BookooMeasurement) -> bool:
@@ -729,6 +781,7 @@ class BookooBleClient:
     async def _connect_and_stream(self, device: BLEDevice | str, *, direct: bool = False) -> None:
         disconnected = asyncio.Event()
         connected_ready = False
+        connected_at: Optional[float] = None
         rx_frames = 0
         addr = device.address if isinstance(device, BLEDevice) else str(device)
         label_name = (device.name if isinstance(device, BLEDevice) else None) or self._bound_name or "BOOKOO"
@@ -737,10 +790,25 @@ class BookooBleClient:
             if not connected_ready:
                 log.debug("Ignoring transient pre-ready BOOKOO disconnect callback (%s)", addr)
                 return
-            log.info("BOOKOO disconnected (%s, rx=%d frames)", addr, rx_frames)
+            details = [f"rx={rx_frames} frames"]
+            if connected_at is not None:
+                details.append(f"dur={max(0.0, time.monotonic() - connected_at):.1f}s")
+            if self._last_rssi is not None:
+                details.append(f"last_rssi={self._last_rssi}dBm")
+            hci_evt = (
+                self._hci_monitor.recent_disconnect_for(addr)
+                if self._hci_monitor is not None
+                else None
+            )
+            if hci_evt is not None:
+                details.append(f"hci=0x{hci_evt.reason_code:02X} ({hci_evt.reason_name})")
+            log.info("BOOKOO disconnected (%s, %s)", addr, ", ".join(details))
             if rx_frames > 0 and self._running and not self.is_released():
                 self._prefer_direct_reconnect = True
                 self._last_direct_connect_at = 0.0
+                self._unexpected_drop_at = time.monotonic()
+                self._reconnect_attempt_num = 0
+                self._scan_pause_logged_until = 0.0
             self._last_scale_timer_ms = None
             self._scale_timer_advanced_at = 0.0
             self._last_tare_tx_at = 0.0
@@ -782,10 +850,15 @@ class BookooBleClient:
         self._auto_mode_attempts = 0
         self._ultra_feature_probed = False
         self._sn_probed = False
+        hot_reconnect = self._in_hot_reconnect_window()
         if direct:
-            log.debug("Trying direct BLE connect to BOOKOO '%s' (%s)...", label_name, addr)
+            if hot_reconnect:
+                log.info("Trying direct BLE connect to BOOKOO '%s' (%s)...", label_name, addr)
+            else:
+                log.debug("Trying direct BLE connect to BOOKOO '%s' (%s)...", label_name, addr)
         else:
-            log.info("Connecting to BOOKOO '%s' (%s)...", label_name, addr)
+            rssi_note = f", rssi={self._last_rssi}dBm" if self._last_rssi is not None else ""
+            log.info("Connecting to BOOKOO '%s' (%s%s)...", label_name, addr, rssi_note)
         async with BleakClient(
             device,
             disconnected_callback=_on_disconnect,
@@ -794,8 +867,17 @@ class BookooBleClient:
         ) as client:
             disconnected.clear()
             connected_ready = True
+            connected_at = time.monotonic()
+            reconnected_after = (
+                connected_at - self._unexpected_drop_at
+                if self._unexpected_drop_at is not None
+                else None
+            )
             self._scan_misses = 0
             self._prefer_direct_reconnect = False
+            self._unexpected_drop_at = None
+            self._reconnect_attempt_num = 0
+            self._scan_pause_logged_until = 0.0
             self._client = client
             await client.start_notify(bookoo.CHAR_NOTIFY_UUID, _on_notify)
             try:
@@ -805,10 +887,12 @@ class BookooBleClient:
             except Exception as exc:
                 self._session.bookoo_cmd_notify_subscribed = False
                 log.info("BOOKOO 0xFF12 notify not available (%s): %s", addr, exc)
+            rec_note = f", recovered in {reconnected_after:.1f}s" if reconnected_after is not None else ""
             log.info(
-                "BOOKOO connected%s & streaming weight (%s)",
+                "BOOKOO connected%s & streaming weight (%s%s)",
                 " via direct fallback" if direct else "",
                 addr,
+                rec_note,
             )
             self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.25)
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.15)

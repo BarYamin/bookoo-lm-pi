@@ -93,6 +93,8 @@ def build_diagnostics_bundle(
     state_file_data: dict[str, Any],
     recent_shots: list[dict[str, Any]],
     bluetooth_probe: dict[str, Any],
+    hci_monitor_active: bool = False,
+    hci_disconnects: Optional[list[dict[str, Any]]] = None,
     note: str = "",
 ) -> dict[str, Any]:
     """Assembles a complete, secret-scrubbed local diagnostics JSON bundle."""
@@ -116,6 +118,8 @@ def build_diagnostics_bundle(
             **sanitize_dict(bluetooth_probe),
             "notify_transport": (clean_status.get("mini") or {}).get("notify_transport", "idle"),
             "notify_eagain_count": int(notify_eagain_count),
+            "hci_monitor_active": bool(hci_monitor_active),
+            "hci_disconnects": sanitize_dict(list(hci_disconnects or [])),
         },
         "status": sanitize_dict(clean_status),
         "state_file": sanitize_dict(state_file_data),

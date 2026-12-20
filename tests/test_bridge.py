@@ -2969,3 +2969,97 @@ async def test_smart_standby_offline_bookoo_no_fake_acks_zombie_disconnect_and_d
     client._last_direct_connect_at = 41.0
     client._prefer_direct_reconnect = True
     assert client._should_try_direct_connect(now=42.0) is True
+
+
+def test_hci_monitor_parsing_and_diagnostics() -> None:
+    import struct
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.diagnostics import build_diagnostics_bundle
+    from bookoo_lm_pi.hci_monitor import HciDisconnectMonitor, hci_reason_label
+
+    now = [100.0]
+    mon = HciDisconnectMonitor(
+        adapter="hci0",
+        bookoo_mac_getter=lambda: "E7:B2:07:83:72:5E",
+        clock=lambda: now[0],
+    )
+    bookoo_mac_le = bytes.fromhex("5E 72 83 07 B2 E7")
+    mini_mac_le = bytes.fromhex("66 55 44 33 22 11")
+
+    # 1) LE Connection Complete (0x01) for BOOKOO
+    conn_pkt = (
+        bytes([0x04, 0x3E, 19, 0x01, 0x00])
+        + struct.pack("<H", 0x0040)
+        + bytes([0x00, 0x01])
+        + bookoo_mac_le
+        + struct.pack("<HHH", 24, 0, 400)
+        + bytes([0x00])
+    )
+    assert mon.feed_packet(conn_pkt) is None
+
+    # 2) LE Connection Update Complete (0x03)
+    upd_pkt = bytes([0x04, 0x3E, 10, 0x03, 0x00]) + struct.pack("<HHHH", 0x0040, 12, 0, 200)
+    assert mon.feed_packet(upd_pkt) is None
+
+    # 3) HCI Disconnection Complete (0x05) with 0x08 (Supervision Timeout)
+    now[0] = 133.4
+    disc_pkt = bytes([0x04, 0x05, 4, 0x00]) + struct.pack("<H", 0x0040) + bytes([0x08])
+    evt = mon.feed_packet(disc_pkt)
+    assert evt is not None
+    assert evt.mac == "E7:B2:07:83:72:5E"
+    assert evt.peer_label == "BOOKOO"
+    assert evt.role == "central"
+    assert evt.reason_code == 0x08
+    assert "Supervision Timeout" in evt.reason_name
+    assert evt.duration_s == pytest.approx(33.4, abs=0.05)
+    assert evt.interval_ms == pytest.approx(15.0, abs=0.01)
+    assert evt.sup_timeout_ms == 2000
+
+    recent = mon.recent_disconnect_for("e7:b2:07:83:72:5e", max_age_sec=5.0)
+    assert recent is not None and recent.reason_code == 0x08
+    now[0] = 140.0
+    assert mon.recent_disconnect_for("E7:B2:07:83:72:5E", max_age_sec=5.0) is None
+
+    # 4) LE Enhanced Connection Complete (0x0A) for Linea Mini + 0x13 disconnect
+    enh_pkt = (
+        bytes([0x04, 0x3E, 31, 0x0A, 0x00])
+        + struct.pack("<H", 0x0041)
+        + bytes([0x01, 0x00])
+        + mini_mac_le
+        + bytes(12)
+        + struct.pack("<HHH", 36, 0, 500)
+        + bytes([0x00])
+    )
+    assert mon.feed_packet(enh_pkt) is None
+    now[0] = 145.0
+    disc_mini = bytes([0x04, 0x05, 4, 0x00]) + struct.pack("<H", 0x0041) + bytes([0x13])
+    evt2 = mon.feed_packet(disc_mini)
+    assert evt2 is not None
+    assert evt2.mac == "11:22:33:44:55:66"
+    assert evt2.peer_label == "Linea Mini / BLE Central"
+    assert evt2.reason_code == 0x13
+    assert "Remote User Terminated" in hci_reason_label(0x13)
+
+    # 5) Diagnostics bundle exposes hci_monitor_active and hci_disconnects
+    bundle = build_diagnostics_bundle(
+        status={"bookoo": {}, "mini": {}, "logs": []},
+        uptime_s=145,
+        adapter="hci0",
+        notify_eagain_count=0,
+        state_file_data={},
+        recent_shots=[],
+        bluetooth_probe={},
+        hci_monitor_active=True,
+        hci_disconnects=mon.recent_events(),
+    )
+    assert bundle["bluetooth"]["hci_monitor_active"] is True
+    assert len(bundle["bluetooth"]["hci_disconnects"]) == 2
+    assert bundle["bluetooth"]["hci_disconnects"][0]["reason_code"] == "0x08"
+    assert bundle["bluetooth"]["hci_disconnects"][1]["reason_code"] == "0x13"
+
+    # 6) BookooBleClient hot reconnect window check
+    client = BookooBleClient(BridgeSession(), pinned_mac="E7:B2:07:83:72:5E", hci_monitor=mon)
+    assert client._in_hot_reconnect_window(now=100.0) is False
+    client._unexpected_drop_at = 100.0
+    assert client._in_hot_reconnect_window(now=150.0) is True
+    assert client._in_hot_reconnect_window(now=225.0) is False
