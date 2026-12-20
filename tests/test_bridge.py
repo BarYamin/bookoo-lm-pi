@@ -2913,16 +2913,16 @@ async def test_smart_standby_offline_bookoo_no_fake_acks_zombie_disconnect_and_d
     tare_pkt = bytes.fromhex("EF DD 04 00 00 00")
     stop_pkt = bytes.fromhex("EF DD 26 00 00 01 01 00")
 
-    a_start = session.handle_mini_write(start_pkt)
+    a_start = session.on_mini_write(start_pkt)
     assert a_start.notify_frames == []
     assert a_start.send_bookoo_timer is None
     assert not session.valve_is_open
 
-    a_tare = session.handle_mini_write(tare_pkt)
+    a_tare = session.on_mini_write(tare_pkt)
     assert a_tare.notify_frames == []
     assert a_tare.send_bookoo_tare is False
 
-    a_stop = session.handle_mini_write(stop_pkt)
+    a_stop = session.on_mini_write(stop_pkt)
     assert a_stop.notify_frames == []
     assert a_stop.send_bookoo_timer is None
 
