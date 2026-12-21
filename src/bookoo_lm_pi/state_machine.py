@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from datetime import datetime, timezone
+from typing import Any, Callable
 
 from . import acaia_protocol as acaia
 from .bookoo_protocol import (
@@ -25,6 +26,7 @@ from .shot_tracker import (
     BbtReferenceProfile,
     ShotTracker,
 )
+from .tap_detector import PlatterTapDetector
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +42,7 @@ DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
 MIN_FIRST_DROP_THRESHOLD_G = 0.1
 MAX_FIRST_DROP_THRESHOLD_G = 2.0
 DEFAULT_BATTERY_PERCENT = 95
+TAP_POST_ACTIVITY_GUARD_SEC = 3.0
 
 
 @dataclass
@@ -107,6 +110,13 @@ class BridgeSession:
         self.bookoo_ultra_auto_stop_timing: int | None = None
         self.bookoo_ultra_auto_stop_ratio: int | None = None
         self.auto_compatible_mode = True
+        self.tap_gestures_enabled = True
+        self._tap_detector = PlatterTapDetector(clock=clock)
+        self._tap_event_seq = 0
+        self.last_tap_event: dict[str, Any] | None = None
+        self._pending_tap_chime = False
+        self._last_valve_close_at = 0.0
+        self._last_tare_at = 0.0
         self.is_stable = True
         self._last_sample_at: float | None = None
         self._tare_hold_until = 0.0
@@ -239,6 +249,32 @@ class BridgeSession:
             return 0
         return 2 if cur == "bbt" else 1
 
+    def consume_tap_chime(self) -> int:
+        """Returns 2 when a platter triple-tap confirmation chime should play, else 0."""
+        if not self._pending_tap_chime:
+            return 0
+        self._pending_tap_chime = False
+        if self.buzzer_level is None or self.buzzer_level <= 0:
+            return 0
+        return 2
+
+    def _is_tap_suppressed(self, now: float) -> bool:
+        if (
+            not self.tap_gestures_enabled
+            or self.valve_is_open
+            or self._timer_running
+            or self._awaiting_first_drop
+            or self._tare_hold_until > now
+        ):
+            return True
+        if self.shot_tracker is not None and self.shot_tracker.is_active:
+            return True
+        if self._last_valve_close_at > 0.0 and 0.0 <= (now - self._last_valve_close_at) < TAP_POST_ACTIVITY_GUARD_SEC:
+            return True
+        if self._last_tare_at > 0.0 and 0.0 <= (now - self._last_tare_at) < TAP_POST_ACTIVITY_GUARD_SEC:
+            return True
+        return False
+
     def set_battery_percent(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
         self.battery_percent = clamped
@@ -296,6 +332,31 @@ class BridgeSession:
         if m.flow_gps is not None:
             self.flow_gps = m.flow_gps
         self.is_stable = abs(m.flow_gps or 0.0) < 0.05
+
+        tap_evt = self._tap_detector.feed(
+            m.grams,
+            now=now,
+            suppressed=self._is_tap_suppressed(now),
+        )
+        if tap_evt is not None:
+            self._tap_event_seq += 1
+            peaks = [round(p, 1) for p in tap_evt.peaks_g]
+            span_s = round(tap_evt.span_s, 2)
+            self.last_tap_event = {
+                "seq": self._tap_event_seq,
+                "gesture": tap_evt.gesture,
+                "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                "peaks_g": peaks,
+                "span_s": span_s,
+            }
+            self._pending_tap_chime = True
+            log.info(
+                "Platter gesture detected: %s (peaks=%s g, span=%.2fs, seq=%d)",
+                tap_evt.gesture.upper(),
+                peaks,
+                span_s,
+                self._tap_event_seq,
+            )
 
         if self._awaiting_first_drop:
             zero_band = min(0.2, max(0.05, self.first_drop_threshold_g - 0.05))
@@ -411,6 +472,8 @@ class BridgeSession:
         self.bookoo_ultra_auto_stop_timing = None
         self.bookoo_ultra_auto_stop_ratio = None
         self._last_ready_mode = None
+        self._pending_tap_chime = False
+        self._tap_detector.reset()
         if self.shot_tracker is not None:
             self.shot_tracker.on_scale_disconnected()
 
@@ -547,6 +610,8 @@ class BridgeSession:
                 self.flow_gps = 0.0
                 self.is_stable = True
                 self._tare_hold_until = now + TARE_HOLD_TIMEOUT_SEC
+                self._last_tare_at = now
+                self._tap_detector.reset()
                 if self._valve_open_at is not None:
                     self._valve_max_grams = 0.0
                 if self.shot_tracker is not None:
@@ -640,7 +705,9 @@ class BridgeSession:
                     flush_dur = 0.0
                     flush_max_g = 0.0
                     if self._valve_open_at is not None:
-                        flush_dur = max(0.0, self._clock() - self._valve_open_at)
+                        close_now = self._clock()
+                        self._last_valve_close_at = close_now
+                        flush_dur = max(0.0, close_now - self._valve_open_at)
                         flush_max_g = max(0.0, self._valve_max_grams)
                         if (
                             self.is_weight_fresh()

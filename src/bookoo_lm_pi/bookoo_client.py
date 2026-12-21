@@ -193,6 +193,29 @@ class BookooBleClient:
             )
         return ok
 
+    def _enqueue_tap_chime(self, beeps: int) -> bool:
+        lvl = self._session.buzzer_level
+        if beeps <= 0 or lvl is None or lvl <= 0:
+            return False
+        clamped_lvl = max(1, min(self._max_beep_level(), int(lvl)))
+        clamped_beeps = max(1, min(3, int(beeps)))
+        ok = False
+        for i in range(clamped_beeps):
+            delay = 0.0 if i == 0 else 0.22
+            queued = self._enqueue(
+                f"TAP_CHIME(TRIPLE_TAP {i + 1}/{clamped_beeps},vol={clamped_lvl})",
+                bookoo.cmd_beep_level(clamped_lvl),
+                delay,
+            )
+            ok = ok or queued
+        if ok:
+            log.info(
+                "Tap gesture chime: %d beep(s) at BOOKOO volume %d",
+                clamped_beeps,
+                clamped_lvl,
+            )
+        return ok
+
     async def send_auto_off_minutes(self, minutes: int) -> bool:
         clamped = max(5, min(30, int(minutes)))
         return self._enqueue(f"AUTO_OFF({clamped}m)", bookoo.cmd_auto_off_minutes(clamped), 0.0)
@@ -701,6 +724,9 @@ class BookooBleClient:
         chime_beeps = self._session.consume_ready_chime()
         if chime_beeps > 0:
             self._enqueue_ready_chime(chime_beeps)
+        tap_chime_beeps = self._session.consume_tap_chime()
+        if tap_chime_beeps > 0:
+            self._enqueue_tap_chime(tap_chime_beeps)
         return triggered_first_drop
 
     def _handle_cmd_notify(self, raw: bytes, source: str = "0xFF12") -> None:

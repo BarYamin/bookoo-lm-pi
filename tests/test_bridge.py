@@ -3063,3 +3063,140 @@ def test_hci_monitor_parsing_and_diagnostics() -> None:
     client._unexpected_drop_at = 100.0
     assert client._in_hot_reconnect_window(now=150.0) is True
     assert client._in_hot_reconnect_window(now=225.0) is False
+
+
+def test_platter_tap_detector_triple_tap_and_false_positive_rejection() -> None:
+    from bookoo_lm_pi.tap_detector import PlatterTapDetector
+
+    det = PlatterTapDetector()
+
+    # 1) Establish baseline at 0.0 g, then perform 3 crisp taps at 10 Hz
+    for i in range(4):
+        assert det.feed(0.0, now=10.0 + i * 0.1) is None
+    # Tap 1 (peak +45g, returns in 0.2s)
+    assert det.feed(45.0, now=10.4) is None
+    assert det.feed(18.0, now=10.5) is None
+    assert det.feed(0.2, now=10.6) is None
+    # Tap 2 (peak +60g, returns in 0.1s)
+    assert det.feed(60.0, now=10.8) is None
+    assert det.feed(-0.8, now=10.9) is None
+    # Tap 3 (peak +52g, returns in 0.1s) -> fires triple_tap!
+    assert det.feed(52.0, now=11.1) is None
+    evt = det.feed(0.1, now=11.2)
+    assert evt is not None
+    assert evt.gesture == "triple_tap"
+    assert evt.peaks_g == pytest.approx((45.0, 60.0, 52.0), abs=0.2)
+    assert evt.span_s == pytest.approx(0.7, abs=0.05)
+
+    # 2) Cooldown blocks immediate re-trigger within 2.5s
+    for offset in (11.5, 11.9, 12.3):
+        assert det.feed(50.0, now=offset) is None
+        assert det.feed(0.0, now=offset + 0.1) is None
+
+    # 3) Cup placement (stays elevated > 0.65s) is rejected and becomes new baseline (185.0g)
+    for i in range(12):
+        assert det.feed(185.0, now=20.0 + i * 0.1) is None
+
+    # 4) Triple-tap ON TOP OF resting cup (185.0g -> ~235g -> 185.0g) works cleanly
+    assert det.feed(235.0, now=21.5) is None
+    assert det.feed(185.2, now=21.6) is None
+    assert det.feed(240.0, now=21.9) is None
+    assert det.feed(184.8, now=22.0) is None
+    assert det.feed(225.0, now=22.3) is None
+    evt2 = det.feed(185.1, now=22.4)
+    assert evt2 is not None
+    assert evt2.gesture == "triple_tap"
+
+    # 5) Cup lift (185g -> 0g) never triggers
+    for i in range(6):
+        assert det.feed(0.0, now=30.0 + i * 0.1) is None
+
+    # 6) Long wiping/leaning presses (0.8s each) are rejected
+    for start in (32.0, 33.5, 35.0):
+        for step in range(9):
+            assert det.feed(40.0, now=start + step * 0.1) is None
+        assert det.feed(0.0, now=start + 0.9) is None
+
+    # 7) 2 taps then >1.2s pause expires; 3rd tap alone does not trigger
+    for i in range(4):
+        assert det.feed(0.0, now=40.0 + i * 0.1) is None
+    assert det.feed(40.0, now=40.5) is None
+    assert det.feed(0.0, now=40.6) is None
+    assert det.feed(42.0, now=40.9) is None
+    assert det.feed(0.0, now=41.0) is None
+    assert det.feed(0.0, now=42.5) is None
+    assert det.feed(45.0, now=42.6) is None
+    assert det.feed(0.0, now=42.7) is None
+
+
+@pytest.mark.asyncio
+async def test_session_triple_tap_chime_suppression_sse_and_ha_event() -> None:
+    from pathlib import Path
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
+
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    client = BookooBleClient(session)
+
+    queued: list[tuple[str, bytes, float]] = []
+    client._enqueue = lambda label, payload, delay: (queued.append((label, payload, delay)) or True)  # type: ignore[method-assign]
+
+    def _m(g: float, t: float) -> bookoo.BookooMeasurement:
+        now[0] = t
+        return bookoo.BookooMeasurement(g, 0, 85, 0.0, buzzer_level=2)
+
+    # Idle baseline + triple-tap triggers last_tap_event + 2-beep TAP_CHIME
+    for i in range(4):
+        client._handle_measurement(_m(0.0, 100.0 + i * 0.1))
+    client._handle_measurement(_m(48.0, 100.5))
+    client._handle_measurement(_m(0.0, 100.6))
+    client._handle_measurement(_m(55.0, 100.9))
+    client._handle_measurement(_m(0.1, 101.0))
+    client._handle_measurement(_m(50.0, 101.3))
+    client._handle_measurement(_m(0.0, 101.4))
+
+    assert session.last_tap_event is not None
+    assert session.last_tap_event["seq"] == 1
+    assert session.last_tap_event["gesture"] == "triple_tap"
+    assert len(session.last_tap_event["peaks_g"]) == 3
+    tap_chimes = [lbl for lbl, _, _ in queued if lbl.startswith("TAP_CHIME(")]
+    assert len(tap_chimes) == 2
+
+    # Suppressed while valve is open and within 3s of valve close
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
+    now[0] = 110.0
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    for i in range(4):
+        client._handle_measurement(_m(0.0, 110.1 + i * 0.1))
+    for t in (110.6, 110.9, 111.2):
+        client._handle_measurement(_m(50.0, t))
+        client._handle_measurement(_m(0.0, t + 0.1))
+    assert session.last_tap_event["seq"] == 1  # unchanged during brew
+
+    # Close valve at 112.0 -> still suppressed at 113.0 (< 3s guard)
+    now[0] = 112.0
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    for i in range(4):
+        client._handle_measurement(_m(0.0, 112.2 + i * 0.1))
+    for t in (112.7, 113.0, 113.3):
+        client._handle_measurement(_m(50.0, t))
+        client._handle_measurement(_m(0.0, t + 0.1))
+    assert session.last_tap_event["seq"] == 1  # still guarded
+
+    # Portal HTML, SSE key, and HA component files include tap gesture support
+    assert "tapGesturesCheck" in PORTAL_HTML
+    assert "tap_gestures_enabled" in PORTAL_HTML
+    k1 = WebPortalServer._event_change_key({"bookoo": {"tap_gestures_enabled": True, "last_tap_event": None}, "mini": {}})
+    k2 = WebPortalServer._event_change_key({"bookoo": {"tap_gestures_enabled": True, "last_tap_event": {"seq": 1}}, "mini": {}})
+    k3 = WebPortalServer._event_change_key({"bookoo": {"tap_gestures_enabled": False, "last_tap_event": {"seq": 1}}, "mini": {}})
+    assert k1 != k2 and k2 != k3
+
+    cc_dir = Path(__file__).resolve().parents[1] / "custom_components" / "bookoo_lm_pi"
+    assert "Platform.EVENT" in (cc_dir / "const.py").read_text(encoding="utf-8")
+    event_src = (cc_dir / "event.py").read_text(encoding="utf-8")
+    assert "BookooScaleTapEvent" in event_src
+    assert '"triple_tap"' in event_src
+    assert "BookooTapGesturesSwitch" in (cc_dir / "switch.py").read_text(encoding="utf-8")
+

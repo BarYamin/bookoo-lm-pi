@@ -40,6 +40,7 @@ async def async_setup_entry(
             BookooBrewByTimeSwitch(coordinator, entry),
             BookooBrewByTimeFromFirstDropSwitch(coordinator, entry),
             BookooAutoCompatibleModeSwitch(coordinator, entry),
+            BookooTapGesturesSwitch(coordinator, entry),
         ]
     )
 
@@ -220,3 +221,25 @@ class BookooAutoCompatibleModeSwitch(_BookooBaseSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_post(CONFIG_PATH, {"auto_compatible_mode": False})
+
+
+class BookooTapGesturesSwitch(_BookooBaseSwitch):
+    """Enables or disables BOOKOO platter triple-tap gesture detection."""
+
+    _attr_name = "Platter tap gestures"
+    _attr_icon = "mdi:gesture-tap-button"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "tap_gestures_enabled")
+
+    @property
+    def is_on(self) -> bool:
+        val = _bookoo(self.coordinator.data).get("tap_gestures_enabled")
+        return True if val is None else bool(val)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"tap_gestures_enabled": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"tap_gestures_enabled": False})

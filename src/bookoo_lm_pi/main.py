@@ -86,6 +86,11 @@ async def run_daemon(
         if "auto_compatible_mode" in saved
         else True
     )
+    effective_tap_gestures = (
+        bool(saved["tap_gestures_enabled"])
+        if "tap_gestures_enabled" in saved
+        else True
+    )
     effective_first_drop = (
         bool(saved["timer_start_on_first_drop"])
         if "timer_start_on_first_drop" in saved
@@ -103,6 +108,7 @@ async def run_daemon(
     session.auto_shutdown_on_standby = effective_auto_shutdown
     session.ready_chime_enabled = effective_ready_chime
     session.auto_compatible_mode = effective_auto_compatible_mode
+    session.tap_gestures_enabled = effective_tap_gestures
     session.timer_start_on_first_drop = effective_first_drop
     if effective_first_drop_threshold is not None:
         try:
@@ -189,6 +195,8 @@ async def run_daemon(
                 "ratio_submode": session.bookoo_ratio_submode,
                 "mode_raw_hex": session.bookoo_mode_raw_hex,
                 "auto_compatible_mode": session.auto_compatible_mode,
+                "tap_gestures_enabled": session.tap_gestures_enabled,
+                "last_tap_event": dict(session.last_tap_event) if session.last_tap_event is not None else None,
                 "ultra": {
                     "body_color_code": session.bookoo_ultra_body_color,
                     "weight_limit_code": session.bookoo_ultra_weight_limit,
@@ -279,6 +287,17 @@ async def run_daemon(
         if session.auto_compatible_mode and bookoo_client.is_connected:
             await bookoo_client.ensure_compatible_mode()
         return session.auto_compatible_mode
+
+    async def _set_tap_gestures_enabled(enabled: bool) -> bool:
+        session.tap_gestures_enabled = bool(enabled)
+        if not session.tap_gestures_enabled:
+            session._tap_detector.reset()
+        _update_state(state_file, {"tap_gestures_enabled": session.tap_gestures_enabled})
+        log.info(
+            "BOOKOO platter tap gestures: %s",
+            "ENABLED" if session.tap_gestures_enabled else "DISABLED",
+        )
+        return session.tap_gestures_enabled
 
     async def _set_timer_start_on_first_drop(enabled: bool) -> bool:
         session.timer_start_on_first_drop = enabled
@@ -380,6 +399,7 @@ async def run_daemon(
             set_bookoo_mode_visibility=bookoo_client.send_mode_visibility,
             set_bookoo_mode_enabled=bookoo_client.set_mode_enabled,
             set_auto_compatible_mode=_set_auto_compatible_mode,
+            set_tap_gestures_enabled=_set_tap_gestures_enabled,
             set_bookoo_ultra_weight_limit=bookoo_client.send_ultra_weight_limit,
             set_bookoo_ultra_body_color=bookoo_client.send_ultra_body_color,
             set_bookoo_ultra_auto_stop=bookoo_client.send_ultra_auto_stop,

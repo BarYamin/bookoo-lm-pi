@@ -14,6 +14,7 @@ PLATFORMS: list[Platform] = [
     Platform.SELECT,
     Platform.NUMBER,
     Platform.BUTTON,
+    Platform.EVENT,
     Platform.IMAGE,
 ]
 

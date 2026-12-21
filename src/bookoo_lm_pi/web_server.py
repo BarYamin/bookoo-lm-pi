@@ -72,6 +72,7 @@ class PortalCallbacks:
     set_bookoo_mode_visibility: Optional[Callable[[int, int], Awaitable[bool]]] = None
     set_bookoo_mode_enabled: Optional[Callable[[int, bool], Awaitable[bool]]] = None
     set_auto_compatible_mode: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_tap_gestures_enabled: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_bookoo_ultra_weight_limit: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_ultra_body_color: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_ultra_auto_stop: Optional[Callable[[int, int], Awaitable[bool]]] = None
@@ -422,6 +423,10 @@ PORTAL_HTML = """<!doctype html>
         <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
         <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>
       </label>
+      <label class="toggle-row">
+        <input type="checkbox" id="tapGesturesCheck" onchange="toggleTapGestures(this.checked)" />
+        <span>Platter triple-tap gesture <span class="sub">(emits HA event + 2 beeps; paused while brewing)</span></span>
+      </label>
       <div id="bkModeSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
         <div class="ctl-row" style="margin-top:0">
           <span>Scale mode <strong id="bkModeBadge" style="color:var(--cyan);margin-left:4px">--</strong></span>
@@ -749,6 +754,7 @@ async function poll() {
     const scaleTabDot = document.getElementById('scaleTabDot');
     if (scaleTabDot) scaleTabDot.classList.toggle('show', releaseActive || d.bookoo.bbw_compatible_mode === false);
     document.getElementById('autoCompatibleModeCheck').checked = d.bookoo.auto_compatible_mode !== false;
+    document.getElementById('tapGesturesCheck').checked = d.bookoo.tap_gestures_enabled !== false;
     const bkModeSec = document.getElementById('bkModeSection');
     const hasMode = bkConn && d.bookoo.current_mode !== null && d.bookoo.current_mode !== undefined;
     bkModeSec.style.display = hasMode ? 'block' : 'none';
@@ -1540,6 +1546,17 @@ async function toggleAutoCompatibleMode(enabled) {
   poll();
 }
 
+async function toggleTapGestures(enabled) {
+  const r = await fetch('/api/config', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ tap_gestures_enabled: !!enabled })
+  });
+  const d = await r.json();
+  toast(d.tap_gestures_enabled ? 'Platter triple-tap gesture enabled' : 'Platter triple-tap gesture disabled');
+  poll();
+}
+
 async function switchBookooMode(modeVal) {
   const r = await fetch('/api/bookoo/mode/switch', {
     method: 'POST',
@@ -2273,6 +2290,10 @@ class WebPortalServer:
                 resp["auto_compatible_mode"] = await self._cb.set_auto_compatible_mode(
                     bool(req.get("auto_compatible_mode"))
                 )
+            if "tap_gestures_enabled" in req and self._cb.set_tap_gestures_enabled is not None:
+                resp["tap_gestures_enabled"] = await self._cb.set_tap_gestures_enabled(
+                    bool(req.get("tap_gestures_enabled"))
+                )
             if "timer_start_on_first_drop" in req and self._cb.set_timer_start_on_first_drop is not None:
                 resp["timer_start_on_first_drop"] = await self._cb.set_timer_start_on_first_drop(
                     bool(req.get("timer_start_on_first_drop"))
@@ -2396,6 +2417,8 @@ class WebPortalServer:
             bookoo.get("bbw_compatible_mode"),
             bookoo.get("enabled_modes_mask"),
             bookoo.get("auto_compatible_mode"),
+            bool(bookoo.get("tap_gestures_enabled", True)),
+            (bookoo.get("last_tap_event") or {}).get("seq"),
             (bookoo.get("ultra") or {}).get("weight_limit_code"),
             (bookoo.get("ultra") or {}).get("body_color_code"),
             (bookoo.get("ultra") or {}).get("auto_stop_timing"),
