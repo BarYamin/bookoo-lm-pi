@@ -22,6 +22,164 @@ TAP_MAX_TOTAL_SPAN_SEC = 2.6
 TAP_COOLDOWN_SEC = 2.5
 TAP_LIFT_ABORT_G = 10.0
 
+CUP_MIN_DELTA_G = 35.0
+CUP_MAX_DELTA_G = 1200.0
+CUP_MIN_ABS_SETTLED_G = 5.0
+CUP_BASELINE_WINDOW = 3
+CUP_BASELINE_SPAN_G = 1.5
+CUP_SETTLE_BAND_G = 0.6
+CUP_SETTLE_DURATION_SEC = 0.8
+CUP_MAX_CANDIDATE_SEC = 4.0
+CUP_COOLDOWN_SEC = 2.5
+
+
+@dataclass(frozen=True)
+class CupSettledEvent:
+    """Represents a glass/cup placed and settled on the BOOKOO platter."""
+
+    cup_grams: float
+    settled_grams: float
+
+
+class CupAutoTareDetector:
+    """Detects when a glass/cup (>= 35 g) is placed and settles on the scale platter.
+
+    Designed for 10 Hz BOOKOO streams so the glass is pre-tared before BBW begins:
+    - Requires a stable baseline (`w0`, 3 frames within <= 1.5 g) before arming.
+    - Triggers when weight jumps by `+35..1200 g` above `w0` and stays within `<= 0.6 g`
+      band for `>= 0.8 s` while `|settled| >= 5.0 g`.
+    - Rejects finger taps (return to baseline in < 0.65 s), coffee bean doses (< 35 g),
+      cup lifts (negative delta), and finished espresso shots (suppressed during/after
+      brew, resetting baseline cleanly to the finished shot weight).
+    """
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        min_delta_g: float = CUP_MIN_DELTA_G,
+        max_delta_g: float = CUP_MAX_DELTA_G,
+        min_abs_settled_g: float = CUP_MIN_ABS_SETTLED_G,
+        settle_band_g: float = CUP_SETTLE_BAND_G,
+        settle_duration_sec: float = CUP_SETTLE_DURATION_SEC,
+        cooldown_sec: float = CUP_COOLDOWN_SEC,
+    ) -> None:
+        self._clock = clock
+        self._min_delta_g = float(min_delta_g)
+        self._max_delta_g = float(max_delta_g)
+        self._min_abs_settled_g = float(min_abs_settled_g)
+        self._settle_band_g = float(settle_band_g)
+        self._settle_duration_sec = float(settle_duration_sec)
+        self._cooldown_sec = float(cooldown_sec)
+
+        self._idle_samples: deque[float] = deque(maxlen=CUP_BASELINE_WINDOW)
+        self._baseline_g: float | None = None
+        self._candidate_start: float | None = None
+        self._settle_window: deque[tuple[float, float]] = deque()
+        self._cooldown_until = 0.0
+
+    def reset(self, *, clear_cooldown: bool = False) -> None:
+        self._idle_samples.clear()
+        self._baseline_g = None
+        self._candidate_start = None
+        self._settle_window.clear()
+        if clear_cooldown:
+            self._cooldown_until = 0.0
+
+    def _clear_candidate(self) -> None:
+        self._candidate_start = None
+        self._settle_window.clear()
+
+    def _record_idle(self, grams: float) -> None:
+        self._idle_samples.append(grams)
+        if len(self._idle_samples) >= CUP_BASELINE_WINDOW:
+            if (max(self._idle_samples) - min(self._idle_samples)) <= CUP_BASELINE_SPAN_G:
+                self._baseline_g = sum(self._idle_samples) / len(self._idle_samples)
+
+    def feed(
+        self,
+        grams: float,
+        *,
+        now: float | None = None,
+        suppressed: bool = False,
+    ) -> CupSettledEvent | None:
+        ts = self._clock() if now is None else float(now)
+
+        if suppressed:
+            self.reset()
+            return None
+
+        if ts < self._cooldown_until:
+            self._clear_candidate()
+            self._record_idle(grams)
+            return None
+
+        if self._candidate_start is not None:
+            assert self._baseline_g is not None
+            delta = grams - self._baseline_g
+            # Dropped back down (tap or cup removed before settling) or overloaded
+            if delta < (self._min_delta_g * 0.7) or delta > self._max_delta_g:
+                self._clear_candidate()
+                if abs(delta) > CUP_BASELINE_SPAN_G:
+                    self._idle_samples.clear()
+                    self._record_idle(grams)
+                return None
+
+            # Failed to settle within reasonable time (e.g. still adjusting cup)
+            if (ts - self._candidate_start) > CUP_MAX_CANDIDATE_SEC:
+                self._clear_candidate()
+                self._idle_samples.clear()
+                self._baseline_g = None
+                self._record_idle(grams)
+                return None
+
+            self._settle_window.append((ts, grams))
+            # Shrink from left while spread exceeds settle_band_g
+            while len(self._settle_window) > 1:
+                vals = [g for _, g in self._settle_window]
+                if (max(vals) - min(vals)) <= self._settle_band_g:
+                    break
+                self._settle_window.popleft()
+
+            if (
+                len(self._settle_window) >= 4
+                and (self._settle_window[-1][0] - self._settle_window[0][0]) >= self._settle_duration_sec
+            ):
+                settled_g = sum(g for _, g in self._settle_window) / len(self._settle_window)
+                settled_delta = settled_g - self._baseline_g
+                self._clear_candidate()
+                if (
+                    self._min_delta_g <= settled_delta <= self._max_delta_g
+                    and abs(settled_g) >= self._min_abs_settled_g
+                ):
+                    self._idle_samples.clear()
+                    self._baseline_g = None
+                    self._cooldown_until = ts + self._cooldown_sec
+                    return CupSettledEvent(
+                        cup_grams=settled_delta,
+                        settled_grams=settled_g,
+                    )
+                # Already near 0.0 g (e.g. identical cup returned) -> accept as baseline, no tare
+                self._idle_samples.clear()
+                self._baseline_g = settled_g
+                self._record_idle(grams)
+            return None
+
+        # Idle state: check for positive cup placement jump
+        if self._baseline_g is not None:
+            delta = grams - self._baseline_g
+            if self._min_delta_g <= delta <= self._max_delta_g:
+                self._candidate_start = ts
+                self._settle_window.clear()
+                self._settle_window.append((ts, grams))
+                return None
+            if delta < -5.0:
+                # Cup lifted -> drop old baseline so new lower level locks quickly
+                self._idle_samples.clear()
+                self._baseline_g = None
+
+        self._record_idle(grams)
+        return None
+
 
 @dataclass(frozen=True)
 class TapGestureEvent:

@@ -3199,4 +3199,100 @@ async def test_session_triple_tap_chime_suppression_sse_and_ha_event() -> None:
     assert "BookooScaleTapEvent" in event_src
     assert '"triple_tap"' in event_src
     assert "BookooTapGesturesSwitch" in (cc_dir / "switch.py").read_text(encoding="utf-8")
+    assert "BookooAutoTareOnCupSwitch" in (cc_dir / "switch.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_cup_auto_tare_detector_and_session_brew_safety() -> None:
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.tap_detector import CupAutoTareDetector
+    from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
+
+    det = CupAutoTareDetector()
+
+    # 1) Establish empty baseline at 0.0g
+    for i in range(4):
+        assert det.feed(0.0, now=10.0 + i * 0.1) is None
+
+    # 2) Quick finger tap (peak 55g for 0.2s) does NOT trigger auto-tare
+    assert det.feed(55.0, now=10.5) is None
+    assert det.feed(0.0, now=10.6) is None
+
+    # 3) 18.5g coffee bean dose (< 35g) does NOT trigger auto-tare
+    for i in range(12):
+        assert det.feed(18.5, now=11.0 + i * 0.1) is None
+    for i in range(4):
+        assert det.feed(0.0, now=13.0 + i * 0.1) is None
+
+    # 4) Place 140g glass (brief landing bounce 145g -> settles at 140.0g for 0.8s) -> triggers!
+    assert det.feed(145.0, now=15.0) is None
+    fired = None
+    for i in range(1, 11):
+        res = det.feed(140.0 + (0.1 if i % 2 == 0 else 0.0), now=15.0 + i * 0.1)
+        if res is not None:
+            fired = res
+            break
+    assert fired is not None
+    assert fired.cup_grams == pytest.approx(140.05, abs=0.3)
+    assert fired.settled_grams == pytest.approx(140.05, abs=0.3)
+
+    # 5) After scale tares to 0.0g, lifting glass (-140g) never tares, and placing same glass back (0.0g) never double-tares
+    for i in range(6):
+        assert det.feed(0.0, now=19.0 + i * 0.1) is None
+    for i in range(12):
+        assert det.feed(-140.0, now=20.0 + i * 0.1) is None
+    for i in range(12):
+        assert det.feed(0.1, now=22.0 + i * 0.1) is None
+
+    # 6) Lifting glass (-140g) then placing a heavier 220g mug (+80g) triggers auto-tare!
+    for i in range(6):
+        assert det.feed(-140.0, now=25.0 + i * 0.1) is None
+    fired2 = None
+    for i in range(12):
+        res = det.feed(80.0, now=26.0 + i * 0.1)
+        if res is not None:
+            fired2 = res
+            break
+    assert fired2 is not None
+    assert fired2.cup_grams == pytest.approx(220.0, abs=0.5)
+    assert fired2.settled_grams == pytest.approx(80.0, abs=0.5)
+
+    # 7) End-to-end BridgeSession + BookooBleClient: auto-tares on glass, NEVER tares finished espresso after shot!
+    now = [100.0]
+    session = BridgeSession(clock=lambda: now[0])
+    client = BookooBleClient(session)
+    queued: list[tuple[str, bytes, float]] = []
+    client._enqueue = lambda label, payload, delay: (queued.append((label, payload, delay)) or True)  # type: ignore[method-assign]
+
+    def _m(g: float, t: float) -> bookoo.BookooMeasurement:
+        now[0] = t
+        return bookoo.BookooMeasurement(g, 0, 85, 0.0, buzzer_level=1)
+
+    for i in range(4):
+        client._handle_measurement(_m(0.0, 100.0 + i * 0.1))
+    for i in range(12):
+        client._handle_measurement(_m(150.0, 100.5 + i * 0.1))
+    assert any(lbl == "AUTO_TARE" for lbl, _, _ in queued)
+    queued.clear()
+
+    # Pull a shot to 36g, close valve, wait past 3s guard -> finished 36g shot must NOT be auto-tared!
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"---------------"))
+    now[0] = 110.0
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00"))
+    for i in range(10):
+        client._handle_measurement(_m(i * 4.0, 111.0 + i * 0.5))
+    now[0] = 120.0
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01"))
+    # Finished 36g espresso sits steadily on scale past the 3s guard (120..128s)
+    for i in range(40):
+        client._handle_measurement(_m(36.0, 120.2 + i * 0.2))
+    assert not any(lbl == "AUTO_TARE" for lbl, _, _ in queued)
+
+    assert "autoTareOnCupCheck" in PORTAL_HTML
+    assert "auto_tare_on_cup" in PORTAL_HTML
+    k1 = WebPortalServer._event_change_key({"bookoo": {"auto_tare_on_cup": True}, "mini": {}})
+    k2 = WebPortalServer._event_change_key({"bookoo": {"auto_tare_on_cup": False}, "mini": {}})
+    assert k1 != k2
+
 

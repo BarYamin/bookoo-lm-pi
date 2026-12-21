@@ -41,6 +41,7 @@ async def async_setup_entry(
             BookooBrewByTimeFromFirstDropSwitch(coordinator, entry),
             BookooAutoCompatibleModeSwitch(coordinator, entry),
             BookooTapGesturesSwitch(coordinator, entry),
+            BookooAutoTareOnCupSwitch(coordinator, entry),
         ]
     )
 
@@ -243,3 +244,25 @@ class BookooTapGesturesSwitch(_BookooBaseSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_post(CONFIG_PATH, {"tap_gestures_enabled": False})
+
+
+class BookooAutoTareOnCupSwitch(_BookooBaseSwitch):
+    """Automatically tares the BOOKOO scale when a glass/cup settles on the platter."""
+
+    _attr_name = "Auto-tare on glass settled"
+    _attr_icon = "mdi:cup-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "auto_tare_on_cup")
+
+    @property
+    def is_on(self) -> bool:
+        val = _bookoo(self.coordinator.data).get("auto_tare_on_cup")
+        return True if val is None else bool(val)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"auto_tare_on_cup": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(CONFIG_PATH, {"auto_tare_on_cup": False})

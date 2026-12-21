@@ -727,6 +727,9 @@ class BookooBleClient:
         tap_chime_beeps = self._session.consume_tap_chime()
         if tap_chime_beeps > 0:
             self._enqueue_tap_chime(tap_chime_beeps)
+        if self._session.consume_auto_tare():
+            if self._enqueue("AUTO_TARE", bookoo.cmd_tare(), 0.0):
+                self._last_tare_tx_at = time.monotonic()
         return triggered_first_drop
 
     def _handle_cmd_notify(self, raw: bytes, source: str = "0xFF12") -> None:

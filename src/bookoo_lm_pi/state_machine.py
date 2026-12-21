@@ -26,7 +26,7 @@ from .shot_tracker import (
     BbtReferenceProfile,
     ShotTracker,
 )
-from .tap_detector import PlatterTapDetector
+from .tap_detector import CupAutoTareDetector, PlatterTapDetector
 
 log = logging.getLogger(__name__)
 
@@ -111,10 +111,13 @@ class BridgeSession:
         self.bookoo_ultra_auto_stop_ratio: int | None = None
         self.auto_compatible_mode = True
         self.tap_gestures_enabled = True
+        self.auto_tare_on_cup = True
         self._tap_detector = PlatterTapDetector(clock=clock)
+        self._cup_tare_detector = CupAutoTareDetector(clock=clock)
         self._tap_event_seq = 0
         self.last_tap_event: dict[str, Any] | None = None
         self._pending_tap_chime = False
+        self._pending_auto_tare = False
         self._last_valve_close_at = 0.0
         self._last_tare_at = 0.0
         self.is_stable = True
@@ -258,10 +261,16 @@ class BridgeSession:
             return 0
         return 2
 
-    def _is_tap_suppressed(self, now: float) -> bool:
+    def consume_auto_tare(self) -> bool:
+        """Returns True once when a settled glass/cup triggers automatic pre-BBW tare."""
+        if not self._pending_auto_tare:
+            return False
+        self._pending_auto_tare = False
+        return True
+
+    def _is_platter_activity_suppressed(self, now: float) -> bool:
         if (
-            not self.tap_gestures_enabled
-            or self.valve_is_open
+            self.valve_is_open
             or self._timer_running
             or self._awaiting_first_drop
             or self._tare_hold_until > now
@@ -274,6 +283,9 @@ class BridgeSession:
         if self._last_tare_at > 0.0 and 0.0 <= (now - self._last_tare_at) < TAP_POST_ACTIVITY_GUARD_SEC:
             return True
         return False
+
+    def _is_tap_suppressed(self, now: float) -> bool:
+        return (not self.tap_gestures_enabled) or self._is_platter_activity_suppressed(now)
 
     def set_battery_percent(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
@@ -356,6 +368,21 @@ class BridgeSession:
                 peaks,
                 span_s,
                 self._tap_event_seq,
+            )
+
+        cup_evt = self._cup_tare_detector.feed(
+            m.grams,
+            now=now,
+            suppressed=(not self.auto_tare_on_cup) or self._is_platter_activity_suppressed(now),
+        )
+        if cup_evt is not None:
+            self._pending_auto_tare = True
+            self._last_tare_at = now
+            self._tap_detector.reset()
+            log.info(
+                "Auto-tare: glass settled (+%.1fg, scale=%.1fg) -> sending TARE to BOOKOO",
+                cup_evt.cup_grams,
+                cup_evt.settled_grams,
             )
 
         if self._awaiting_first_drop:
@@ -473,7 +500,9 @@ class BridgeSession:
         self.bookoo_ultra_auto_stop_ratio = None
         self._last_ready_mode = None
         self._pending_tap_chime = False
+        self._pending_auto_tare = False
         self._tap_detector.reset()
+        self._cup_tare_detector.reset()
         if self.shot_tracker is not None:
             self.shot_tracker.on_scale_disconnected()
 
@@ -612,6 +641,7 @@ class BridgeSession:
                 self._tare_hold_until = now + TARE_HOLD_TIMEOUT_SEC
                 self._last_tare_at = now
                 self._tap_detector.reset()
+                self._cup_tare_detector.reset()
                 if self._valve_open_at is not None:
                     self._valve_max_grams = 0.0
                 if self.shot_tracker is not None:
