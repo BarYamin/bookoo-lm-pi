@@ -1454,7 +1454,7 @@ async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
     assert "uploadOta" not in PORTAL_HTML
     assert "/api/ota/upload" not in PORTAL_HTML
     assert 'id="ghPullBtn" onclick="pullGithub()" disabled' in PORTAL_HTML
-    assert "const updAvail = hasTok && !!d.ota.update_available;" in PORTAL_HTML
+    assert "const updAvail = !!d.ota.update_available;" in PORTAL_HTML
     assert "Pull & Install v${latestVer}" in PORTAL_HTML
     assert "id=\"ghUpdateStatus\"" in PORTAL_HTML
     assert DEFAULT_POLL_INTERVAL_SEC == pytest.approx(120.0)
@@ -2663,7 +2663,7 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert parsed_ultra.flow_submode == 1
     assert parsed_ultra.ratio_submode == 2
 
-    fw_body = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"SN2400c422831d" + bytes([0x01])
+    fw_body = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"SN240012345678" + bytes([0x01])
     fw_pkt = fw_body + bytes([bookoo.xor_checksum(fw_body)])
     parsed_fw = bookoo.parse_firmware_version(fw_pkt)
     assert parsed_fw is not None
@@ -2671,7 +2671,7 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert parsed_fw.version == "1.4.3"
     assert parsed_fw.model_family == "mini"
     assert parsed_fw.capability_flag == 1
-    assert parsed_fw.extra_ascii == "SN2400c422831d"
+    assert parsed_fw.extra_ascii == "SN240012345678"
 
     sn1_body = bytes([0x03, 0x23]) + b"BKMINI260"
     sn1_pkt = sn1_body + bytes([bookoo.xor_checksum(sn1_body)])
@@ -2693,7 +2693,7 @@ async def test_bookoo_ff12_mode_probe_parsing_and_api() -> None:
     assert session.bookoo_firmware_raw == 143
     assert session.bookoo_firmware_version == "1.4.3"
     assert session.bookoo_firmware_capability == 1
-    assert session.bookoo_serial_number == "SN2400c422831d"
+    assert session.bookoo_serial_number == "SN240012345678"
     assert session.bookoo_cmd_rx_source == "0xFF11"
     assert session.bookoo_current_mode == 1
     assert session.bookoo_current_mode_label == "Timing"
@@ -2818,7 +2818,7 @@ async def test_bbw_auto_guard_fw_aware_commands_and_ultra_features() -> None:
     client = BookooBleClient(session)
     client._client = _FakeBleClient()
 
-    fw_mini_143 = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"SN2400c422831d" + bytes([0x01])
+    fw_mini_143 = bytes([0x03, 0x0C, 0x00, 0x8F]) + b"SN240012345678" + bytes([0x01])
     client._handle_cmd_notify(fw_mini_143 + bytes([bookoo.xor_checksum(fw_mini_143)]))
     assert _drain_queue(client) == []  # SN already in 03 0C -> no redundant 0x23/0x24
 
@@ -2958,7 +2958,7 @@ async def test_smart_standby_offline_bookoo_no_fake_acks_zombie_disconnect_and_d
     assert await srv.check_smart_standby_disconnect(now=220.0) is False
     assert session.subscribed
 
-    client = BookooBleClient(session, pinned_mac="E7:B2:07:83:72:5E")
+    client = BookooBleClient(session, pinned_mac="AA:BB:CC:11:22:33")
     assert client._should_try_direct_connect(now=10.0) is False
     client._scan_misses = 2
     assert client._should_try_direct_connect(now=10.0) is True
@@ -2980,10 +2980,10 @@ def test_hci_monitor_parsing_and_diagnostics() -> None:
     now = [100.0]
     mon = HciDisconnectMonitor(
         adapter="hci0",
-        bookoo_mac_getter=lambda: "E7:B2:07:83:72:5E",
+        bookoo_mac_getter=lambda: "AA:BB:CC:11:22:33",
         clock=lambda: now[0],
     )
-    bookoo_mac_le = bytes.fromhex("5E 72 83 07 B2 E7")
+    bookoo_mac_le = bytes.fromhex("33 22 11 CC BB AA")
     mini_mac_le = bytes.fromhex("66 55 44 33 22 11")
 
     # 1) LE Connection Complete (0x01) for BOOKOO
@@ -3006,7 +3006,7 @@ def test_hci_monitor_parsing_and_diagnostics() -> None:
     disc_pkt = bytes([0x04, 0x05, 4, 0x00]) + struct.pack("<H", 0x0040) + bytes([0x08])
     evt = mon.feed_packet(disc_pkt)
     assert evt is not None
-    assert evt.mac == "E7:B2:07:83:72:5E"
+    assert evt.mac == "AA:BB:CC:11:22:33"
     assert evt.peer_label == "BOOKOO"
     assert evt.role == "central"
     assert evt.reason_code == 0x08
@@ -3015,10 +3015,10 @@ def test_hci_monitor_parsing_and_diagnostics() -> None:
     assert evt.interval_ms == pytest.approx(15.0, abs=0.01)
     assert evt.sup_timeout_ms == 2000
 
-    recent = mon.recent_disconnect_for("e7:b2:07:83:72:5e", max_age_sec=5.0)
+    recent = mon.recent_disconnect_for("aa:bb:cc:11:22:33", max_age_sec=5.0)
     assert recent is not None and recent.reason_code == 0x08
     now[0] = 140.0
-    assert mon.recent_disconnect_for("E7:B2:07:83:72:5E", max_age_sec=5.0) is None
+    assert mon.recent_disconnect_for("AA:BB:CC:11:22:33", max_age_sec=5.0) is None
 
     # 4) LE Enhanced Connection Complete (0x0A) for Linea Mini + 0x13 disconnect
     enh_pkt = (
@@ -3058,7 +3058,7 @@ def test_hci_monitor_parsing_and_diagnostics() -> None:
     assert bundle["bluetooth"]["hci_disconnects"][1]["reason_code"] == "0x13"
 
     # 6) BookooBleClient hot reconnect window check
-    client = BookooBleClient(BridgeSession(), pinned_mac="E7:B2:07:83:72:5E", hci_monitor=mon)
+    client = BookooBleClient(BridgeSession(), pinned_mac="AA:BB:CC:11:22:33", hci_monitor=mon)
     assert client._in_hot_reconnect_window(now=100.0) is False
     client._unexpected_drop_at = 100.0
     assert client._in_hot_reconnect_window(now=150.0) is True
@@ -3294,5 +3294,64 @@ async def test_cup_auto_tare_detector_and_session_brew_safety() -> None:
     k1 = WebPortalServer._event_change_key({"bookoo": {"auto_tare_on_cup": True}, "mini": {}})
     k2 = WebPortalServer._event_change_key({"bookoo": {"auto_tare_on_cup": False}, "mini": {}})
     assert k1 != k2
+
+
+@pytest.mark.asyncio
+async def test_ota_public_github_release_without_token(tmp_path) -> None:
+    from bookoo_lm_pi.ota_updater import (
+        DEFAULT_POLL_INTERVAL_SEC,
+        PUBLIC_RELEASE_POLL_INTERVAL_SEC,
+        GithubArtifactInfo,
+        OtaUpdater,
+    )
+
+    updater = OtaUpdater(
+        state_dir=tmp_path,
+        env_token=None,
+        current_version="1.5.25",
+        poll_interval_sec=DEFAULT_POLL_INTERVAL_SEC,
+    )
+    assert updater.has_github_token() is False
+    st0 = updater.get_cached_status()
+    assert st0["source"] == "release"
+    assert st0["poll_interval_s"] == int(PUBLIC_RELEASE_POLL_INTERVAL_SEC)
+
+    def fake_release_fetch(repo: str, current_version: str = "1.5.25") -> GithubArtifactInfo:
+        return GithubArtifactInfo(
+            artifact_id=9001,
+            name="bookoo-lm-pi_1.5.26_all.deb",
+            created_at="2026-12-22T12:00:00Z",
+            size_bytes=85000,
+            head_sha="v1.5.26",
+            download_url="https://example.invalid/bookoo-lm-pi_1.5.26_all.deb",
+            version="1.5.26",
+            update_available=True,
+            current_version=current_version,
+            is_raw_deb=True,
+            source="release",
+        )
+
+    staged: list[bytes] = []
+
+    async def fake_stage(deb_bytes: bytes) -> dict[str, object]:
+        staged.append(deb_bytes)
+        return {"ok": True, "package": "bookoo-lm-pi", "version": "1.5.26", "status": "installing"}
+
+    updater._fetch_latest_release_meta_sync = fake_release_fetch  # type: ignore[method-assign]
+    updater._download_bytes_sync = lambda url, token=None: b"!<arch>\nfake-deb-payload"  # type: ignore[method-assign]
+    updater._stage_and_install = fake_stage  # type: ignore[method-assign]
+
+    info = await updater.check_github_latest(source="manual")
+    assert info.source == "release"
+    assert info.is_raw_deb is True
+    assert info.version == "1.5.26"
+    assert info.update_available is True
+
+    res = await updater.install_from_github()
+    assert res["ok"] is True
+    assert res["source"] == "release"
+    assert res["head_sha"] == "v1.5.26"
+    assert staged == [b"!<arch>\nfake-deb-payload"]
+
 
 

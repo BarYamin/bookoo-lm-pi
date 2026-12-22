@@ -27,6 +27,7 @@ ARTIFACT_NAME = "bookoo-lm-pi-deb"
 MAX_DEB_BYTES = 10 * 1024 * 1024
 OTA_DEB_PATH = Path("/tmp/bookoo-lm-pi-ota.deb")
 DEFAULT_POLL_INTERVAL_SEC = 120.0
+PUBLIC_RELEASE_POLL_INTERVAL_SEC = 900.0
 INITIAL_POLL_DELAY_SEC = 5.0
 
 _TAG_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+._a-zA-Z0-9]*)?)$")
@@ -85,6 +86,8 @@ class GithubArtifactInfo:
     version: Optional[str] = None
     update_available: bool = False
     current_version: str = __version__
+    is_raw_deb: bool = False
+    source: str = "actions"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +99,7 @@ class GithubArtifactInfo:
             "version": self.version,
             "update_available": self.update_available,
             "current_version": self.current_version,
+            "source": self.source,
         }
 
 
@@ -243,14 +247,24 @@ class OtaUpdater:
     def has_github_token(self) -> bool:
         return bool(self._get_token())
 
+    def _effective_poll_interval_sec(self) -> float:
+        if self.has_github_token():
+            return self._poll_interval_sec
+        # Keep unauthenticated public Releases polling gentle on GitHub's 60 req/hr limit
+        if self._poll_interval_sec >= DEFAULT_POLL_INTERVAL_SEC:
+            return max(self._poll_interval_sec, PUBLIC_RELEASE_POLL_INTERVAL_SEC)
+        return self._poll_interval_sec
+
     def get_cached_status(self) -> dict[str, Any]:
         """Returns non-blocking cached GitHub OTA update status for /api/status & SSE."""
         ago: Optional[int] = None
         if self._last_checked_mono is not None:
             ago = int(max(0.0, time.monotonic() - self._last_checked_mono))
+        has_tok = self.has_github_token()
         return {
             "github_repo": self._github_repo,
-            "github_token_configured": self.has_github_token(),
+            "github_token_configured": has_tok,
+            "source": "actions" if has_tok else "release",
             "current_version": self._current_version,
             "checking": self._checking,
             "latest_version": self._latest_info.version if self._latest_info else None,
@@ -258,7 +272,7 @@ class OtaUpdater:
             "artifact": self._latest_info.to_dict() if self._latest_info else None,
             "last_checked_ago_s": ago,
             "last_error": self._last_error,
-            "poll_interval_s": int(round(self._poll_interval_sec)),
+            "poll_interval_s": int(round(self._effective_poll_interval_sec())),
         }
 
     def start_polling(self) -> None:
@@ -291,26 +305,27 @@ class OtaUpdater:
                 pass
         while not self._stopping:
             self._poll_wake.clear()
-            if self.has_github_token():
-                due = (
-                    self._last_checked_mono is None
-                    or (time.monotonic() - self._last_checked_mono) >= self._poll_interval_sec - 0.01
-                )
-                if due:
-                    try:
-                        await self.check_github_latest(source="poll")
-                    except OtaError as exc:
-                        log.debug("Background GitHub OTA check failed: %s", exc)
-                    except Exception as exc:
-                        log.debug("Unexpected background GitHub OTA error: %s", exc)
+            interval = self._effective_poll_interval_sec()
+            due = (
+                self._last_checked_mono is None
+                or (time.monotonic() - self._last_checked_mono) >= interval - 0.01
+            )
+            if due:
+                try:
+                    await self.check_github_latest(source="poll")
+                except OtaError as exc:
+                    log.debug("Background GitHub OTA check failed: %s", exc)
+                except Exception as exc:
+                    log.debug("Unexpected background GitHub OTA error: %s", exc)
 
             if self._stopping:
                 break
-            if self._last_checked_mono is not None and self.has_github_token():
+            interval = self._effective_poll_interval_sec()
+            if self._last_checked_mono is not None:
                 elapsed = max(0.0, time.monotonic() - self._last_checked_mono)
-                wait_s = max(0.05, self._poll_interval_sec - elapsed)
+                wait_s = max(0.05, interval - elapsed)
             else:
-                wait_s = self._poll_interval_sec
+                wait_s = interval
             try:
                 await asyncio.wait_for(self._poll_wake.wait(), timeout=wait_s)
             except asyncio.TimeoutError:
@@ -351,20 +366,25 @@ class OtaUpdater:
         return True
 
     async def check_github_latest(self, source: str = "manual") -> GithubArtifactInfo:
-        """Checks GitHub Actions immediately (bypassing the 2-minute poll timer) and caches the version."""
+        """Checks GitHub Releases (public, no PAT) or GitHub Actions (when PAT is saved)."""
         token = self._get_token()
-        if not token:
-            raise OtaError("GitHub token not configured (save a read-only Actions PAT first)")
         async with self._check_lock:
             self._checking = True
             try:
-                info = await asyncio.to_thread(
-                    self._fetch_latest_artifact_meta_sync,
-                    self._github_repo,
-                    token,
-                    self._current_version,
-                    dict(self._version_by_artifact_id),
-                )
+                if token:
+                    info = await asyncio.to_thread(
+                        self._fetch_latest_artifact_meta_sync,
+                        self._github_repo,
+                        token,
+                        self._current_version,
+                        dict(self._version_by_artifact_id),
+                    )
+                else:
+                    info = await asyncio.to_thread(
+                        self._fetch_latest_release_meta_sync,
+                        self._github_repo,
+                        self._current_version,
+                    )
             except OtaError as exc:
                 self._last_error = str(exc)
                 self._last_checked_mono = time.monotonic()
@@ -387,7 +407,8 @@ class OtaUpdater:
             if info.update_available and self._announced_artifact_id != info.artifact_id:
                 self._announced_artifact_id = info.artifact_id
                 log.info(
-                    "GitHub OTA update available: v%s (installed v%s, commit %s)",
+                    "GitHub OTA update available (%s): v%s (installed v%s, ref %s)",
+                    info.source,
                     info.version or "unknown",
                     self._current_version,
                     info.head_sha,
@@ -397,26 +418,31 @@ class OtaUpdater:
     async def install_from_github(self, force: bool = False) -> dict[str, Any]:
         async with self._lock:
             token = self._get_token()
-            if not token:
-                raise OtaError("GitHub token not configured (save a read-only Actions PAT first)")
             info = await self.check_github_latest(source="install")
             if not info.update_available and not force:
                 ver_label = f"v{info.version}" if info.version else "unknown"
+                src_label = "CI build" if info.source == "actions" else "release"
                 raise OtaError(
-                    f"Already up to date (installed v{self._current_version}, latest CI build is {ver_label})"
+                    f"Already up to date (installed v{self._current_version}, latest {src_label} is {ver_label})"
                 )
             log.info(
-                "Downloading GitHub artifact %s (id=%d, version=%s, commit=%s)...",
+                "Downloading GitHub %s %s (id=%d, version=%s, ref=%s)...",
+                info.source,
                 info.name,
                 info.artifact_id,
                 info.version or "unknown",
                 info.head_sha,
             )
-            zip_bytes = await asyncio.to_thread(self._download_bytes_sync, info.download_url, token)
-            deb_bytes = extract_deb_from_zip(zip_bytes)
+            raw_bytes = await asyncio.to_thread(self._download_bytes_sync, info.download_url, token)
+            if info.is_raw_deb:
+                validate_deb_bytes(raw_bytes)
+                deb_bytes = raw_bytes
+            else:
+                deb_bytes = extract_deb_from_zip(raw_bytes)
             result = await self._stage_and_install(deb_bytes)
             result["head_sha"] = info.head_sha
             result["artifact_id"] = info.artifact_id
+            result["source"] = info.source
             return result
 
     async def _stage_and_install(self, deb_bytes: bytes) -> dict[str, Any]:
@@ -439,13 +465,68 @@ class OtaUpdater:
         }
 
     @staticmethod
-    def _github_headers(token: str) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {token}",
+    def _github_headers(token: Optional[str] = None) -> dict[str, str]:
+        headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "bookoo-lm-pi-ota",
         }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    @classmethod
+    def _fetch_latest_release_meta_sync(
+        cls,
+        repo: str,
+        current_version: str = __version__,
+    ) -> GithubArtifactInfo:
+        url = f"https://api.github.com/repos/{repo}/releases/latest"
+        req = urllib.request.Request(url, headers=cls._github_headers(None))
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise OtaError(
+                    f"No public GitHub Release found for {repo} (save a read-only Actions PAT for private/CI builds)"
+                ) from exc
+            raise OtaError(f"GitHub Release API error ({exc.code}): {exc.reason}") from exc
+        except Exception as exc:
+            raise OtaError(f"GitHub Release request failed: {exc}") from exc
+
+        assets = list(body.get("assets") or [])
+        deb_asset: Optional[dict[str, Any]] = None
+        deb_version: Optional[str] = None
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            m = _DEB_VERSION_RE.search(name)
+            if m and asset.get("browser_download_url"):
+                deb_asset = asset
+                deb_version = m.group(1)
+                break
+        if deb_asset is None:
+            raise OtaError(f"Latest GitHub Release in {repo} has no {EXPECTED_PACKAGE}_*.deb asset")
+
+        tag = str(body.get("tag_name") or "").strip()
+        if not deb_version:
+            tm = _TAG_VERSION_RE.match(tag)
+            if tm:
+                deb_version = tm.group(1)
+
+        return GithubArtifactInfo(
+            artifact_id=int(deb_asset.get("id") or body.get("id") or 0),
+            name=str(deb_asset.get("name") or ARTIFACT_NAME),
+            created_at=str(deb_asset.get("updated_at") or body.get("published_at") or ""),
+            size_bytes=int(deb_asset.get("size") or 0),
+            head_sha=tag or "release",
+            download_url=str(deb_asset["browser_download_url"]),
+            version=deb_version,
+            update_available=is_newer_version(deb_version, current_version),
+            current_version=current_version,
+            is_raw_deb=True,
+            source="release",
+        )
 
     @staticmethod
     def _select_latest_artifact(artifacts: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -536,7 +617,7 @@ class OtaUpdater:
         )
 
     @classmethod
-    def _download_bytes_sync(cls, url: str, token: str) -> bytes:
+    def _download_bytes_sync(cls, url: str, token: Optional[str] = None) -> bytes:
         opener = urllib.request.build_opener(_AuthStripRedirectHandler())
         req = urllib.request.Request(url, headers=cls._github_headers(token))
         try:

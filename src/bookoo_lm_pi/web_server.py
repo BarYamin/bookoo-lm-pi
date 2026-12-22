@@ -557,13 +557,13 @@ PORTAL_HTML = """<!doctype html>
     <div class="card">
       <h2>Software Update (OTA)</h2>
       <div class="sub" style="margin-bottom:6px">
-        GitHub Actions Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">No token</strong>)
+        GitHub Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">Public Releases</strong>)
       </div>
       <div class="inline" style="margin-bottom:8px">
-        <input type="password" id="ghToken" placeholder="Fine-grained PAT (Actions: Read)" />
+        <input type="password" id="ghToken" placeholder="Optional PAT (Actions: Read, for CI builds)" />
         <button onclick="saveGhToken()">Save PAT</button>
       </div>
-      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Auto-checks every 2 min when PAT is saved</div>
+      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Checks public GitHub Releases automatically (no token needed)</div>
       <div class="actions" style="margin-top:0">
         <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
         <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
@@ -857,25 +857,24 @@ async function poll() {
       document.getElementById('ghRepo').textContent = d.ota.github_repo || 'BarYamin/bookoo-lm-pi';
       const hasTok = !!d.ota.github_token_configured;
       const st = document.getElementById('ghTokState');
-      st.textContent = hasTok ? 'Token saved' : 'No token';
-      st.style.color = hasTok ? '#66bb6a' : '#90a4ae';
+      st.textContent = hasTok ? 'CI Actions (PAT)' : 'Public Releases';
+      st.style.color = hasTok ? '#66bb6a' : '#4fc3f7';
 
       const checking = !!d.ota.checking || ghBusy === 'check';
-      const updAvail = hasTok && !!d.ota.update_available;
+      const updAvail = !!d.ota.update_available;
       const latestVer = d.ota.latest_version || null;
       const curVer = d.ota.current_version || d.version || '';
-      const pollMin = Math.max(1, Math.round((d.ota.poll_interval_s || 120) / 60));
+      const pollMin = Math.max(1, Math.round((d.ota.poll_interval_s || (hasTok ? 120 : 900)) / 60));
       const agoTxt = (d.ota.last_checked_ago_s !== null && d.ota.last_checked_ago_s !== undefined)
         ? ` · checked ${fmtCountdown(d.ota.last_checked_ago_s)} ago`
         : '';
       const shaTxt = (d.ota.artifact && d.ota.artifact.head_sha) ? ` · ${d.ota.artifact.head_sha}` : '';
 
       const updEl = document.getElementById('ghUpdateStatus');
-      if (!hasTok) {
-        updEl.textContent = `Save a GitHub PAT (Actions: Read) to auto-check every ${pollMin} min`;
-        updEl.style.color = '#90a4ae';
-      } else if (checking) {
-        updEl.textContent = 'Checking GitHub Actions for latest version...';
+      if (checking) {
+        updEl.textContent = hasTok
+          ? 'Checking GitHub Actions for latest CI build...'
+          : 'Checking public GitHub Releases for latest version...';
         updEl.style.color = '#ffa726';
       } else if (updAvail && latestVer) {
         updEl.textContent = `Update available: v${latestVer} (installed v${curVer}${shaTxt}${agoTxt})`;
@@ -893,7 +892,7 @@ async function poll() {
 
       const checkBtn = document.getElementById('ghCheckBtn');
       const pullBtn = document.getElementById('ghPullBtn');
-      checkBtn.disabled = !hasTok || checking || ghBusy === 'pull';
+      checkBtn.disabled = checking || ghBusy === 'pull';
       checkBtn.textContent = checking ? 'Checking...' : 'Check Latest';
       pullBtn.disabled = !updAvail || checking || !!ghBusy;
       const sysTabDot = document.getElementById('sysTabDot');
