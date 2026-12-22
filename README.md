@@ -129,7 +129,7 @@ Downloads, SHA-256 verifies, and installs the latest pre-built `.deb` package (w
 curl -fsSL https://raw.githubusercontent.com/BarYamin/bookoo-lm-pi/main/install-deb.sh | sudo bash
 ```
 
-*(Prefer to inspect the script first? Review [`install-deb.sh`](install-deb.sh) before running, or pin a specific release with `VERSION=v1.5.26 curl -fsSL ... | sudo -E bash`.)*
+*(Prefer to inspect the script first? Review [`install-deb.sh`](install-deb.sh) before running. To install the latest **Beta (Experimental)** prerelease instead of Stable, run `CHANNEL=beta curl -fsSL https://raw.githubusercontent.com/BarYamin/bookoo-lm-pi/main/install-deb.sh | sudo -E bash`, or pin a specific release with `VERSION=v1.5.27`.)*
 
 ### Option B: Install From Source
 
@@ -268,14 +268,14 @@ Edit and restart with `sudo systemctl restart bookoo-lm-bridge`:
 | `BOOKOO_MAC` | *(empty)* | Optional pinned BOOKOO MAC (leave empty to pair via Web Portal) |
 | `WEB_PORT` | `80` | Web Portal HTTP port (`0` to disable; auto-falls back to `8080` if busy) |
 | `KEEPALIVE_WHEN_OFF` | `true` | `true` = 0.00 g keepalive; `false` = Smart Standby |
-| `GITHUB_REPO` | `BarYamin/bookoo-lm-pi` | GitHub repo checked for 1-click OTA updates |
-| `GITHUB_TOKEN` | *(empty)* | Optional read-only Actions PAT to pull bleeding-edge CI builds instead of public Releases |
+| `GITHUB_REPO` | `BarYamin/bookoo-lm-pi` | GitHub repo checked for 1-click Releases OTA updates |
+| `UPDATE_CHANNEL` | `stable` | OTA release channel: `stable` (recommended) or `beta` (includes experimental prereleases) |
 | `BLE_DEBUG` | `false` | Log raw BLE RX/TX & `0x26` hex frames |
 | `LOG_LEVEL` | `INFO` | Set `DEBUG` for detailed diagnostics |
 
-### 1-Click OTA Updates (Web Portal → `System` Tab)
-- **Public Releases (no token needed):** Automatically checks GitHub Releases every 15 minutes (or click **Check Latest**). When a newer `.deb` release is available, click **Pull & Install** — the bridge validates the `.deb` via `dpkg-deb` and upgrades safely in a detached `systemd-run` unit.
-- **CI Builds (optional PAT):** Paste a fine-grained read-only PAT (`Actions: Read`) in the **System** tab (stored locally with `0600` permissions) to track every `main` CI build every 2 minutes.
+### 1-Click OTA Updates & Release Channels (Web Portal → `System` Tab)
+- **Stable Channel (default):** Automatically checks public GitHub Releases every 15 minutes (or click **Check Latest**). When a newer stable `.deb` release is available, click **Pull & Install** — the bridge validates the `.deb` via `dpkg-deb` and upgrades safely in a detached `systemd-run` unit.
+- **Beta (Experimental) Channel:** Switch **Release channel** to **Beta** in the **System** tab to opt into `-beta.N` prereleases without affecting stable users. Switching back to **Stable** lets you return to the latest stable release in one click.
 
 ### Useful Commands
 ```bash

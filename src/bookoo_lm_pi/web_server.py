@@ -79,7 +79,7 @@ class PortalCallbacks:
     set_bookoo_ultra_auto_stop: Optional[Callable[[int, int], Awaitable[bool]]] = None
     release_bookoo: Optional[Callable[[float], Awaitable[int]]] = None
     resume_bookoo: Optional[Callable[[], Awaitable[None]]] = None
-    ota_save_token: Optional[Callable[[str], Awaitable[bool]]] = None
+    ota_set_channel: Optional[Callable[[str], Awaitable[str]]] = None
     ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     ota_github_install: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     get_shots: Optional[Callable[[], list[dict[str, Any]]]] = None
@@ -556,14 +556,19 @@ PORTAL_HTML = """<!doctype html>
   <section class="tab-panel" id="tab-system" role="tabpanel">
     <div class="card">
       <h2>Software Update (OTA)</h2>
-      <div class="sub" style="margin-bottom:6px">
-        GitHub Update (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghTokState" style="color:#fff">Public Releases</strong>)
+      <div class="sub" style="margin-bottom:8px">
+        GitHub Releases (<span id="ghRepo">BarYamin/bookoo-lm-pi</span> · <strong id="ghChannelState" style="color:#4fc3f7">Stable</strong>)
       </div>
-      <div class="inline" style="margin-bottom:8px">
-        <input type="password" id="ghToken" placeholder="Optional PAT (Actions: Read, for CI builds)" />
-        <button onclick="saveGhToken()">Save PAT</button>
+      <div class="ctl-row" style="margin-top:0;border-top:none;padding-top:0;margin-bottom:8px">
+        <span>Release channel <span class="sub">(Beta includes experimental prereleases)</span></span>
+        <div class="ctl-right">
+          <select id="otaChannelSel" onchange="setOtaChannel(this.value)">
+            <option value="stable">Stable</option>
+            <option value="beta">Beta</option>
+          </select>
+        </div>
       </div>
-      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Checks public GitHub Releases automatically (no token needed)</div>
+      <div class="sub" id="ghUpdateStatus" style="margin-bottom:8px">Checks public GitHub Releases automatically every 15 min</div>
       <div class="actions" style="margin-top:0">
         <button id="ghCheckBtn" onclick="checkGithub()">Check Latest</button>
         <button class="primary" id="ghPullBtn" onclick="pullGithub()" disabled>Pull &amp; Install</button>
@@ -574,7 +579,7 @@ PORTAL_HTML = """<!doctype html>
     <div class="card">
       <h2>Diagnostics Export</h2>
       <div class="sub" style="margin-bottom:8px">
-        Download a scrubbed JSON diagnostics bundle (logs, BlueZ info, recent shots — zero PATs/tokens) to attach to a bug report.
+        Download a scrubbed JSON diagnostics bundle (logs, BlueZ info, recent shots — zero credentials) to attach to a bug report.
       </div>
       <div class="inline" style="margin-bottom:8px">
         <input type="text" id="diagNote" maxlength="200" placeholder="Optional note (e.g. shot stopped early at 28g)" />
@@ -855,32 +860,32 @@ async function poll() {
 
     if (d.ota) {
       document.getElementById('ghRepo').textContent = d.ota.github_repo || 'BarYamin/bookoo-lm-pi';
-      const hasTok = !!d.ota.github_token_configured;
-      const st = document.getElementById('ghTokState');
-      st.textContent = hasTok ? 'CI Actions (PAT)' : 'Public Releases';
-      st.style.color = hasTok ? '#66bb6a' : '#4fc3f7';
+      const ch = d.ota.channel === 'beta' ? 'beta' : 'stable';
+      const st = document.getElementById('ghChannelState');
+      st.textContent = ch === 'beta' ? 'Beta (Experimental)' : 'Stable';
+      st.style.color = ch === 'beta' ? '#ffd54f' : '#4fc3f7';
+      const chSel = document.getElementById('otaChannelSel');
+      if (chSel && document.activeElement !== chSel) chSel.value = ch;
 
       const checking = !!d.ota.checking || ghBusy === 'check';
       const updAvail = !!d.ota.update_available;
       const latestVer = d.ota.latest_version || null;
       const curVer = d.ota.current_version || d.version || '';
-      const pollMin = Math.max(1, Math.round((d.ota.poll_interval_s || (hasTok ? 120 : 900)) / 60));
+      const pollMin = Math.max(1, Math.round((d.ota.poll_interval_s || 900) / 60));
       const agoTxt = (d.ota.last_checked_ago_s !== null && d.ota.last_checked_ago_s !== undefined)
         ? ` · checked ${fmtCountdown(d.ota.last_checked_ago_s)} ago`
         : '';
-      const shaTxt = (d.ota.artifact && d.ota.artifact.head_sha) ? ` · ${d.ota.artifact.head_sha}` : '';
+      const relTag = (d.ota.release && d.ota.release.tag_name) ? ` · ${d.ota.release.tag_name}` : '';
 
       const updEl = document.getElementById('ghUpdateStatus');
       if (checking) {
-        updEl.textContent = hasTok
-          ? 'Checking GitHub Actions for latest CI build...'
-          : 'Checking public GitHub Releases for latest version...';
+        updEl.textContent = `Checking GitHub Releases (${ch}) for latest version...`;
         updEl.style.color = '#ffa726';
       } else if (updAvail && latestVer) {
-        updEl.textContent = `Update available: v${latestVer} (installed v${curVer}${shaTxt}${agoTxt})`;
+        updEl.textContent = `Update available (${ch}): v${latestVer} (installed v${curVer}${agoTxt})`;
         updEl.style.color = '#66bb6a';
       } else if (latestVer) {
-        updEl.textContent = `Up to date — latest is v${latestVer}${shaTxt}${agoTxt} (auto-checks every ${pollMin}m)`;
+        updEl.textContent = `Up to date — latest ${ch} is v${latestVer}${relTag}${agoTxt} (auto-checks every ${pollMin}m)`;
         updEl.style.color = '#90a4ae';
       } else if (d.ota.last_error) {
         updEl.textContent = `Last check failed: ${d.ota.last_error}${agoTxt}`;
@@ -1782,42 +1787,40 @@ function watchRestart(targetVer) {
   }, 1500);
 }
 
-async function saveGhToken() {
-  const inp = document.getElementById('ghToken');
-  const token = inp.value.trim();
-  const r = await fetch('/api/ota/github/token', {
+async function setOtaChannel(channel) {
+  const r = await fetch('/api/ota/channel', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ token })
+    body: JSON.stringify({ channel })
   });
   const d = await r.json();
-  inp.value = '';
-  toast(d.github_token_configured ? 'GitHub PAT saved (0600)' : 'GitHub PAT cleared');
-  poll();
+  toast(d.channel === 'beta' ? 'Switched to Beta (Experimental) channel' : 'Switched to Stable release channel');
+  await checkGithub();
 }
 
 async function checkGithub() {
   ghBusy = 'check';
   document.getElementById('ghCheckBtn').disabled = true;
   document.getElementById('ghPullBtn').disabled = true;
-  setOtaBanner('Checking GitHub Actions for latest .deb build...');
+  setOtaBanner('Checking GitHub Releases for latest .deb package...');
   try {
     const r = await fetch('/api/ota/github/check', { method: 'POST' });
     const d = await r.json();
     if (!r.ok) {
-      setOtaBanner(d.error || 'GitHub check failed', 'err');
+      setOtaBanner(d.error || 'GitHub Release check failed', 'err');
     } else {
-      const a = d.artifact || {};
+      const a = d.release || d.artifact || {};
       const verLabel = a.version ? `v${a.version}` : 'unknown version';
       const curLabel = a.current_version ? `v${a.current_version}` : (bridgeVersion ? `v${bridgeVersion}` : '');
+      const chLabel = a.channel === 'beta' ? 'beta' : 'stable';
       const kb = ((a.size_bytes || 0) / 1024).toFixed(1);
       if (a.update_available) {
-        setOtaBanner(`Update available: ${verLabel} (installed ${curLabel} · commit ${a.head_sha}, ${kb} KB) — Pull & Install enabled.`, 'ok');
+        setOtaBanner(`Update available (${chLabel}): ${verLabel} (installed ${curLabel}, ${kb} KB) — Pull & Install enabled.`, 'ok');
       } else {
-        setOtaBanner(`Up to date: latest CI build is ${verLabel} (installed ${curLabel} · commit ${a.head_sha}).`, 'ok');
+        setOtaBanner(`Up to date: latest ${chLabel} release is ${verLabel} (installed ${curLabel}).`, 'ok');
       }
     }
   } catch (e) {
-    setOtaBanner('GitHub check error', 'err');
+    setOtaBanner('GitHub Release check error', 'err');
   } finally {
     ghBusy = '';
     poll();
@@ -1828,7 +1831,7 @@ async function pullGithub() {
   ghBusy = 'pull';
   document.getElementById('ghPullBtn').disabled = true;
   document.getElementById('ghCheckBtn').disabled = true;
-  setOtaBanner('Downloading latest .deb from GitHub Actions...');
+  setOtaBanner('Downloading latest .deb from GitHub Releases...');
   try {
     const r = await fetch('/api/ota/github/install', { method: 'POST' });
     const d = await r.json();
@@ -2343,6 +2346,8 @@ class WebPortalServer:
                     return self._json_err("400 Bad Request", str(exc))
             if "ble_debug" in req and self._cb.set_ble_debug is not None:
                 resp["ble_debug"] = await self._cb.set_ble_debug(bool(req.get("ble_debug")))
+            if "update_channel" in req and self._cb.ota_set_channel is not None:
+                resp["update_channel"] = await self._cb.ota_set_channel(str(req.get("update_channel") or "stable"))
             return self._json_ok(resp)
 
         if method == "POST" and path == "/api/logs/clear":
@@ -2376,19 +2381,19 @@ class WebPortalServer:
                 self._cb.clear_shots()
             return self._json_ok({"ok": True})
 
-        if method == "POST" and path == "/api/ota/github/token":
-            if self._cb.ota_save_token is None:
-                return self._json_err("501 Not Implemented", "GitHub OTA unavailable")
+        if method == "POST" and path == "/api/ota/channel":
+            if self._cb.ota_set_channel is None:
+                return self._json_err("501 Not Implemented", "OTA channel control unavailable")
             req = self._parse_json(body)
-            configured = await self._cb.ota_save_token(str(req.get("token") or ""))
-            return self._json_ok({"ok": True, "github_token_configured": configured})
+            channel = await self._cb.ota_set_channel(str(req.get("channel") or "stable"))
+            return self._json_ok({"ok": True, "channel": channel})
 
         if method == "POST" and path == "/api/ota/github/check":
             if self._cb.ota_github_check is None:
                 return self._json_err("501 Not Implemented", "GitHub OTA unavailable")
             try:
-                artifact = await self._cb.ota_github_check()
-                return self._json_ok({"ok": True, "artifact": artifact})
+                release = await self._cb.ota_github_check()
+                return self._json_ok({"ok": True, "release": release})
             except OtaError as exc:
                 return self._json_err("400 Bad Request", str(exc))
 
@@ -2462,6 +2467,7 @@ class WebPortalServer:
             bool(mini.get("brew_by_time_from_first_drop")),
             bool(bbt.get("ready")),
             int(bbt.get("reference_shots") or 0),
+            ota.get("channel"),
             ota.get("latest_version"),
             bool(ota.get("update_available")),
             last_shot.get("id"),

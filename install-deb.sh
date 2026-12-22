@@ -2,6 +2,7 @@
 set -euo pipefail
 
 REPO="${GITHUB_REPO:-BarYamin/bookoo-lm-pi}"
+CHANNEL="${CHANNEL:-stable}"
 VERSION="${VERSION:-latest}"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -17,14 +18,16 @@ for cmd in curl apt-get; do
   fi
 done
 
-if [[ "${VERSION}" == "latest" ]]; then
-  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-else
+if [[ "${VERSION}" != "latest" ]]; then
   TAG="${VERSION#v}"
   API_URL="https://api.github.com/repos/${REPO}/releases/tags/v${TAG}"
+elif [[ "${CHANNEL}" == "beta" ]]; then
+  API_URL="https://api.github.com/repos/${REPO}/releases?per_page=15"
+else
+  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 fi
 
-echo "==> Checking GitHub Release (${REPO} · ${VERSION})..."
+echo "==> Checking GitHub Releases (${REPO} · channel=${CHANNEL} · version=${VERSION})..."
 RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "${API_URL}")"
 
 DEB_URL="$(printf '%s' "${RELEASE_JSON}" | grep -oE "https://github\.com/${REPO}/releases/download/[^\"]+bookoo-lm-pi_[^\"]+_all\.deb" | head -n 1 || true)"
@@ -50,4 +53,4 @@ fi
 
 echo "==> Installing ${DEB_NAME}..."
 apt-get update -qq
-apt-get install -y "${TMP_DIR}/${DEB_NAME}"
+apt-get install -y --allow-downgrades "${TMP_DIR}/${DEB_NAME}"

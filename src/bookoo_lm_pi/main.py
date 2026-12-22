@@ -17,7 +17,7 @@ from .bluez_gatt import LineaMiniBluezServer
 from .bookoo_client import BookooBleClient
 from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
 from .hci_monitor import HciDisconnectMonitor
-from .ota_updater import DEFAULT_GITHUB_REPO, OtaUpdater
+from .ota_updater import DEFAULT_CHANNEL, DEFAULT_GITHUB_REPO, OtaUpdater, normalize_channel
 from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
 from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
@@ -54,7 +54,7 @@ async def run_daemon(
     keepalive_when_off: bool,
     ble_debug: bool,
     github_repo: str,
-    github_token: str | None,
+    update_channel: str,
     log_buffer: LogRingBuffer,
 ) -> None:
     started_at = time.monotonic()
@@ -133,10 +133,15 @@ async def run_daemon(
         except ValueError:
             session.brew_by_time_enabled = False
             _update_state(state_file, {"brew_by_time_enabled": False})
+    effective_update_channel = normalize_channel(
+        str(saved["update_channel"])
+        if "update_channel" in saved
+        else update_channel
+    )
     ota = OtaUpdater(
         state_dir=state_file.parent,
         github_repo=github_repo,
-        env_token=github_token,
+        channel=effective_update_channel,
     )
 
     hci_monitor = HciDisconnectMonitor(adapter=adapter)
@@ -374,8 +379,10 @@ async def run_daemon(
         session.stop_pairing()
         await lm_server.sync_advertising()
 
-    async def _ota_save_token(tok: str) -> bool:
-        return ota.save_github_token(tok)
+    async def _ota_set_channel(channel: str) -> str:
+        updated = ota.set_channel(channel)
+        _update_state(state_file, {"update_channel": updated})
+        return updated
 
     async def _ota_github_check() -> dict[str, Any]:
         info = await ota.check_github_latest()
@@ -440,7 +447,7 @@ async def run_daemon(
             get_shots=shot_tracker.get_history,
             clear_shots=_clear_shots,
             get_diagnostics=_get_diagnostics,
-            ota_save_token=_ota_save_token,
+            ota_set_channel=_ota_set_channel,
             ota_github_check=_ota_github_check,
             ota_github_install=ota.install_from_github,
         ),
@@ -528,6 +535,12 @@ def cli() -> None:
         help="GitHub owner/repo for 1-click OTA updates (default: BarYamin/bookoo-lm-pi)",
     )
     parser.add_argument(
+        "--update-channel",
+        default=os.environ.get("UPDATE_CHANNEL", DEFAULT_CHANNEL),
+        choices=["stable", "beta"],
+        help="GitHub Releases OTA channel: stable (default) or beta (includes prereleases)",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         default=os.environ.get("LOG_LEVEL", "INFO").upper() == "DEBUG",
@@ -552,7 +565,7 @@ def cli() -> None:
             keepalive_when_off=args.keepalive_when_off,
             ble_debug=args.ble_debug,
             github_repo=args.github_repo,
-            github_token=os.environ.get("GITHUB_TOKEN") or None,
+            update_channel=args.update_channel,
             log_buffer=log_buffer,
         )
     )

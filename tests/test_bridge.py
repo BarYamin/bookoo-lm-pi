@@ -303,15 +303,15 @@ async def test_web_portal_http_endpoints() -> None:
     async def fake_stop_pairing() -> None:
         state["pairing_remaining_s"] = 0
 
-    async def fake_ota_save_token(tok: str) -> bool:
-        state["gh_tok"] = bool(tok.strip())
-        return bool(state["gh_tok"])
+    async def fake_ota_set_channel(ch: str) -> str:
+        state["ota_channel"] = "beta" if ch == "beta" else "stable"
+        return str(state["ota_channel"])
 
     async def fake_ota_check() -> dict[str, object]:
-        return {"artifact_id": 42, "head_sha": "abc1234", "created_at": "2026-12-07T07:00:00Z", "size_bytes": 32000}
+        return {"release_id": 42, "tag_name": "v1.5.27", "version": "1.5.27", "channel": state.get("ota_channel", "stable"), "size_bytes": 32000}
 
     async def fake_ota_install() -> dict[str, object]:
-        return {"ok": True, "version": "1.2.0", "head_sha": "abc1234", "status": "installing"}
+        return {"ok": True, "version": "1.5.27", "tag_name": "v1.5.27", "status": "installing"}
 
     def fake_status() -> dict[str, object]:
         return {
@@ -355,7 +355,7 @@ async def test_web_portal_http_endpoints() -> None:
             start_pairing=fake_start_pairing,
             stop_pairing=fake_stop_pairing,
             clear_logs=lambda: state["logs"].clear(),
-            ota_save_token=fake_ota_save_token,
+            ota_set_channel=fake_ota_set_channel,
             ota_github_check=fake_ota_check,
             ota_github_install=fake_ota_install,
         ),
@@ -433,15 +433,17 @@ async def test_web_portal_http_endpoints() -> None:
         code, _ = await http_req("POST", "/api/logs/clear")
         assert code == 200 and state["logs"] == []
 
-        # Manual upload endpoint removed (GitHub Actions OTA only)
+        # Manual upload and PAT endpoints removed (public GitHub Releases OTA only)
         code, _ = await http_req("POST", "/api/ota/upload")
         assert code == 404
+        code, _ = await http_req("POST", "/api/ota/github/token", {"token": "ignored"})
+        assert code == 404
 
-        code, body = await http_req("POST", "/api/ota/github/token", {"token": "github_pat_test"})
-        assert code == 200 and json.loads(body)["github_token_configured"] is True
+        code, body = await http_req("POST", "/api/ota/channel", {"channel": "beta"})
+        assert code == 200 and json.loads(body)["channel"] == "beta"
 
         code, body = await http_req("POST", "/api/ota/github/check")
-        assert code == 200 and json.loads(body)["artifact"]["head_sha"] == "abc1234"
+        assert code == 200 and json.loads(body)["release"]["tag_name"] == "v1.5.27"
 
         code, body = await http_req("POST", "/api/ota/github/install")
         assert code == 200 and json.loads(body)["status"] == "installing"
@@ -452,16 +454,11 @@ async def test_web_portal_http_endpoints() -> None:
         await server.stop()
 
 
-def test_ota_validation_zip_extraction_and_redirect_stripping(tmp_path) -> None:
-    import io
-    import urllib.request
-    import zipfile
-
+def test_ota_validation_and_channel_normalization(tmp_path) -> None:
     from bookoo_lm_pi.ota_updater import (
         OtaError,
         OtaUpdater,
-        _AuthStripRedirectHandler,
-        extract_deb_from_zip,
+        normalize_channel,
         validate_deb_bytes,
     )
 
@@ -471,43 +468,16 @@ def test_ota_validation_zip_extraction_and_redirect_stripping(tmp_path) -> None:
         validate_deb_bytes(b"plain text")
     validate_deb_bytes(b"!<arch>\nvalid")
 
-    # Valid zip containing a .deb
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("bookoo-lm-pi_1.2.0_all.deb", b"!<arch>\ninside-zip")
-    assert extract_deb_from_zip(buf.getvalue()) == b"!<arch>\ninside-zip"
+    assert normalize_channel("stable") == "stable"
+    assert normalize_channel("beta") == "beta"
+    assert normalize_channel("experimental") == "beta"
+    assert normalize_channel("unknown") == "stable"
 
-    # Zip without a .deb fails cleanly
-    empty_buf = io.BytesIO()
-    with zipfile.ZipFile(empty_buf, "w") as zf:
-        zf.writestr("README.txt", b"hello")
-    with pytest.raises(OtaError):
-        extract_deb_from_zip(empty_buf.getvalue())
-
-    # Cross-host redirect strips Authorization header (GitHub -> Azure Blob)
-    handler = _AuthStripRedirectHandler()
-    orig_req = urllib.request.Request(
-        "https://api.github.com/repos/BarYamin/bookoo-lm-pi/actions/artifacts/1/zip",
-        headers={"Authorization": "Bearer secret-token"},
-    )
-    redirected = handler.redirect_request(
-        orig_req,
-        None,
-        302,
-        "Found",
-        {},
-        "https://pipelinesghubeus1.actions.githubusercontent.com/signed-blob?sig=xyz",
-    )
-    assert redirected is not None
-    assert not redirected.has_header("Authorization")
-
-    # Token persistence & clearing
     updater = OtaUpdater(state_dir=tmp_path)
-    assert not updater.has_github_token()
-    assert updater.save_github_token("github_pat_example") is True
-    assert updater.has_github_token()
-    assert updater.save_github_token("") is False
-    assert not updater.has_github_token()
+    assert updater.channel == "stable"
+    assert updater.set_channel("beta") == "beta"
+    assert updater.channel == "beta"
+    assert updater.set_channel("stable") == "stable"
 
 
 def test_verbose_ble_logging_captures_unknown_and_aux_writes(caplog) -> None:
@@ -1224,39 +1194,76 @@ async def test_web_portal_bookoo_controls_endpoints_and_ui() -> None:
         await server.stop()
 
 
-def test_ota_updater_selects_newest_created_at_over_higher_artifact_id() -> None:
+def test_ota_updater_beta_channel_picks_highest_semver_and_skips_drafts() -> None:
     from bookoo_lm_pi.ota_updater import OtaUpdater
 
-    # Reproduces real GitHub API behavior where an older build receives a higher distributed ID
-    artifacts = [
+    releases = [
         {
-            "id": 16168141232,
-            "name": "bookoo-lm-pi-deb",
-            "created_at": "2026-12-08T12:30:03Z",
-            "expired": False,
+            "id": 10,
+            "tag_name": "v1.5.26",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-12-22T10:00:00Z",
+            "assets": [
+                {
+                    "id": 100,
+                    "name": "bookoo-lm-pi_1.5.26_all.deb",
+                    "size": 86000,
+                    "browser_download_url": "https://example.invalid/1.5.26.deb",
+                }
+            ],
         },
         {
-            "id": 16167604064,
-            "name": "bookoo-lm-pi-deb",
-            "created_at": "2026-12-08T12:45:30Z",
-            "expired": False,
+            "id": 11,
+            "tag_name": "v1.6.0-beta.2",
+            "draft": False,
+            "prerelease": True,
+            "published_at": "2026-12-22T11:00:00Z",
+            "assets": [
+                {
+                    "id": 101,
+                    "name": "bookoo-lm-pi_1.6.0-beta.2_all.deb",
+                    "size": 87000,
+                    "browser_download_url": "https://example.invalid/1.6.0-beta.2.deb",
+                }
+            ],
         },
         {
-            "id": 16166959277,
-            "name": "bookoo-lm-pi-deb",
-            "created_at": "2026-12-08T12:45:33Z",
-            "expired": False,
+            "id": 12,
+            "tag_name": "v1.6.0-beta.1",
+            "draft": False,
+            "prerelease": True,
+            "published_at": "2026-12-22T12:00:00Z",
+            "assets": [
+                {
+                    "id": 102,
+                    "name": "bookoo-lm-pi_1.6.0-beta.1_all.deb",
+                    "size": 86500,
+                    "browser_download_url": "https://example.invalid/1.6.0-beta.1.deb",
+                }
+            ],
         },
         {
-            "id": 16169999999,
-            "name": "bookoo-lm-pi-deb",
-            "created_at": "2026-12-08T13:00:00Z",
-            "expired": True,
+            "id": 13,
+            "tag_name": "v2.0.0-beta.1",
+            "draft": True,
+            "prerelease": True,
+            "published_at": "2026-12-22T13:00:00Z",
+            "assets": [
+                {
+                    "id": 103,
+                    "name": "bookoo-lm-pi_2.0.0-beta.1_all.deb",
+                    "size": 88000,
+                    "browser_download_url": "https://example.invalid/2.0.0-beta.1.deb",
+                }
+            ],
         },
     ]
-    latest = OtaUpdater._select_latest_artifact(artifacts)
-    assert latest is not None
-    assert latest["id"] == 16166959277
+    chosen = OtaUpdater._select_beta_release(releases, current_version="1.5.26")
+    assert chosen is not None
+    assert chosen.version == "1.6.0-beta.2"
+    assert chosen.prerelease is True
+    assert chosen.update_available is True
 
 
 @pytest.mark.asyncio
@@ -1398,105 +1405,90 @@ async def test_priority_tx_queue_paces_tare_ack_and_yields_weight_stream() -> No
                 t.cancel()
 
 
-def test_ota_version_comparison_and_extraction() -> None:
-    import io
-    import zipfile
+def test_ota_version_comparison_and_prerelease_ordering() -> None:
     from bookoo_lm_pi.ota_updater import (
-        OtaUpdater,
-        extract_version_from_zip,
         is_newer_version,
+        is_prerelease_version,
         parse_version_tuple,
     )
 
     assert parse_version_tuple("v1.3.5") == (1, 3, 5)
-    assert parse_version_tuple("1.10.2-rc1") == (1, 10, 2)
+    assert parse_version_tuple("1.10.2-beta.1") == (1, 10, 2)
+    assert is_prerelease_version("1.5.27-beta.1") is True
+    assert is_prerelease_version("1.5.27") is False
     assert is_newer_version("1.3.6", "1.3.5") is True
     assert is_newer_version("1.10.0", "1.9.9") is True
+    assert is_newer_version("1.5.27-beta.1", "1.5.26") is True
+    assert is_newer_version("1.5.27-beta.2", "1.5.27-beta.1") is True
+    assert is_newer_version("1.5.27", "1.5.27-beta.2") is True
+    assert is_newer_version("1.5.27-beta.1", "1.5.27") is False
     assert is_newer_version("1.3.5", "1.3.5") is False
     assert is_newer_version("1.3.4", "1.3.5") is False
     assert is_newer_version(None, "1.3.5") is False
-
-    # Extracts tag version directly when latest artifact ran on a version tag
-    tag_art = {
-        "id": 100,
-        "expired": False,
-        "workflow_run": {"head_sha": "aaaa1111", "head_branch": "v1.3.6"},
-    }
-    assert OtaUpdater._extract_version_from_artifacts([tag_art], tag_art) == "1.3.6"
-
-    # Also resolves tag version when 'main' artifact finished slightly after tag artifact for same head_sha
-    main_art = {
-        "id": 101,
-        "expired": False,
-        "workflow_run": {"head_sha": "aaaa1111", "head_branch": "main"},
-    }
-    assert OtaUpdater._extract_version_from_artifacts([tag_art, main_art], main_art) == "1.3.6"
-
-    # Untagged main commit falls back to inspecting .deb filename inside artifact zip
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("bookoo-lm-pi_1.3.7_all.deb", b"!<arch>\nfake")
-    assert extract_version_from_zip(buf.getvalue()) == "1.3.7"
 
 
 @pytest.mark.asyncio
 async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
     from bookoo_lm_pi.ota_updater import (
         DEFAULT_POLL_INTERVAL_SEC,
-        GithubArtifactInfo,
+        GithubReleaseInfo,
         OtaError,
         OtaUpdater,
     )
     from bookoo_lm_pi.web_server import PORTAL_HTML, WebPortalServer
 
-    # Portal HTML starts with Pull & Install disabled, gates it on update_available, and omits manual upload
+    # Portal HTML omits manual upload & PAT input, exposes Release channel selector, and gates Pull & Install
     assert 'id="otaFile"' not in PORTAL_HTML
-    assert "uploadOta" not in PORTAL_HTML
-    assert "/api/ota/upload" not in PORTAL_HTML
+    assert 'id="ghToken"' not in PORTAL_HTML
+    assert "saveGhToken" not in PORTAL_HTML
+    assert "/api/ota/github/token" not in PORTAL_HTML
+    assert 'id="otaChannelSel"' in PORTAL_HTML
     assert 'id="ghPullBtn" onclick="pullGithub()" disabled' in PORTAL_HTML
     assert "const updAvail = !!d.ota.update_available;" in PORTAL_HTML
     assert "Pull & Install v${latestVer}" in PORTAL_HTML
-    assert "id=\"ghUpdateStatus\"" in PORTAL_HTML
-    assert DEFAULT_POLL_INTERVAL_SEC == pytest.approx(120.0)
+    assert 'id="ghUpdateStatus"' in PORTAL_HTML
+    assert DEFAULT_POLL_INTERVAL_SEC == pytest.approx(900.0)
 
-    k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"latest_version": "1.3.5", "update_available": False}})
-    k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"latest_version": "1.3.6", "update_available": True}})
-    assert k1 != k2
+    k1 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"channel": "stable", "latest_version": "1.3.5", "update_available": False}})
+    k2 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"channel": "beta", "latest_version": "1.3.5", "update_available": False}})
+    k3 = WebPortalServer._event_change_key({"bookoo": {}, "mini": {}, "ota": {"channel": "beta", "latest_version": "1.3.6-beta.1", "update_available": True}})
+    assert k1 != k2 and k2 != k3
 
     # Background polling detects updates and manual check bypasses poll interval
     fetch_calls = 0
-    current_remote = {"version": "1.3.5", "artifact_id": 500}
+    current_remote = {"version": "1.3.5", "release_id": 500}
 
-    def fake_fetch(repo: str, token: str, current_version: str = "1.3.5", cached_versions=None) -> GithubArtifactInfo:
+    def fake_fetch(repo: str, channel: str = "stable", current_version: str = "1.3.5") -> GithubReleaseInfo:
         nonlocal fetch_calls
         fetch_calls += 1
         ver = str(current_remote["version"])
-        return GithubArtifactInfo(
-            artifact_id=int(current_remote["artifact_id"]),
-            name="bookoo-lm-pi-deb",
+        return GithubReleaseInfo(
+            release_id=int(current_remote["release_id"]),
+            name=f"bookoo-lm-pi_{ver}_all.deb",
+            tag_name=f"v{ver}",
             created_at="2026-12-08T18:00:00Z",
             size_bytes=45000,
-            head_sha="abc1234",
-            download_url="https://example.invalid/art.zip",
+            download_url=f"https://example.invalid/{ver}.deb",
             version=ver,
+            prerelease=("-" in ver),
             update_available=(ver != current_version),
             current_version=current_version,
+            channel=channel,
         )
 
     updater = OtaUpdater(
         state_dir=tmp_path,
-        env_token="ghp_test_token",
         current_version="1.3.5",
         poll_interval_sec=0.08,
         initial_poll_delay_sec=0.01,
     )
-    updater._fetch_latest_artifact_meta_sync = fake_fetch  # type: ignore[method-assign]
+    updater._fetch_latest_release_meta_sync = fake_fetch  # type: ignore[method-assign]
     updater.start_polling()
     try:
-        # Wait for initial automatic poll
         await asyncio.sleep(0.05)
         assert fetch_calls >= 1
         st = updater.get_cached_status()
+        assert st["channel"] == "stable"
         assert st["latest_version"] == "1.3.5"
         assert st["update_available"] is False
 
@@ -1504,9 +1496,9 @@ async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
         with pytest.raises(OtaError, match="Already up to date"):
             await updater.install_from_github()
 
-        # Simulate a newer release published; manual check bypasses the poll timer immediately
+        # Simulate a newer release published; manual check bypasses poll timer immediately
         current_remote["version"] = "1.3.6"
-        current_remote["artifact_id"] = 501
+        current_remote["release_id"] = 501
         info = await updater.check_github_latest(source="manual")
         assert info.version == "1.3.6"
         assert info.update_available is True
@@ -1514,7 +1506,6 @@ async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
         assert st2["latest_version"] == "1.3.6"
         assert st2["update_available"] is True
 
-        # Wait for next scheduled poll cycle to confirm continuous polling works
         calls_before = fetch_calls
         await asyncio.sleep(0.12)
         assert fetch_calls > calls_before
@@ -3297,61 +3288,94 @@ async def test_cup_auto_tare_detector_and_session_brew_safety() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ota_public_github_release_without_token(tmp_path) -> None:
+async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> None:
     from bookoo_lm_pi.ota_updater import (
         DEFAULT_POLL_INTERVAL_SEC,
-        PUBLIC_RELEASE_POLL_INTERVAL_SEC,
-        GithubArtifactInfo,
+        GithubReleaseInfo,
         OtaUpdater,
     )
 
     updater = OtaUpdater(
         state_dir=tmp_path,
-        env_token=None,
-        current_version="1.5.25",
+        channel="beta",
+        current_version="1.5.26",
         poll_interval_sec=DEFAULT_POLL_INTERVAL_SEC,
     )
-    assert updater.has_github_token() is False
+    assert updater.channel == "beta"
     st0 = updater.get_cached_status()
-    assert st0["source"] == "release"
-    assert st0["poll_interval_s"] == int(PUBLIC_RELEASE_POLL_INTERVAL_SEC)
+    assert st0["channel"] == "beta"
+    assert st0["poll_interval_s"] == 900
 
-    def fake_release_fetch(repo: str, current_version: str = "1.5.25") -> GithubArtifactInfo:
-        return GithubArtifactInfo(
-            artifact_id=9001,
-            name="bookoo-lm-pi_1.5.26_all.deb",
-            created_at="2026-12-22T12:00:00Z",
+    def fake_release_fetch(repo: str, channel: str = "stable", current_version: str = "1.5.26") -> GithubReleaseInfo:
+        if channel == "beta":
+            return GithubReleaseInfo(
+                release_id=9001,
+                name="bookoo-lm-pi_1.6.0-beta.1_all.deb",
+                tag_name="v1.6.0-beta.1",
+                created_at="2026-12-22T12:00:00Z",
+                size_bytes=85000,
+                download_url="https://example.invalid/bookoo-lm-pi_1.6.0-beta.1_all.deb",
+                version="1.6.0-beta.1",
+                prerelease=True,
+                update_available=True,
+                current_version=current_version,
+                channel="beta",
+            )
+        return GithubReleaseInfo(
+            release_id=9000,
+            name="bookoo-lm-pi_1.5.27_all.deb",
+            tag_name="v1.5.27",
+            created_at="2026-12-22T11:00:00Z",
             size_bytes=85000,
-            head_sha="v1.5.26",
-            download_url="https://example.invalid/bookoo-lm-pi_1.5.26_all.deb",
-            version="1.5.26",
+            download_url="https://example.invalid/bookoo-lm-pi_1.5.27_all.deb",
+            version="1.5.27",
+            prerelease=False,
             update_available=True,
             current_version=current_version,
-            is_raw_deb=True,
-            source="release",
+            channel="stable",
         )
 
     staged: list[bytes] = []
 
     async def fake_stage(deb_bytes: bytes) -> dict[str, object]:
         staged.append(deb_bytes)
-        return {"ok": True, "package": "bookoo-lm-pi", "version": "1.5.26", "status": "installing"}
+        return {"ok": True, "package": "bookoo-lm-pi", "version": "1.6.0-beta.1", "status": "installing"}
 
     updater._fetch_latest_release_meta_sync = fake_release_fetch  # type: ignore[method-assign]
-    updater._download_bytes_sync = lambda url, token=None: b"!<arch>\nfake-deb-payload"  # type: ignore[method-assign]
+    updater._download_bytes_sync = lambda url: b"!<arch>\nfake-deb-payload"  # type: ignore[method-assign]
     updater._stage_and_install = fake_stage  # type: ignore[method-assign]
 
     info = await updater.check_github_latest(source="manual")
-    assert info.source == "release"
-    assert info.is_raw_deb is True
-    assert info.version == "1.5.26"
+    assert info.channel == "beta"
+    assert info.prerelease is True
+    assert info.version == "1.6.0-beta.1"
     assert info.update_available is True
 
     res = await updater.install_from_github()
     assert res["ok"] is True
-    assert res["source"] == "release"
-    assert res["head_sha"] == "v1.5.26"
+    assert res["channel"] == "beta"
+    assert res["tag_name"] == "v1.6.0-beta.1"
     assert staged == [b"!<arch>\nfake-deb-payload"]
+
+    # Beta user switching back to stable can roll back cleanly to stable release
+    stable_entry = {
+        "id": 9000,
+        "tag_name": "v1.5.27",
+        "draft": False,
+        "prerelease": False,
+        "published_at": "2026-12-22T11:00:00Z",
+        "assets": [
+            {
+                "id": 9000,
+                "name": "bookoo-lm-pi_1.5.27_all.deb",
+                "size": 85000,
+                "browser_download_url": "https://example.invalid/1.5.27.deb",
+            }
+        ],
+    }
+    parsed_back = OtaUpdater._parse_release_entry(stable_entry, channel="stable", current_version="1.6.0-beta.1")
+    assert parsed_back is not None
+    assert parsed_back.update_available is True
 
 
 
