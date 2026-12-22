@@ -2486,11 +2486,19 @@ class WebPortalServer:
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache, no-store\r\n"
-            "Connection: keep-alive\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
             "X-Accel-Buffering: no\r\n"
             "\r\n"
         ).encode("ascii")
+
+        def _chunk(data: bytes) -> bytes:
+            return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+        peer = writer.get_extra_info("peername")
+        peer_str = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) and len(peer) >= 2 else str(peer)
         self._sse_writers.add(writer)
+        log.info("SSE client connected (%s, active=%d)", peer_str, len(self._sse_writers))
         try:
             writer.write(header)
             await writer.drain()
@@ -2508,21 +2516,25 @@ class WebPortalServer:
                 if last_key is None or key != last_key or timer_running or (now - last_data_sent) >= 60.0:
                     snap["uptime_s"] = int(now - self._started_at)
                     frame = f"event: status\ndata: {json.dumps(snap, separators=(',', ':'))}\n\n".encode("utf-8")
-                    writer.write(frame)
+                    writer.write(_chunk(frame))
                     await writer.drain()
                     last_key = key
                     last_data_sent = now
                     last_heartbeat_sent = now
                 elif (now - last_heartbeat_sent) >= 15.0:
-                    writer.write(b": keepalive\n\n")
+                    writer.write(_chunk(b": keepalive\n\n"))
                     await writer.drain()
                     last_heartbeat_sent = now
 
                 await asyncio.sleep(0.2)
+            if not writer.is_closing():
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
         except (asyncio.CancelledError, ConnectionError, OSError):
             pass
         finally:
             self._sse_writers.discard(writer)
+            log.info("SSE client disconnected (%s, active=%d)", peer_str, len(self._sse_writers))
 
     @staticmethod
     def _parse_json(body: bytes) -> dict[str, Any]:
