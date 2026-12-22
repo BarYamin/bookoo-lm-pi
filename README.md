@@ -123,16 +123,13 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 
 ### Option A: One-Command Install From GitHub Releases (Recommended)
 
-Downloads and installs the latest pre-built `.deb` package (works on both `arm64` and `armhf`, no GitHub account required):
+Downloads, SHA-256 verifies, and installs the latest pre-built `.deb` package (works on both `arm64` and `armhf`, no GitHub account required):
 
 ```bash
-curl -fsSL https://api.github.com/repos/BarYamin/bookoo-lm-pi/releases/latest \
-  | grep -oE 'https://[^"]+bookoo-lm-pi_[^"]+_all\.deb' | head -n 1 \
-  | xargs curl -fSL -o /tmp/bookoo-lm-pi.deb \
-  && sudo apt-get update \
-  && sudo apt-get install -y /tmp/bookoo-lm-pi.deb \
-  && rm -f /tmp/bookoo-lm-pi.deb
+curl -fsSL https://raw.githubusercontent.com/BarYamin/bookoo-lm-pi/main/install-deb.sh | sudo bash
 ```
+
+*(Prefer to inspect the script first? Review [`install-deb.sh`](install-deb.sh) before running, or pin a specific release with `VERSION=v1.5.26 curl -fsSL ... | sudo -E bash`.)*
 
 ### Option B: Install From Source
 

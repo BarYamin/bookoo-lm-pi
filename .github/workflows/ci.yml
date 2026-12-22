@@ -25,7 +25,7 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Check shell script syntax
-        run: bash -n install.sh uninstall.sh packaging/build-deb.sh
+        run: bash -n install.sh install-deb.sh uninstall.sh packaging/build-deb.sh
 
       - name: Run unit tests
         run: pytest -v
