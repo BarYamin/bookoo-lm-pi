@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 FRESH_TIMEOUT_SEC = 1.5
 TARE_HOLD_TIMEOUT_SEC = 0.6
 TARE_SETTLE_THRESHOLD_G = 0.3
+ALREADY_TARED_THRESHOLD_G = 0.05
 IDLE_KEEPALIVE_INTERVAL_MS = 200
 BREW_CYCLE_MAX_DURATION_SEC = 120.0
 EMPTY_FLUSH_MAX_GRAMS = 1.0
@@ -634,11 +635,12 @@ class BridgeSession:
                     continue
                 if self._is_brew_cycle_active(now):
                     self._brew_cycle_tare_done = True
-                log.info("Relay: Linea Mini TARE -> BOOKOO")
-                self.weight_grams = 0.0
-                self.flow_gps = 0.0
-                self.is_stable = True
-                self._tare_hold_until = now + TARE_HOLD_TIMEOUT_SEC
+                already_zeroed = (
+                    self.is_weight_fresh()
+                    and self.is_stable
+                    and self._tare_hold_until <= now
+                    and abs(self.weight_grams) <= ALREADY_TARED_THRESHOLD_G
+                )
                 self._last_tare_at = now
                 self._tap_detector.reset()
                 self._cup_tare_detector.reset()
@@ -646,7 +648,18 @@ class BridgeSession:
                     self._valve_max_grams = 0.0
                 if self.shot_tracker is not None:
                     self.shot_tracker.on_tare()
-                actions.send_bookoo_tare = True
+                if already_zeroed:
+                    log.info(
+                        "Skip BOOKOO TARE: scale already at %.2fg (stable) — ACKed Linea Mini",
+                        self.weight_grams,
+                    )
+                else:
+                    log.info("Relay: Linea Mini TARE -> BOOKOO")
+                    self.weight_grams = 0.0
+                    self.flow_gps = 0.0
+                    self.is_stable = True
+                    self._tare_hold_until = now + TARE_HOLD_TIMEOUT_SEC
+                    actions.send_bookoo_tare = True
                 actions.notify_frames.append(acaia.build_ack(0x80))
                 if self.is_weight_fresh() or self.should_emit_zero_keepalive():
                     actions.notify_frames.append(acaia.build_weight_event(0.0, True))

@@ -2292,14 +2292,15 @@ def test_mid_shot_start_and_tare_retry_storm_only_executes_once(tmp_path) -> Non
     assert acaia.build_weight_event(0.0, True) in idle_tare.notify_frames
 
     # Replay the real-world 15 START + 7 TARE retry storm over 14.4s while weight climbs
-    sample(1000.0, 0.0, 0.0)
+    # (Cup starts untared at 180.0g so the first TARE relays to BOOKOO, then weight climbs)
+    sample(1000.0, 180.0, 0.0)
     bookoo_starts = 0
     bookoo_tares = 0
     events = [
-        (1000.0, "start", 0.0),
-        (1001.05, "start", 0.0),
-        (1001.35, "start", 0.0),
-        (1002.40, "tare", 0.0),
+        (1000.0, "start", 180.0),
+        (1001.05, "start", 180.0),
+        (1001.35, "start", 180.0),
+        (1002.40, "tare", 180.0),
         (1003.00, "start", 0.0),
         (1003.60, "start", 0.1),
         (1004.35, "start", 0.4),
@@ -2320,7 +2321,7 @@ def test_mid_shot_start_and_tare_retry_storm_only_executes_once(tmp_path) -> Non
         (1014.40, "tare", 19.3),
     ]
     for t, kind, grams in events:
-        sample(t, grams, 1.9 if grams > 0 else 0.0)
+        sample(t, grams, 1.9 if (grams > 0 and grams < 100.0) else 0.0)
         act = session.on_mini_write(start_frame if kind == "start" else tare_frame)
         if kind == "start":
             assert acaia.build_ack(0x00) in act.notify_frames
@@ -2350,7 +2351,7 @@ def test_mid_shot_start_and_tare_retry_storm_only_executes_once(tmp_path) -> Non
     assert tracker.last_shot.final_weight_g == pytest.approx(28.6, abs=0.1)
 
     # Next brew cycle executes START and TARE cleanly once again
-    sample(1040.0, 0.0, 0.0)
+    sample(1040.0, 180.0, 0.0)
     next_start = session.on_mini_write(start_frame)
     next_tare = session.on_mini_write(tare_frame)
     assert next_start.send_bookoo_timer == acaia.TimerAction.START
@@ -3376,6 +3377,77 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
     parsed_back = OtaUpdater._parse_release_entry(stable_entry, channel="stable", current_version="1.6.0-beta.1")
     assert parsed_back is not None
     assert parsed_back.update_available is True
+
+
+def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable() -> None:
+    now = [2000.0]
+    tracker = ShotTracker(clock=lambda: now[0])
+    session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
+    session.on_mini_subscribed()
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"-" * 15))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_CONFIG, bytes([1, 1, 2, 1, 5, 1])))
+
+    start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
+    tare_frame = acaia.encode_frame(acaia.MSG_TARE, b"\x00")
+    stop_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x02\x00\x00")
+
+    # 1. Scale already tared (0.00g, +0.04g, -0.05g) and stable -> skip physical BOOKOO TARE
+    for zeroish in (0.0, 0.04, -0.05):
+        now[0] += 10.0
+        session.update_bookoo_measurement(bookoo.BookooMeasurement(zeroish, 0, 95, 0.0))
+        start_act = session.on_mini_write(start_frame)
+        assert start_act.send_bookoo_timer == acaia.TimerAction.START
+        tare_act = session.on_mini_write(tare_frame)
+        assert tare_act.send_bookoo_tare is False
+        assert acaia.build_ack(0x80) in tare_act.notify_frames
+        assert acaia.build_weight_event(0.0, True) in tare_act.notify_frames
+        assert session._tare_hold_until <= now[0]
+        assert session._brew_cycle_tare_done is True
+
+        # Subsequent mid-shot retry is still ignored as a duplicate (returns live weight)
+        now[0] += 2.0
+        session.update_bookoo_measurement(bookoo.BookooMeasurement(4.2, 2000, 95, 1.5))
+        dup_tare = session.on_mini_write(tare_frame)
+        assert dup_tare.send_bookoo_tare is False
+        assert acaia.build_ack(0x80) in dup_tare.notify_frames
+        assert acaia.build_weight_event(4.2, False) in dup_tare.notify_frames
+
+        # End cycle cleanly
+        now[0] += 1.0
+        session.on_mini_write(stop_frame)
+
+    # 2. Slight drift (> 0.05g) MUST still send real BOOKOO TARE
+    now[0] += 10.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.10, 0, 95, 0.0))
+    session.on_mini_write(start_frame)
+    drift_tare = session.on_mini_write(tare_frame)
+    assert drift_tare.send_bookoo_tare is True
+    assert acaia.build_ack(0x80) in drift_tare.notify_frames
+    now[0] += 1.0
+    session.on_mini_write(stop_frame)
+
+    # 3. Unstable at 0.00g (|flow| >= 0.05 g/s) MUST still send real BOOKOO TARE
+    now[0] += 10.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(0.0, 0, 95, 0.25))
+    assert session.is_stable is False
+    session.on_mini_write(start_frame)
+    unstable_tare = session.on_mini_write(tare_frame)
+    assert unstable_tare.send_bookoo_tare is True
+    now[0] += 1.0
+    session.on_mini_write(stop_frame)
+
+    # 4. Active tare-hold (synthetic 0.0g while previous tare hasn't settled) MUST still send TARE
+    now[0] += 10.0
+    session.update_bookoo_measurement(bookoo.BookooMeasurement(180.0, 0, 95, 0.0))
+    first_idle_tare = session.on_mini_write(tare_frame)
+    assert first_idle_tare.send_bookoo_tare is True
+    assert session.weight_grams == 0.0
+    assert session._tare_hold_until > now[0]
+    now[0] += 0.1
+    session.on_mini_write(start_frame)
+    hold_tare = session.on_mini_write(tare_frame)
+    assert hold_tare.send_bookoo_tare is True
+
 
 
 
