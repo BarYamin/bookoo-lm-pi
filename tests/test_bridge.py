@@ -3387,7 +3387,7 @@ def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable() -> None:
     session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
     session.on_mini_subscribed()
     session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"-" * 15))
-    session.on_mini_write(acaia.encode_frame(acaia.MSG_CONFIG, bytes([1, 1, 2, 1, 5, 1])))
+    session.on_mini_write(acaia.encode_frame(acaia.MSG_EVENT, bytes([5, 0, 1, 1, 2])))
 
     start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
     tare_frame = acaia.encode_frame(acaia.MSG_TARE, b"\x00")
