@@ -244,6 +244,8 @@ PORTAL_HTML = """<!doctype html>
   }
   .shot-row.active { border-color: #2196f3; background: #17212b; }
   .shot-row code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #fff; }
+  .shot-row-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .shot-row-when { color: #8b949e; font-size: 0.71rem; }
   .exp-box {
     background: #231e12; border: 1px solid #6b551c; border-radius: 10px;
     padding: 9px 11px; margin-bottom: 10px; font-size: 0.77rem; color: #ffe082; line-height: 1.4;
@@ -970,7 +972,10 @@ function fmtShotWhen(iso) {
   if (!iso) return '--';
   const dt = new Date(iso);
   if (isNaN(dt.getTime())) return iso;
-  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const now = new Date();
+  const opts = { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' };
+  if (dt.getFullYear() !== now.getFullYear()) opts.year = 'numeric';
+  return dt.toLocaleString([], opts);
 }
 
 function smoothSeries(vals, passes) {
@@ -1431,9 +1436,11 @@ function renderSelectedShot() {
     const row = document.createElement('div');
     row.className = 'shot-row' + (s.id === selectedShotId ? ' active' : '');
     const t = fmtShotWhen(s.started_at);
+    const dtFull = s.started_at ? new Date(s.started_at) : null;
+    if (dtFull && !isNaN(dtFull.getTime())) row.title = dtFull.toLocaleString();
     const fdTxt = (s.first_drop_s !== null && s.first_drop_s !== undefined) ? `${Number(s.first_drop_s).toFixed(1)}s` : '--';
     const modeTag = s.brew_mode === 'bbt' ? ' · BBT' : '';
-    row.innerHTML = `<span><code>${Number(s.final_weight_g).toFixed(1)}g</code> in <code>${Number(s.extraction_time_s).toFixed(1)}s</code> (1st ${fdTxt})${modeTag} · ${t}</span><span class="badge ${s.dial_in_tag || 'balanced'}">${s.dial_in_label || 'Balanced'}</span>`;
+    row.innerHTML = `<span class="shot-row-meta"><span><code>${Number(s.final_weight_g).toFixed(1)}g</code> in <code>${Number(s.extraction_time_s).toFixed(1)}s</code> (1st ${fdTxt})${modeTag}</span><span class="shot-row-when">${t}</span></span><span class="badge ${s.dial_in_tag || 'balanced'}">${s.dial_in_label || 'Balanced'}</span>`;
     row.onclick = () => { selectedShotId = s.id; renderSelectedShot(); };
     hist.appendChild(row);
   });
