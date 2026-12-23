@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to **BOOKOO ↔ Linea Mini Bridge for Raspberry Pi** (`bookoo-lm-pi`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.5.28] - 2026-12-23
+
+### Changed
+- **Skip redundant brew-start TARE:** When the Linea Mini sends `TARE` at paddle engagement and the BOOKOO is already fresh, stable (`|flow| < 0.05 g/s`), settled, and within `±0.05 g`, the bridge skips the redundant physical `BOOKOO TX TARE` write (avoiding an extra beep and ADC settling delay) while still ACKing the Linea Mini cleanly and preserving duplicate mid-shot tare suppression.
+- **Shot history timestamps:** Every entry in the Web Portal shot history list (and the selected-shot **Valve Time / Recorded** stat tile) now displays both the **date and time** in your local timezone, with the full timestamp available on hover.
+
+## [1.5.27] - 2026-12-22
+
+### Added
+- **Stable & Beta OTA release channels:** Switch between **Stable** (default, latest full releases) and **Beta** (experimental `-beta.N` prereleases) directly in **System → Software Update (OTA)**, via `--update-channel` / `UPDATE_CHANNEL`, or at install time with `CHANNEL=beta`. Switching back from Beta to Stable supports 1-click rollback.
+- **Automated prerelease publishing:** Pushing tags with a hyphen (e.g. `v1.6.0-beta.1`) automatically publishes a GitHub Prerelease without affecting Stable users.
+
+### Removed
+- Removed all GitHub PAT / Actions-artifact OTA plumbing (`#ghToken`, `/api/ota/github/token`, `GITHUB_TOKEN`) in favor of 100% tokenless public GitHub Releases OTA.
+
+## [1.5.26] - 2026-12-22
+
+### Added
+- **One-line installer (`install-deb.sh`):** Downloads the latest signed release `.deb` and verifies its SHA-256 checksum automatically (`curl -fsSL https://raw.githubusercontent.com/BarYamin/bookoo-lm-pi/main/install-deb.sh | sudo bash`).
+- **Complete public README & Web Portal screenshots:** Full setup guide, feature overview, Home Assistant (HACS) integration docs, and 4-tab Web Portal screenshots (`Live`, `Scale`, `Brew & Bridge`, `System`).
+- **Automated GitHub Releases workflow:** Builds and publishes `bookoo-lm-pi_<version>_all.deb` and `SHA256SUMS.txt` on every tagged release.
+
+## [1.5.25] - 2026-12-21
+
+### Fixed
+- **Home Assistant SSE stability:** Switched the Pi `/api/events` stream to RFC-compliant HTTP/1.1 chunked transfer encoding and updated the HACS coordinator to use a direct `asyncio` TCP stream with cached IPv4 mDNS fallback, resolving 10-second SSE timeouts in Home Assistant Core.
+
+[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.28...HEAD
+[1.5.28]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.27...v1.5.28
+[1.5.27]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.26...v1.5.27
+[1.5.26]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.25...v1.5.26
+[1.5.25]: https://github.com/BarYamin/bookoo-lm-pi/releases/tag/v1.5.25

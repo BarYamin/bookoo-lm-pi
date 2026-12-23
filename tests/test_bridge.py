@@ -3451,5 +3451,51 @@ def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable(tmp_path) -> 
     assert hold_tare.send_bookoo_tare is True
 
 
+def test_extract_changelog_script_formats_stable_and_beta_notes(tmp_path) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "packaging" / "extract-changelog.py"
+    spec = importlib.util.spec_from_file_location("extract_changelog", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sample_md = tmp_path / "CHANGELOG.md"
+    sample_md.write_text(
+        "# Changelog\n\n"
+        "## [Unreleased]\n\n"
+        "### Added\n- New beta tweak\n\n"
+        "## [1.5.28] - 2026-12-23\n\n"
+        "### Changed\n- Skip redundant brew-start TARE\n\n"
+        "[1.5.28]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.27...v1.5.28\n",
+        encoding="utf-8",
+    )
+
+    stable_notes = mod.build_release_notes(
+        tag="v1.5.28",
+        changelog_path=sample_md,
+        channel="stable",
+        prev_tag="v1.5.27",
+    )
+    assert "### Changed" in stable_notes
+    assert "Skip redundant brew-start TARE" in stable_notes
+    assert "install-deb.sh | sudo bash" in stable_notes
+    assert "compare/v1.5.27...v1.5.28" in stable_notes
+    assert "[1.5.28]:" not in stable_notes
+
+    beta_notes = mod.build_release_notes(
+        tag="v1.5.29-beta.1",
+        changelog_path=sample_md,
+        channel="beta",
+        prev_tag="v1.5.28",
+    )
+    assert "Beta (Experimental) Release" in beta_notes
+    assert "New beta tweak" in beta_notes
+    assert "CHANNEL=beta bash" in beta_notes
+    assert "compare/v1.5.28...v1.5.29-beta.1" in beta_notes
+
+
+
 
 

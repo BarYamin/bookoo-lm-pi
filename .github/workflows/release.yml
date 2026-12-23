@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -41,6 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -73,6 +77,20 @@ jobs:
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
 
+      - name: Build structured release notes
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          CHANNEL="stable"
+          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+            CHANNEL="beta"
+          fi
+          python3 packaging/extract-changelog.py \
+            --tag "${TAG}" \
+            --changelog CHANGELOG.md \
+            --repo "${GITHUB_REPOSITORY}" \
+            --channel "${CHANNEL}" > release_notes.md
+          cat release_notes.md
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,14 +99,15 @@ jobs:
           IS_PRE="${{ steps.meta.outputs.prerelease }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/bookoo-lm-pi_*.deb dist/SHA256SUMS.txt --clobber
+            gh release edit "${TAG}" --notes-file release_notes.md
           elif [[ "${IS_PRE}" == "true" ]]; then
             gh release create "${TAG}" dist/bookoo-lm-pi_*.deb dist/SHA256SUMS.txt \
               --title "BOOKOO ↔ Linea Mini Bridge ${TAG} (Beta)" \
               --prerelease \
-              --generate-notes
+              --notes-file release_notes.md
           else
             gh release create "${TAG}" dist/bookoo-lm-pi_*.deb dist/SHA256SUMS.txt \
               --title "BOOKOO ↔ Linea Mini Bridge ${TAG}" \
               --latest \
-              --generate-notes
+              --notes-file release_notes.md
           fi
