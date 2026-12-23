@@ -3379,11 +3379,11 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
     assert parsed_back.update_available is True
 
 
-def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable() -> None:
+def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable(tmp_path) -> None:
     from bookoo_lm_pi.shot_tracker import ShotTracker
 
     now = [2000.0]
-    tracker = ShotTracker(clock=lambda: now[0])
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0])
     session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
     session.on_mini_subscribed()
     session.on_mini_write(acaia.encode_frame(acaia.MSG_IDENTIFY, b"-" * 15))
@@ -3391,7 +3391,7 @@ def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable() -> None:
 
     start_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x00")
     tare_frame = acaia.encode_frame(acaia.MSG_TARE, b"\x00")
-    stop_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x02\x00\x00")
+    stop_frame = acaia.encode_frame(acaia.MSG_EXTENDED, b"\x00\x00\x01")
 
     # 1. Scale already tared (0.00g, +0.04g, -0.05g) and stable -> skip physical BOOKOO TARE
     for zeroish in (0.0, 0.04, -0.05):
