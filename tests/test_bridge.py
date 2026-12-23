@@ -3380,6 +3380,8 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
 
 
 def test_skip_redundant_bookoo_tare_when_already_zeroed_and_stable() -> None:
+    from bookoo_lm_pi.shot_tracker import ShotTracker
+
     now = [2000.0]
     tracker = ShotTracker(clock=lambda: now[0])
     session = BridgeSession(clock=lambda: now[0], shot_tracker=tracker)
