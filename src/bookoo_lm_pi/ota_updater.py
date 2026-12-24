@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,12 +27,15 @@ DEFAULT_GITHUB_REPO = "BarYamin/bookoo-lm-pi"
 VALID_CHANNELS = ("stable", "beta")
 DEFAULT_CHANNEL = "stable"
 MAX_DEB_BYTES = 10 * 1024 * 1024
-OTA_DEB_PATH = Path("/tmp/bookoo-lm-pi-ota.deb")
+MAX_SUMS_BYTES = 65_536
+OTA_STAGING_SUBDIR = "ota"
+SHA256SUMS_NAME = "SHA256SUMS.txt"
 DEFAULT_POLL_INTERVAL_SEC = 900.0
 INITIAL_POLL_DELAY_SEC = 5.0
 
 _TAG_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+._a-zA-Z0-9]*)?)$")
 _DEB_VERSION_RE = re.compile(r"(?:^|/)bookoo-lm-pi_([^_/]+)_[^/]+\.deb$")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 
 
 class OtaError(RuntimeError):
@@ -98,6 +105,7 @@ class GithubReleaseInfo:
     created_at: str
     size_bytes: int
     download_url: str
+    sha256sums_url: Optional[str] = None
     version: Optional[str] = None
     prerelease: bool = False
     update_available: bool = False
@@ -126,6 +134,38 @@ def validate_deb_bytes(data: bytes) -> None:
         raise OtaError(f"Package too large ({len(data)} bytes; max {MAX_DEB_BYTES})")
     if not data.startswith(b"!<arch>\n"):
         raise OtaError("Invalid .deb archive (missing Debian ar header)")
+
+
+def validate_release_asset_url(url: str, repo: str) -> None:
+    """Ensures OTA download URLs strictly point to HTTPS GitHub Releases for the configured repo."""
+    parsed = urllib.parse.urlparse(url or "")
+    expected_prefix = f"/{repo.strip('/')}/releases/download/"
+    if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
+        raise OtaError(f"Refusing untrusted OTA download host: {url!r}")
+    if not parsed.path.startswith(expected_prefix):
+        raise OtaError(f"Refusing OTA asset outside {repo} releases: {url!r}")
+
+
+def verify_sha256sums(deb_bytes: bytes, deb_name: str, sums_text: str) -> str:
+    """Verifies deb_bytes against the matching filename entry in SHA256SUMS.txt (fail-closed)."""
+    expected_hash: Optional[str] = None
+    target = Path(deb_name).name
+    for line in (sums_text or "").splitlines():
+        m = _SHA256_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        digest, fname = m.group(1).lower(), Path(m.group(2).strip()).name
+        if fname == target:
+            expected_hash = digest
+            break
+    if not expected_hash:
+        raise OtaError(f"SHA256SUMS.txt does not contain a checksum entry for '{target}'")
+    actual_hash = hashlib.sha256(deb_bytes).hexdigest().lower()
+    if not hmac.compare_digest(actual_hash, expected_hash):
+        raise OtaError(
+            f"SHA-256 mismatch for '{target}' (expected {expected_hash[:12]}..., got {actual_hash[:12]}...)"
+        )
+    return actual_hash
 
 
 async def inspect_deb_package(deb_path: Path) -> tuple[str, str]:
@@ -161,9 +201,9 @@ async def inspect_deb_package(deb_path: Path) -> tuple[str, str]:
 async def trigger_detached_install(deb_path: Path) -> None:
     """Schedules apt-get install inside an independent systemd transient unit."""
     unit_name = f"bookoo-lm-ota-{int(time.time())}"
-    install_cmd = (
-        f"sleep 1 && DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "
-        f"'{deb_path}' && rm -f '{deb_path}'"
+    install_script = (
+        'sleep 1 && DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$1" '
+        '&& rm -f "$1"'
     )
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -173,7 +213,9 @@ async def trigger_detached_install(deb_path: Path) -> None:
             "--description=BOOKOO LM Pi OTA Update",
             "/bin/sh",
             "-c",
-            install_cmd,
+            install_script,
+            "--",
+            str(deb_path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -358,6 +400,12 @@ class OtaUpdater:
                 raise OtaError(
                     f"Already up to date (installed v{self._current_version}, latest {info.channel} is {ver_label})"
                 )
+            validate_release_asset_url(info.download_url, self._github_repo)
+            if not info.sha256sums_url:
+                raise OtaError(
+                    f"Release {info.tag_name} is missing {SHA256SUMS_NAME}; refusing unverified OTA install"
+                )
+            validate_release_asset_url(info.sha256sums_url, self._github_repo)
             log.info(
                 "Downloading GitHub %s release %s (version=%s, tag=%s)...",
                 info.channel,
@@ -367,24 +415,42 @@ class OtaUpdater:
             )
             deb_bytes = await asyncio.to_thread(self._download_bytes_sync, info.download_url)
             validate_deb_bytes(deb_bytes)
+            sums_bytes = await asyncio.to_thread(self._download_bytes_sync, info.sha256sums_url, MAX_SUMS_BYTES)
+            verified_sha = verify_sha256sums(deb_bytes, info.name, sums_bytes.decode("utf-8", errors="replace"))
+            log.info("Verified OTA SHA-256 for %s (%s...)", info.name, verified_sha[:12])
             result = await self._stage_and_install(deb_bytes)
             result["tag_name"] = info.tag_name
             result["channel"] = info.channel
             result["prerelease"] = info.prerelease
+            result["sha256"] = verified_sha
             return result
 
     async def _stage_and_install(self, deb_bytes: bytes) -> dict[str, Any]:
-        OTA_DEB_PATH.write_bytes(deb_bytes)
+        ota_dir = self._state_dir / OTA_STAGING_SUBDIR
+        ota_dir.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(OTA_DEB_PATH, 0o644)
+            os.chmod(ota_dir, 0o700)
         except OSError:
             pass
+        for stale in ota_dir.glob("*.deb"):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+        deb_path = ota_dir / f"bookoo-lm-pi-ota-{os.getpid()}-{secrets.token_hex(6)}.deb"
+        fd = os.open(deb_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            pkg, version = await inspect_deb_package(OTA_DEB_PATH)
+            with os.fdopen(fd, "wb") as f:
+                f.write(deb_bytes)
         except Exception:
-            OTA_DEB_PATH.unlink(missing_ok=True)
+            deb_path.unlink(missing_ok=True)
             raise
-        await trigger_detached_install(OTA_DEB_PATH)
+        try:
+            pkg, version = await inspect_deb_package(deb_path)
+        except Exception:
+            deb_path.unlink(missing_ok=True)
+            raise
+        await trigger_detached_install(deb_path)
         return {
             "ok": True,
             "package": pkg,
@@ -411,13 +477,18 @@ class OtaUpdater:
         assets = list(body.get("assets") or [])
         deb_asset: Optional[dict[str, Any]] = None
         deb_version: Optional[str] = None
+        sums_url: Optional[str] = None
         for asset in assets:
             name = str(asset.get("name") or "")
+            dl = str(asset.get("browser_download_url") or "")
+            if not dl:
+                continue
+            if name == SHA256SUMS_NAME and sums_url is None:
+                sums_url = dl
             m = _DEB_VERSION_RE.search(name)
-            if m and asset.get("browser_download_url"):
+            if m and deb_asset is None:
                 deb_asset = asset
                 deb_version = m.group(1)
-                break
         if deb_asset is None:
             return None
 
@@ -442,6 +513,7 @@ class OtaUpdater:
             created_at=str(deb_asset.get("updated_at") or body.get("published_at") or ""),
             size_bytes=int(deb_asset.get("size") or 0),
             download_url=str(deb_asset["browser_download_url"]),
+            sha256sums_url=sums_url,
             version=deb_version,
             prerelease=prerelease,
             update_available=can_install,
@@ -509,15 +581,15 @@ class OtaUpdater:
         return chosen
 
     @classmethod
-    def _download_bytes_sync(cls, url: str) -> bytes:
+    def _download_bytes_sync(cls, url: str, max_bytes: int = MAX_DEB_BYTES) -> bytes:
         req = urllib.request.Request(url, headers=cls._github_headers())
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read(MAX_DEB_BYTES + 1)
+                data = resp.read(max_bytes + 1)
         except urllib.error.HTTPError as exc:
             raise OtaError(f"Release download failed ({exc.code}): {exc.reason}") from exc
         except Exception as exc:
             raise OtaError(f"Release download error: {exc}") from exc
-        if len(data) > MAX_DEB_BYTES:
+        if len(data) > max_bytes:
             raise OtaError("Downloaded release exceeds size limit")
         return data

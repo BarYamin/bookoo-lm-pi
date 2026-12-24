@@ -3308,6 +3308,12 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
     assert st0["channel"] == "beta"
     assert st0["poll_interval_s"] == 900
 
+    import hashlib
+
+    fake_deb = b"!<arch>\nfake-deb-payload"
+    fake_sha = hashlib.sha256(fake_deb).hexdigest()
+    fake_sums = f"{fake_sha}  bookoo-lm-pi_1.6.0-beta.1_all.deb\n".encode("utf-8")
+
     def fake_release_fetch(repo: str, channel: str = "stable", current_version: str = "1.5.26") -> GithubReleaseInfo:
         if channel == "beta":
             return GithubReleaseInfo(
@@ -3316,7 +3322,8 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
                 tag_name="v1.6.0-beta.1",
                 created_at="2026-12-22T12:00:00Z",
                 size_bytes=85000,
-                download_url="https://example.invalid/bookoo-lm-pi_1.6.0-beta.1_all.deb",
+                download_url="https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.6.0-beta.1/bookoo-lm-pi_1.6.0-beta.1_all.deb",
+                sha256sums_url="https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.6.0-beta.1/SHA256SUMS.txt",
                 version="1.6.0-beta.1",
                 prerelease=True,
                 update_available=True,
@@ -3329,7 +3336,8 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
             tag_name="v1.5.27",
             created_at="2026-12-22T11:00:00Z",
             size_bytes=85000,
-            download_url="https://example.invalid/bookoo-lm-pi_1.5.27_all.deb",
+            download_url="https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.5.27/bookoo-lm-pi_1.5.27_all.deb",
+            sha256sums_url="https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.5.27/SHA256SUMS.txt",
             version="1.5.27",
             prerelease=False,
             update_available=True,
@@ -3343,8 +3351,11 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
         staged.append(deb_bytes)
         return {"ok": True, "package": "bookoo-lm-pi", "version": "1.6.0-beta.1", "status": "installing"}
 
+    def fake_download(url: str, max_bytes: int = 10 * 1024 * 1024) -> bytes:
+        return fake_sums if url.endswith("SHA256SUMS.txt") else fake_deb
+
     updater._fetch_latest_release_meta_sync = fake_release_fetch  # type: ignore[method-assign]
-    updater._download_bytes_sync = lambda url: b"!<arch>\nfake-deb-payload"  # type: ignore[method-assign]
+    updater._download_bytes_sync = fake_download  # type: ignore[method-assign]
     updater._stage_and_install = fake_stage  # type: ignore[method-assign]
 
     info = await updater.check_github_latest(source="manual")
@@ -3357,7 +3368,8 @@ async def test_ota_stable_and_beta_channel_install_and_rollback(tmp_path) -> Non
     assert res["ok"] is True
     assert res["channel"] == "beta"
     assert res["tag_name"] == "v1.6.0-beta.1"
-    assert staged == [b"!<arch>\nfake-deb-payload"]
+    assert res["sha256"] == fake_sha
+    assert staged == [fake_deb]
 
     # Beta user switching back to stable can roll back cleanly to stable release
     stable_entry = {
@@ -3557,6 +3569,137 @@ def test_shot_tracker_separates_initial_surge_from_steady_peak_flow(tmp_path) ->
     legacy = ShotRecord.from_dict(legacy_raw)
     assert legacy is not None
     assert legacy.initial_surge_gps is None
+
+
+@pytest.mark.asyncio
+async def test_ota_hardening_url_checksum_and_private_staging(tmp_path) -> None:
+    import hashlib
+    from bookoo_lm_pi.ota_updater import (
+        GithubReleaseInfo,
+        OtaError,
+        OtaUpdater,
+        validate_release_asset_url,
+        verify_sha256sums,
+    )
+
+    # 1. URL host & repo prefix enforcement
+    validate_release_asset_url(
+        "https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.5.29/bookoo-lm-pi_1.5.29_all.deb",
+        "BarYamin/bookoo-lm-pi",
+    )
+    with pytest.raises(OtaError, match="untrusted OTA download host"):
+        validate_release_asset_url("https://evil.example/bookoo-lm-pi_1.5.29_all.deb", "BarYamin/bookoo-lm-pi")
+    with pytest.raises(OtaError, match="outside BarYamin/bookoo-lm-pi releases"):
+        validate_release_asset_url(
+            "https://github.com/attacker/fork/releases/download/v1.5.29/bookoo-lm-pi_1.5.29_all.deb",
+            "BarYamin/bookoo-lm-pi",
+        )
+
+    # 2. Fail-closed SHA256SUMS.txt verification
+    payload = b"!<arch>\nvalid-deb-bytes"
+    good_sha = hashlib.sha256(payload).hexdigest()
+    assert verify_sha256sums(payload, "bookoo-lm-pi_1.5.29_all.deb", f"{good_sha}  bookoo-lm-pi_1.5.29_all.deb\n") == good_sha
+    with pytest.raises(OtaError, match="SHA-256 mismatch"):
+        verify_sha256sums(b"!<arch>\ntampered", "bookoo-lm-pi_1.5.29_all.deb", f"{good_sha}  bookoo-lm-pi_1.5.29_all.deb\n")
+    with pytest.raises(OtaError, match="does not contain a checksum entry"):
+        verify_sha256sums(payload, "bookoo-lm-pi_1.5.29_all.deb", f"{good_sha}  other.deb\n")
+
+    # 3. Missing SHA256SUMS.txt in release fails closed
+    updater = OtaUpdater(state_dir=tmp_path, current_version="1.5.28")
+    updater._fetch_latest_release_meta_sync = lambda repo, ch, cur: GithubReleaseInfo(  # type: ignore[method-assign]
+        release_id=1,
+        name="bookoo-lm-pi_1.5.29_all.deb",
+        tag_name="v1.5.29",
+        created_at="2026-12-24T00:00:00Z",
+        size_bytes=len(payload),
+        download_url="https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.5.29/bookoo-lm-pi_1.5.29_all.deb",
+        sha256sums_url=None,
+        version="1.5.29",
+        update_available=True,
+        current_version=cur,
+        channel=ch,
+    )
+    with pytest.raises(OtaError, match="missing SHA256SUMS.txt"):
+        await updater.install_from_github()
+
+
+@pytest.mark.asyncio
+async def test_web_portal_csrf_protection_and_security_headers() -> None:
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {}, "mini": {}, "logs": []},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+
+    # Cross-site browser POSTs are blocked (403 Forbidden)
+    st, _, _ = await srv._dispatch(
+        "POST", "/api/bookoo/forget", b"",
+        headers={"host": "bookoo-bridge.local", "sec-fetch-site": "cross-site", "origin": "https://evil.example"},
+    )
+    assert st == "403 Forbidden"
+
+    st, _, _ = await srv._dispatch(
+        "POST", "/api/bookoo/forget", b"",
+        headers={"host": "bookoo-bridge.local", "origin": "https://evil.example"},
+    )
+    assert st == "403 Forbidden"
+
+    st, _, _ = await srv._dispatch(
+        "POST", "/api/bookoo/forget", b"",
+        headers={"host": "bookoo-bridge.local", "origin": "null"},
+    )
+    assert st == "403 Forbidden"
+
+    # Same-origin browser POSTs and non-browser API clients (HA / curl) succeed
+    st, _, _ = await srv._dispatch(
+        "POST", "/api/bookoo/tare", b"",
+        headers={"host": "bookoo-bridge.local", "sec-fetch-site": "same-origin", "origin": "http://bookoo-bridge.local"},
+    )
+    assert st == "200 OK"
+
+    st, _, _ = await srv._dispatch(
+        "POST", "/api/bookoo/tare", b"",
+        headers={"host": "192.168.0.122"},
+    )
+    assert st == "200 OK"
+
+    # Live HTTP response includes security headers + CSP on HTML
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+    live_srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=free_port)
+    port = await live_srv.start()
+    assert port == free_port
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        await writer.drain()
+        raw = await asyncio.wait_for(reader.read(4096), timeout=3.0)
+        head = raw.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1")
+        assert "X-Content-Type-Options: nosniff" in head
+        assert "X-Frame-Options: SAMEORIGIN" in head
+        assert "Referrer-Policy: no-referrer" in head
+        assert "Content-Security-Policy:" in head
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await live_srv.stop()
+
 
 
 

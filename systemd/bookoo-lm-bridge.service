@@ -6,6 +6,12 @@ Requires=bluetooth.target
 [Service]
 Type=simple
 EnvironmentFile=-/etc/default/bookoo-lm-pi
+StateDirectory=bookoo-lm-pi
+StateDirectoryMode=0700
+PrivateTmp=yes
+ProtectHome=yes
+LockPersonality=yes
+RestrictRealtime=yes
 ExecStartPre=-/sbin/iw dev wlan0 set power_save off
 ExecStart=/opt/bookoo-lm-pi/.venv/bin/bookoo-lm-bridge
 Restart=always

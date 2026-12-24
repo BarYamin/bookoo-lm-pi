@@ -12,6 +12,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Steady-state `peak_flow_gps`:** Excludes the first `2.0 s` initial gush window after 1st drop (matching channeling detection) so `peak_flow_gps` reflects true mid/late extraction peak flow instead of being masked by the initial burst. The plotted curve remains unchanged so both phases stay visible.
 
+### Security
+- **Fail-closed SHA-256 OTA & installer verification:** Both in-app GitHub Releases OTA (`ota_updater.py`) and `install-deb.sh` now strictly validate HTTPS `github.com/<repo>/releases/download/` URLs and verify the release's `SHA256SUMS.txt` digest before installing.
+- **Private OTA staging directory:** Moved OTA `.deb` staging out of world-writable `/tmp` into a `0700` root-owned `/var/lib/bookoo-lm-pi/ota/` directory with `0600` unique files and safe positional shell argument passing.
+- **Web Portal CSRF & browser hardening:** Rejects cross-site/cross-origin `POST` requests (`Sec-Fetch-Site` / `Origin` checks while keeping same-origin UI and Home Assistant/API calls working), adds `CSP`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`, and replaces `innerHTML` in shot history rendering with safe DOM nodes.
+- **Systemd & supply-chain hardening:** Added `StateDirectoryMode=0700`, `PrivateTmp=yes`, `ProtectHome=yes`, `LockPersonality=yes`, and `RestrictRealtime=yes` to `bookoo-lm-bridge.service`; pinned GitHub Actions to commit SHAs with least-privilege permissions; added `SECURITY.md` and `.github/dependabot.yml`.
+
 ## [1.5.28] - 2026-12-23
 
 ### Changed

@@ -17,8 +17,18 @@ from .shot_tracker import render_shot_svg, render_shots_csv
 
 log = logging.getLogger(__name__)
 
+MAX_HEADER_BYTES = 16_384
 MAX_REQUEST_BYTES = 65_536
 HTTP_READ_TIMEOUT_SEC = 5.0
+HTML_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'self'"
+)
 
 
 class LogRingBuffer(logging.Handler):
@@ -1434,7 +1444,8 @@ function renderSelectedShot() {
   renderShotCurve(shot);
 
   const hist = document.getElementById('shotHist');
-  hist.innerHTML = '';
+  hist.textContent = '';
+  const validTags = new Set(['balanced', 'fast', 'slow', 'choked', 'channeling']);
   cachedShots.forEach(s => {
     const row = document.createElement('div');
     row.className = 'shot-row' + (s.id === selectedShotId ? ' active' : '');
@@ -1443,7 +1454,26 @@ function renderSelectedShot() {
     if (dtFull && !isNaN(dtFull.getTime())) row.title = dtFull.toLocaleString();
     const fdTxt = (s.first_drop_s !== null && s.first_drop_s !== undefined) ? `${Number(s.first_drop_s).toFixed(1)}s` : '--';
     const modeTag = s.brew_mode === 'bbt' ? ' · BBT' : '';
-    row.innerHTML = `<span class="shot-row-meta"><span><code>${Number(s.final_weight_g).toFixed(1)}g</code> in <code>${Number(s.extraction_time_s).toFixed(1)}s</code> (1st ${fdTxt})${modeTag}</span><span class="shot-row-when">${t}</span></span><span class="badge ${s.dial_in_tag || 'balanced'}">${s.dial_in_label || 'Balanced'}</span>`;
+
+    const meta = document.createElement('span');
+    meta.className = 'shot-row-meta';
+    const line1 = document.createElement('span');
+    const wCode = document.createElement('code');
+    wCode.textContent = `${Number(s.final_weight_g).toFixed(1)}g`;
+    const tCode = document.createElement('code');
+    tCode.textContent = `${Number(s.extraction_time_s).toFixed(1)}s`;
+    line1.append(wCode, ' in ', tCode, ` (1st ${fdTxt})${modeTag}`);
+    const whenSpan = document.createElement('span');
+    whenSpan.className = 'shot-row-when';
+    whenSpan.textContent = t;
+    meta.append(line1, whenSpan);
+
+    const b = document.createElement('span');
+    const safeTag = validTags.has(s.dial_in_tag) ? s.dial_in_tag : 'balanced';
+    b.className = `badge ${safeTag}`;
+    b.textContent = s.dial_in_label || 'Balanced';
+
+    row.append(meta, b);
     row.onclick = () => { selectedShotId = s.id; renderSelectedShot(); };
     hist.appendChild(row);
   });
@@ -2009,13 +2039,13 @@ class WebPortalServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            method, path, body = await self._read_request(reader)
+            method, path, body, headers = await self._read_request(reader)
             if not method:
                 return
             if method == "GET" and path.split("?", 1)[0] == "/api/events":
                 await self._stream_events(writer)
                 return
-            status, content_type, payload = await self._dispatch(method, path, body)
+            status, content_type, payload = await self._dispatch(method, path, body, headers=headers)
             await self._write_response(writer, status, content_type, payload)
         except (asyncio.TimeoutError, ConnectionError):
             pass
@@ -2047,24 +2077,27 @@ class WebPortalServer:
             except Exception:
                 pass
 
-    async def _read_request(self, reader: asyncio.StreamReader) -> tuple[str, str, bytes]:
+    async def _read_request(self, reader: asyncio.StreamReader) -> tuple[str, str, bytes, dict[str, str]]:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=HTTP_READ_TIMEOUT_SEC)
-        if len(head) > MAX_REQUEST_BYTES:
+        if len(head) > MAX_HEADER_BYTES:
             raise ValueError("Headers too large")
         lines = head.decode("iso-8859-1").split("\r\n")
         parts = lines[0].split(" ")
         if len(parts) < 2:
-            return "", "", b""
+            return "", "", b"", {}
         method = parts[0].upper()
         path = parts[1]
 
+        headers: dict[str, str] = {}
         content_len = 0
         for line in lines[1:]:
             if ":" in line:
                 k, v = line.split(":", 1)
-                if k.strip().lower() == "content-length":
-                    content_len = int(v.strip())
-                    break
+                kl = k.strip().lower()
+                vs = v.strip()
+                headers[kl] = vs
+                if kl == "content-length":
+                    content_len = int(vs)
 
         if content_len < 0 or content_len > MAX_REQUEST_BYTES:
             raise ValueError(f"Request body too large ({content_len} bytes; max {MAX_REQUEST_BYTES})")
@@ -2074,9 +2107,54 @@ class WebPortalServer:
             if content_len > 0
             else b""
         )
-        return method, path, body
+        return method, path, body, headers
 
-    async def _dispatch(self, method: str, raw_path: str, body: bytes) -> tuple[str, str, bytes]:
+    @staticmethod
+    def _normalize_host_port(netloc: str, default_port: int = 80) -> tuple[str, int]:
+        parsed = urllib.parse.urlsplit(f"//{netloc.strip()}")
+        host = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port or default_port
+        except ValueError:
+            return ("", -1)
+        return (host, port)
+
+    @classmethod
+    def _check_csrf(cls, method: str, headers: Optional[dict[str, str]]) -> Optional[str]:
+        """Blocks cross-site browser POST/mutating requests (CSRF) while permitting same-origin & API clients."""
+        if method in ("GET", "HEAD", "OPTIONS") or not headers:
+            return None
+        fetch_site = headers.get("sec-fetch-site", "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
+            return "Cross-site request blocked"
+        origin = headers.get("origin", "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return "Null origin request blocked"
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                return "Invalid origin header"
+            host_hdr = headers.get("host", "").strip()
+            if not host_hdr:
+                return "Missing Host header"
+            origin_default = 443 if parsed.scheme == "https" else 80
+            origin_hp = cls._normalize_host_port(parsed.netloc, origin_default)
+            host_hp = cls._normalize_host_port(host_hdr, 80)
+            if origin_hp != host_hp:
+                return "Cross-origin request blocked"
+        return None
+
+    async def _dispatch(
+        self,
+        method: str,
+        raw_path: str,
+        body: bytes,
+        headers: Optional[dict[str, str]] = None,
+    ) -> tuple[str, str, bytes]:
+        csrf_err = self._check_csrf(method, headers)
+        if csrf_err is not None:
+            log.warning("Blocked %s %s (%s)", method, raw_path, csrf_err)
+            return self._json_err("403 Forbidden", csrf_err)
         path, _, query = raw_path.partition("?")
         if method == "GET" and path in ("/", "/index.html"):
             return "200 OK", "text/html; charset=utf-8", PORTAL_HTML.encode("utf-8")
@@ -2573,11 +2651,18 @@ class WebPortalServer:
         content_type: str,
         payload: bytes,
     ) -> None:
+        extra = ""
+        if content_type.lower().startswith("text/html"):
+            extra = f"Content-Security-Policy: {HTML_CSP}\r\n"
         header = (
             f"HTTP/1.1 {status}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(payload)}\r\n"
             f"Cache-Control: no-store\r\n"
+            f"X-Content-Type-Options: nosniff\r\n"
+            f"X-Frame-Options: SAMEORIGIN\r\n"
+            f"Referrer-Policy: no-referrer\r\n"
+            f"{extra}"
             f"Connection: close\r\n"
             f"\r\n"
         ).encode("ascii")
