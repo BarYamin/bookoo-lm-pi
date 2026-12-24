@@ -47,11 +47,11 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 - **`Live` tab:** Large real-time weight, flow rate (`g/s`), shot timer, battery %, quick **Tare / Tare + Start / Power Off** buttons, connection status badges, and the **Last Shot & Dial-In** interactive card.
 - **`Scale` tab:** **Scan BOOKOO** & pair/forget, **Release BOOKOO (5 min)** (temporarily pauses bridge reconnect so you can use the official BOOKOO phone app for firmware updates), and full `0xFF12` scale controls.
 - **`Brew & Bridge` tab:** Brew automations, Experimental Brew-by-Time, bridge advertised name (`LMZ-BOOKOO`), static MAC readout, **Pairing / Test Mode (3m)**, and Keepalive/Smart Standby toggle.
-- **`System` tab:** 1-click GitHub OTA updates, scrubbed JSON **Diagnostics Export**, verbose BLE packet logging toggle, and live scrolling log viewer.
+- **`System` tab:** 1-click SHA-256 verified GitHub OTA updates (**Stable** / **Beta**), optional **Portal Access Lock** (salted PBKDF2-SHA256 password protection for shared Wi-Fi), scrubbed JSON **Diagnostics Export**, verbose BLE packet logging toggle, and live scrolling log viewer.
 
 ### Shot Tracker & Dial-In Coach
 - Automatically records every real espresso pull (`>= 5 g`), ignoring empty group flushes.
-- Measures **final yield**, **valve-cut weight + drip tail**, **1st-drop time**, **extraction time**, **average & peak flow**, and **target dose error** (when the Linea Mini reports an active Dose target).
+- Measures **final yield**, **valve-cut weight + drip tail**, **1st-drop time**, **extraction time**, **average & steady peak flow**, **initial first-drop surge**, and **target dose error** (when the Linea Mini reports an active Dose target).
 - Interactive zoomable/hoverable **Weight + Flow SVG curve**, automatic **channeling detection**, and dial-in classification (**Balanced**, **Fast**, **Slow**, **Choked**, **Channeling**).
 - Stores recent shot history on disk and exports all shots to **CSV** (or renders the latest curve at `/api/shots/latest.svg`).
 

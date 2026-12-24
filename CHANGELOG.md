@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.29] - 2026-12-24
+
 ### Added
 - **Opt-in Portal Access Lock (Web Portal & Home Assistant):** Set, update, or remove a portal password directly from **System → Portal Access Lock** (no current password needed on first setup; changing or removing requires the current password). Stores only a random-salted `PBKDF2-HMAC-SHA256` digest in root-only `0600` `/var/lib/bookoo-lm-pi/auth.json` (never plaintext), serves a clean dark-mode Unlock page when locked, mints `HttpOnly; SameSite=Strict` session cookies with per-IP brute-force backoff, and accepts `Authorization: Bearer` for Home Assistant (with an optional Portal Password field in the HACS setup flow).
 - **Initial first-drop surge metric (`initial_surge_gps`):** Separately captures peak flow during the first `2.0 s` after 1st drop (e.g. Pre-Brew / initial 9-bar gush) in `ShotRecord`, CSV exports, Web Portal (`AVG / PEAK FLOW`), and Home Assistant sensor attributes & `bookoo-shot-card`.
@@ -46,7 +48,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Home Assistant SSE stability:** Switched the Pi `/api/events` stream to RFC-compliant HTTP/1.1 chunked transfer encoding and updated the HACS coordinator to use a direct `asyncio` TCP stream with cached IPv4 mDNS fallback, resolving 10-second SSE timeouts in Home Assistant Core.
 
-[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.28...HEAD
+[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.29...HEAD
+[1.5.29]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.28...v1.5.29
 [1.5.28]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.27...v1.5.28
 [1.5.27]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.26...v1.5.27
 [1.5.26]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.25...v1.5.26
