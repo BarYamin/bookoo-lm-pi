@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -72,9 +72,15 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         try:
             async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
+                if resp.status == 401:
+                    raise ConfigEntryAuthFailed(
+                        "BOOKOO LM Bridge requires a Portal Password; reconfigure the integration."
+                    )
                 if resp.status != 200:
                     raise UpdateFailed(f"HTTP {resp.status} from {url}")
                 data = await resp.json()
+        except ConfigEntryAuthFailed:
+            raise
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             raise UpdateFailed(f"Cannot reach BOOKOO LM Bridge at {url}: {exc}") from exc
 
@@ -258,6 +264,14 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         hdr = await reader.readline()
                         if not hdr or hdr in (b"\r\n", b"\n"):
                             break
+
+                if status_code == 401:
+                    _LOGGER.warning(
+                        "BOOKOO LM Bridge SSE returned HTTP 401 — triggering reauth flow"
+                    )
+                    writer.close()
+                    self._entry.async_start_reauth(self.hass)
+                    return
 
                 if status_code == 404:
                     _LOGGER.info(

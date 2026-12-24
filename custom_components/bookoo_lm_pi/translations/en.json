@@ -8,6 +8,21 @@
           "host": "Bridge URL or Hostname",
           "access_token": "Portal Password (optional)"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure BOOKOO LM Bridge",
+        "description": "Update the bridge URL or Portal Password without losing any entities or history. Leave Portal Password blank if the bridge is unlocked.",
+        "data": {
+          "host": "Bridge URL or Hostname",
+          "access_token": "Portal Password (optional)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Authenticate BOOKOO LM Bridge",
+        "description": "The bridge at {host} has Portal Access Lock enabled. Enter your Portal Password to reconnect.",
+        "data": {
+          "access_token": "Portal Password"
+        }
       }
     },
     "error": {
@@ -17,7 +32,9 @@
       "unknown": "Unexpected error while validating the bridge."
     },
     "abort": {
-      "already_configured": "This BOOKOO LM Bridge is already configured."
+      "already_configured": "This BOOKOO LM Bridge is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "Configuration updated successfully."
     }
   }
 }

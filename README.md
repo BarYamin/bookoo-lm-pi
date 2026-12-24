@@ -203,7 +203,7 @@ This repository includes a native local-push Home Assistant integration (`custom
 4. Go to **Settings → Devices & Services → Add Integration** → search **BOOKOO LM Bridge**.
 5. Enter your bridge URL (e.g. `http://bookoo-bridge.local` or `http://<PI_IP_ADDRESS>`).
    - **Portal Password (optional):** Leave blank unless you enabled **Portal Access Lock** on the Pi (in which case enter the same password — Home Assistant sends it via `Authorization: Bearer` on REST & SSE calls).
-   - *(If you enable or change the portal password after already setting up Home Assistant, remove and re-add the integration in HA with the new password so SSE & controls stay authenticated.)*
+   - *(If you enable or change the portal password after already setting up Home Assistant, HA automatically prompts you to re-authenticate — or click **⋮ → Reconfigure** on the **BOOKOO LM Bridge** integration to update the password in place without losing any entities, history, or dashboard cards.)*
 
 ### Exposed Entities
 - **Sensors:** `Weight`, `Flow rate`, `Shot timer`, `Scale battery`, `Scale mode`, `Scale firmware`, `Bridge version`, `Advertise name`, `Last shot yield`, `Last shot time`, `Last shot diagnosis`, `Brew-by-Time readiness (Experimental)`.

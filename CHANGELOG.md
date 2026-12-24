@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Home Assistant in-place Reconfigure & automatic Reauth:** Added `reconfigure` (`⋮ → Reconfigure`) and automatic `reauth` (triggered on HTTP `401`) flows to `custom_components/bookoo_lm_pi` so users can update the bridge URL or Portal Password in place without deleting/re-adding the integration or losing entity history.
+
 ## [1.5.29] - 2026-12-24
 
 ### Added
