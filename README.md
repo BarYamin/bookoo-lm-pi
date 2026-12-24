@@ -38,7 +38,7 @@ Served directly from the Raspberry Pi at **`http://bookoo-bridge.local`** (zero 
 ### La Marzocco Brew-by-Weight (BBW) Relay
 - **Permanent Static Public BLE MAC:** Unlike non-rooted phones that rotate their BLE MAC every ~15 minutes, Linux BlueZ advertises the Pi's hardware public MAC permanently (`Privacy = off`). Pair **`LMZ-BOOKOO`** once in the La Marzocco app and your Linea Mini **auto-reconnects every morning out of standby**.
 - **Low-Latency 20 Hz Streaming:** Uses BlueZ `AcquireNotify` direct `SOCK_SEQPACKET` sockets (zero D-Bus per-packet overhead) to relay live weight at the Linea Mini's requested **20 Hz (50 ms)** cadence.
-- **Full Command Relay & Hardening:** Forwards Linea Mini **Tare** and **Timer Start / Stop / Reset** to the BOOKOO, suppresses duplicate mid-shot `TARE`/`START` retries (preventing zero-resets mid-extraction), automatically resets the timer after short empty flushes, and stops fake ACKs if the physical scale drops offline.
+- **Full Command Relay & Hardening:** Forwards Linea Mini **Tare** and **Timer Start / Stop / Reset** to the BOOKOO, skips redundant brew-start `TARE` writes when the scale is already stable at `±0.05 g` (zero extra beep or ADC settle delay after cup-settle auto-tare), suppresses duplicate mid-shot `TARE`/`START` retries, automatically resets the timer after short empty flushes, and stops fake ACKs if the physical scale drops offline.
 - **Smart Standby or 0.00 g Keepalive:** Choose whether the Pi keeps the Linea Mini connected with `0.00 g` keepalive while the scale is off (instant wake) or enters Smart Standby (only advertises while the BOOKOO is on).
 - **Resilient BOOKOO Reconnect:** Includes direct-connect BLE fallback when discovery scans miss the scale, plus an HCI BLE disconnect reason monitor (logs exact codes such as `0x08` Supervision Timeout or `0x13` Remote User Terminated).
 
@@ -53,7 +53,7 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 - Automatically records every real espresso pull (`>= 5 g`), ignoring empty group flushes.
 - Measures **final yield**, **valve-cut weight + drip tail**, **1st-drop time**, **extraction time**, **average & steady peak flow**, **initial first-drop surge**, and **target dose error** (when the Linea Mini reports an active Dose target).
 - Interactive zoomable/hoverable **Weight + Flow SVG curve**, automatic **channeling detection**, and dial-in classification (**Balanced**, **Fast**, **Slow**, **Choked**, **Channeling**).
-- Stores recent shot history on disk and exports all shots to **CSV** (or renders the latest curve at `/api/shots/latest.svg`).
+- Stores recent shot history on disk with local **date & time timestamps** on every entry and exports all shots to **CSV** (including `initial_surge_gps`, or renders the latest curve at `/api/shots/latest.svg`).
 
 ### Deep BOOKOO Scale Control (`0xFF12`)
 - **BBW Auto-Guard:** Automatically switches your BOOKOO into BBW-compatible **Timing** mode on connect (and ensures Timing mode is enabled in the scale's mode list) so BBW never silently fails because the scale was left in Auto/Weight mode.
@@ -202,6 +202,8 @@ This repository includes a native local-push Home Assistant integration (`custom
 3. Install **BOOKOO LM Bridge** and **restart Home Assistant**.
 4. Go to **Settings → Devices & Services → Add Integration** → search **BOOKOO LM Bridge**.
 5. Enter your bridge URL (e.g. `http://bookoo-bridge.local` or `http://<PI_IP_ADDRESS>`).
+   - **Portal Password (optional):** Leave blank unless you enabled **Portal Access Lock** on the Pi (in which case enter the same password — Home Assistant sends it via `Authorization: Bearer` on REST & SSE calls).
+   - *(If you enable or change the portal password after already setting up Home Assistant, remove and re-add the integration in HA with the new password so SSE & controls stay authenticated.)*
 
 ### Exposed Entities
 - **Sensors:** `Weight`, `Flow rate`, `Shot timer`, `Scale battery`, `Scale mode`, `Scale firmware`, `Bridge version`, `Advertise name`, `Last shot yield`, `Last shot time`, `Last shot diagnosis`, `Brew-by-Time readiness (Experimental)`.
@@ -274,7 +276,7 @@ Edit and restart with `sudo systemctl restart bookoo-lm-bridge`:
 | `LOG_LEVEL` | `INFO` | Set `DEBUG` for detailed diagnostics |
 
 ### 1-Click OTA Updates & Release Channels (Web Portal → `System` Tab)
-- **Stable Channel (default):** Automatically checks public GitHub Releases every 15 minutes (or click **Check Latest**). When a newer stable `.deb` release is available, click **Pull & Install** — the bridge validates the `.deb` via `dpkg-deb` and upgrades safely in a detached `systemd-run` unit.
+- **Stable Channel (default):** Automatically checks public GitHub Releases every 15 minutes (or click **Check Latest**). When a newer stable `.deb` release is available, click **Pull & Install** — the bridge verifies the release's `SHA256SUMS.txt` checksum (fail-closed), stages the `.deb` inside root-only `0700` `/var/lib/bookoo-lm-pi/ota/`, validates it via `dpkg-deb`, and upgrades safely in a detached `systemd-run` unit.
 - **Beta (Experimental) Channel:** Switch **Release channel** to **Beta** in the **System** tab to opt into `-beta.N` prereleases without affecting stable users. Switching back to **Stable** lets you return to the latest stable release in one click.
 
 ### Useful Commands
@@ -293,12 +295,38 @@ sudo apt-get remove -y bookoo-lm-pi
 
 ---
 
+## Security & Optional Password Protection
+
+`bookoo-lm-pi` is built for trusted private home LANs — **never port-forward or expose port `80` directly to the public internet** (see [SECURITY.md](SECURITY.md)).
+
+### Portal Access Lock (Optional — For Shared / Office Wi-Fi)
+By default, the Web Portal requires no login for zero-friction home use. If other people share your Wi-Fi network, you can lock it directly from the browser:
+
+1. Open **`http://bookoo-bridge.local`** → **System** tab → **Portal Access Lock**.
+2. **Enable Lock:** Enter a new password (min 4 characters) and confirm — your current browser stays signed in automatically while other devices see a dark-mode **Unlock Portal** screen and `/api/*` + `/api/events` SSE return `401 Unauthorized`.
+3. **Update or Remove Lock:** Enter your **Current password** to change the password (revokes all other sessions) or remove the lock completely.
+4. **Home Assistant & API clients:** Enter the same password in the optional **Portal Password** field when adding the HACS integration (or pass `Authorization: Bearer <password>` in custom scripts).
+5. **Forgot your password?** Reset it cleanly over SSH:
+   ```bash
+   sudo rm -f /var/lib/bookoo-lm-pi/auth.json && sudo systemctl restart bookoo-lm-bridge
+   ```
+
+### Built-In Hardening
+- **Zero plaintext password storage:** Only a random 16-byte salt + `PBKDF2-HMAC-SHA256` (`100,000` iterations) digest is written to root-only `0600` `/var/lib/bookoo-lm-pi/auth.json` — never in `state.json`, logs, or diagnostics exports.
+- **Session & brute-force protection:** Browser logins use `HttpOnly; SameSite=Strict` cookies with per-IP backoff (5 failed attempts → 60 s cooldown).
+- **CSRF & browser headers:** All mutating `POST` requests enforce `Sec-Fetch-Site` / `Origin` validation (blocking malicious public websites from triggering bridge actions over LAN), with `CSP`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+- **Fail-closed SHA-256 OTA & installer:** Both `install-deb.sh` and in-app OTA strictly verify `https://github.com/BarYamin/bookoo-lm-pi/releases/download/` URLs and `SHA256SUMS.txt` digests before installing.
+
+---
+
 ## Troubleshooting
 
 - **La Marzocco app does not see `LMZ-BOOKOO`:**
   - Verify `sudo systemctl status bluetooth bookoo-lm-bridge` and `bluetoothctl show` (`Powered: yes`).
   - Advertising pauses while the Linea Mini is already connected — put the machine in standby or disconnect it to pair again.
   - If using Smart Standby, click **Pairing / Test Mode (3m)** in the **Brew & Bridge** tab.
+- **La Marzocco app says "Location update required" / "Command failed" right after pairing:**
+  - Temporarily place the Pi right next to the Linea Mini drip tray for the 10-second RSSI calibration, ensure **Keepalive** or **Pairing / Test Mode (3m)** is ON, and tap the orange scale card in the LM app. Once calibrated (green), move the Pi back to its normal spot.
 - **BOOKOO connects slowly or drops mid-shot:**
   - Place the Pi within ~2–3 m of the drip tray and avoid tucking it directly behind the stainless steel boiler (metal panels attenuate 2.4 GHz BLE).
   - Download a scrubbed **Diagnostics JSON** bundle from **System → Diagnostics Export** — it includes recent HCI disconnect reason codes (e.g. `0x08` Supervision Timeout indicates RF interference/range).
@@ -309,6 +337,8 @@ sudo apt-get remove -y bookoo-lm-pi
 
 ---
 
-## License
+## Documentation & License
 
-Released under the [MIT License](LICENSE).
+- **Release history:** [CHANGELOG.md](CHANGELOG.md)
+- **Security policy:** [SECURITY.md](SECURITY.md)
+- **License:** Released under the [MIT License](LICENSE).
