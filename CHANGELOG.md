@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.30] - 2026-12-24
+
 ### Added
 - **Home Assistant in-place Reconfigure & automatic Reauth:** Added `reconfigure` (`⋮ → Reconfigure`) and automatic `reauth` (triggered on HTTP `401`) flows to `custom_components/bookoo_lm_pi` so users can update the bridge URL or Portal Password in place without deleting/re-adding the integration or losing entity history.
 
@@ -51,7 +53,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Home Assistant SSE stability:** Switched the Pi `/api/events` stream to RFC-compliant HTTP/1.1 chunked transfer encoding and updated the HACS coordinator to use a direct `asyncio` TCP stream with cached IPv4 mDNS fallback, resolving 10-second SSE timeouts in Home Assistant Core.
 
-[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.29...HEAD
+[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.30...HEAD
+[1.5.30]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.29...v1.5.30
 [1.5.29]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.28...v1.5.29
 [1.5.28]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.27...v1.5.28
 [1.5.27]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.26...v1.5.27
