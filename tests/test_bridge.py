@@ -3496,6 +3496,69 @@ def test_extract_changelog_script_formats_stable_and_beta_notes(tmp_path) -> Non
     assert "compare/v1.5.28...v1.5.29-beta.1" in beta_notes
 
 
+def test_shot_tracker_separates_initial_surge_from_steady_peak_flow(tmp_path) -> None:
+    from bookoo_lm_pi.shot_tracker import ShotRecord, ShotTracker, render_shots_csv
+
+    now = [0.0]
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0])
+    tracker.on_valve_open(first_drop_threshold_g=0.3)
+
+    # 3.0s pre-infusion at 0.0g (10 Hz)
+    for step in range(30):
+        now[0] = step * 0.1
+        tracker.on_sample(0.0, 0.0)
+
+    # 1.2s initial gush (~4.0 g/s -> +4.8g by t=4.2s)
+    grams = 0.0
+    for step in range(30, 42):
+        now[0] = step * 0.1
+        grams += 0.40
+        tracker.on_sample(round(grams, 2), 4.0)
+
+    # 3.0s post-gush fines settle (~0.5 g/s -> +1.5g by t=7.2s)
+    for step in range(42, 72):
+        now[0] = step * 0.1
+        grams += 0.05
+        tracker.on_sample(round(grams, 2), 0.5)
+
+    # 16.0s steady extraction ramping smoothly from 1.2 to 2.1 g/s (t=7.2s..23.2s)
+    for step in range(72, 232):
+        now[0] = step * 0.1
+        frac = (step - 72) / 160.0
+        rate = 1.2 + 0.9 * frac
+        grams += rate * 0.1
+        tracker.on_sample(round(grams, 2), rate)
+
+    tracker.on_valve_close()
+    for step in range(1, 45):
+        now[0] = 23.2 + step * 0.1
+        rec = tracker.on_sample(round(grams + 1.0, 2), 0.0)
+        if rec is not None:
+            break
+
+    shot = tracker.last_shot
+    assert shot is not None
+    assert shot.initial_surge_gps is not None
+    assert shot.initial_surge_gps >= 3.2  # preserves real initial gush signal
+    assert 1.8 <= shot.peak_flow_gps <= 2.4  # steady extraction peak excludes initial gush
+    assert shot.channeling_detected is False
+
+    # Persists & reloads cleanly, and exports initial_surge_gps column in CSV
+    reloaded = ShotRecord.from_dict(shot.to_dict())
+    assert reloaded is not None
+    assert reloaded.initial_surge_gps == shot.initial_surge_gps
+    csv_text = render_shots_csv([shot.to_dict()])
+    assert "initial_surge_gps" in csv_text.splitlines()[0]
+
+    # Legacy records without initial_surge_gps still load cleanly with None
+    legacy_raw = shot.to_dict()
+    legacy_raw.pop("initial_surge_gps", None)
+    legacy = ShotRecord.from_dict(legacy_raw)
+    assert legacy is not None
+    assert legacy.initial_surge_gps is None
+
+
+
 
 
 

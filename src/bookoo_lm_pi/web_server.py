@@ -1424,8 +1424,11 @@ function renderSelectedShot() {
     `${Number(shot.final_weight_g).toFixed(1)}g (${Number(shot.valve_cut_g).toFixed(1)} + ${Number(shot.drip_tail_g).toFixed(1)})${errTxt}`;
   const fd = (shot.first_drop_s !== null && shot.first_drop_s !== undefined) ? `${Number(shot.first_drop_s).toFixed(1)}s` : '--';
   document.getElementById('shotTime').textContent = `${fd} / ${Number(shot.extraction_time_s).toFixed(1)}s`;
+  const surgeTxt = (shot.initial_surge_gps !== null && shot.initial_surge_gps !== undefined)
+    ? ` (surge ${Number(shot.initial_surge_gps).toFixed(1)})`
+    : '';
   document.getElementById('shotFlow').textContent =
-    `${Number(shot.avg_flow_gps).toFixed(2)} / ${Number(shot.peak_flow_gps).toFixed(2)} g/s`;
+    `${Number(shot.avg_flow_gps).toFixed(2)} / ${Number(shot.peak_flow_gps).toFixed(2)} g/s${surgeTxt}`;
   document.getElementById('shotValve').textContent =
     `${Number(shot.valve_time_s).toFixed(1)}s · ${fmtShotWhen(shot.started_at)}`;
   renderShotCurve(shot);

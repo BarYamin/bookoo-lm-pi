@@ -427,6 +427,7 @@ class BookooShotCard extends HTMLElement {
     const fdS = attrs.first_drop_s != null ? Number(attrs.first_drop_s) : null;
     const avgF = attrs.avg_flow_gps != null ? Number(attrs.avg_flow_gps) : null;
     const peakF = attrs.peak_flow_gps != null ? Number(attrs.peak_flow_gps) : null;
+    const surgeF = attrs.initial_surge_gps != null ? Number(attrs.initial_surge_gps) : null;
     const targetG = attrs.target_dose_g != null ? Number(attrs.target_dose_g) : null;
     const errG = attrs.yield_error_g != null ? Number(attrs.yield_error_g) : null;
 
@@ -440,7 +441,9 @@ class BookooShotCard extends HTMLElement {
     parts.push(yTxt);
     if (extS != null) parts.push(`${extS.toFixed(1)}s`);
     if (fdS != null) parts.push(`1st ${fdS.toFixed(1)}s`);
-    if (avgF != null && peakF != null) parts.push(`${avgF.toFixed(2)} / ${peakF.toFixed(2)} g/s`);
+    if (avgF != null && peakF != null) {
+      parts.push(`${avgF.toFixed(2)} / ${peakF.toFixed(2)} g/s${surgeF != null ? ` (surge ${surgeF.toFixed(1)})` : ''}`);
+    }
     if (attrs.brew_mode === 'bbt') parts.push('BBT');
     meta.textContent = parts.join(' · ');
 

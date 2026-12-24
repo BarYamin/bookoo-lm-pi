@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Initial first-drop surge metric (`initial_surge_gps`):** Separately captures peak flow during the first `2.0 s` after 1st drop (e.g. Pre-Brew / initial 9-bar gush) in `ShotRecord`, CSV exports, Web Portal (`AVG / PEAK FLOW`), and Home Assistant sensor attributes & `bookoo-shot-card`.
+
+### Changed
+- **Steady-state `peak_flow_gps`:** Excludes the first `2.0 s` initial gush window after 1st drop (matching channeling detection) so `peak_flow_gps` reflects true mid/late extraction peak flow instead of being masked by the initial burst. The plotted curve remains unchanged so both phases stay visible.
+
 ## [1.5.28] - 2026-12-23
 
 ### Changed

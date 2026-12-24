@@ -24,6 +24,7 @@ CUP_LIFT_DROP_G = 10.0
 CURVE_STEP_SEC = 0.5
 MAX_CURVE_POINTS = 240
 DEFAULT_FIRST_DROP_THRESHOLD_G = 0.3
+INITIAL_SURGE_WINDOW_SEC = 2.0
 
 BBT_MIN_REFERENCE_SHOTS = 3
 BBT_MIN_TIME_SEC = 5.0
@@ -73,6 +74,7 @@ class ShotRecord:
     target_dose_g: Optional[float] = None
     yield_error_g: Optional[float] = None
     flow_source: Optional[str] = None
+    initial_surge_gps: Optional[float] = None
     curve: list[list[float]] = field(default_factory=list)
 
     def to_summary_dict(self) -> dict[str, Any]:
@@ -88,6 +90,7 @@ class ShotRecord:
             "extraction_time_s": self.extraction_time_s,
             "avg_flow_gps": self.avg_flow_gps,
             "peak_flow_gps": self.peak_flow_gps,
+            "initial_surge_gps": self.initial_surge_gps,
             "dial_in_tag": self.dial_in_tag,
             "dial_in_label": self.dial_in_label,
             "dial_in_hint": self.dial_in_hint,
@@ -115,6 +118,7 @@ class ShotRecord:
             first_drop = raw.get("first_drop_s")
             target_dose = raw.get("target_dose_g")
             yield_err = raw.get("yield_error_g")
+            initial_surge = raw.get("initial_surge_gps")
             mode = str(raw.get("brew_mode") or "bbw").strip().lower()
             if mode not in ("bbw", "bbt"):
                 mode = "bbw"
@@ -137,6 +141,7 @@ class ShotRecord:
                 target_dose_g=round(float(target_dose), 1) if target_dose is not None else None,
                 yield_error_g=round(float(yield_err), 2) if yield_err is not None else None,
                 flow_source=str(raw["flow_source"]) if raw.get("flow_source") else None,
+                initial_surge_gps=round(float(initial_surge), 2) if initial_surge is not None else None,
                 curve=curve[:MAX_CURVE_POINTS],
             )
         except Exception:
@@ -318,6 +323,41 @@ class BbtCurveSynthesizer:
         return pts[-1][1]
 
 
+def _split_peak_and_surge(
+    flow_series: list[tuple[float, float]],
+    first_drop_s: Optional[float],
+    valve_time_s: float,
+    avg_flow: float,
+    fallback_peak: float = 0.0,
+) -> tuple[float, Optional[float]]:
+    """Separates steady-state peak flow (after INITIAL_SURGE_WINDOW_SEC) from initial first-drop surge."""
+    if not flow_series:
+        return (round(max(fallback_peak, avg_flow), 2), None)
+
+    active = [
+        (t, max(0.0, float(f)))
+        for t, f in flow_series
+        if (first_drop_s is None or t >= first_drop_s - 0.05) and t <= valve_time_s + 0.05
+    ]
+    if not active:
+        return (round(max(fallback_peak, avg_flow), 2), None)
+
+    if first_drop_s is None:
+        peak = round(max(max(f for _, f in active), avg_flow), 2)
+        return (peak, None)
+
+    surge_end = first_drop_s + INITIAL_SURGE_WINDOW_SEC
+    surge_vals = [f for t, f in active if t < surge_end]
+    steady_vals = [f for t, f in active if t >= surge_end]
+
+    initial_surge = round(max(surge_vals), 2) if surge_vals else None
+    if steady_vals:
+        steady_peak = round(max(max(steady_vals), avg_flow), 2)
+    else:
+        steady_peak = round(max(max(f for _, f in active), avg_flow), 2)
+    return (steady_peak, initial_surge)
+
+
 def detect_channeling(
     flow_series: list[tuple[float, float]],
     first_drop_s: Optional[float],
@@ -326,7 +366,7 @@ def detect_channeling(
     """Detects sudden mid-shot flow surges characteristic of puck channeling."""
     if not flow_series or valve_time_s <= 4.0:
         return False
-    start_t = (first_drop_s if first_drop_s is not None else 0.0) + 2.0
+    start_t = (first_drop_s if first_drop_s is not None else 0.0) + INITIAL_SURGE_WINDOW_SEC
     end_t = max(start_t, valve_time_s - 1.0)
     mid = [(t, max(0.0, f)) for t, f in flow_series if start_t <= t <= end_t]
     if len(mid) < 5:
@@ -570,6 +610,7 @@ def render_shots_csv(shots: list[dict[str, Any]]) -> str:
         "extraction_time_s",
         "avg_flow_gps",
         "peak_flow_gps",
+        "initial_surge_gps",
         "dial_in_tag",
         "dial_in_label",
         "channeling_detected",
@@ -1015,6 +1056,7 @@ class ShotTracker:
         avg_flow = round(final_g / max(0.1, extraction_s), 2)
         curve = list(self._curve)
         flow_source: Optional[str] = None
+        initial_surge: Optional[float] = None
         if len(self._weight_series) >= 4 and curve:
             hi_flows = _compute_highres_flow(curve, self._weight_series, self._first_drop_s, valve_s)
             curve = [[pt[0], pt[1], round(f, 2)] for pt, f in zip(curve, hi_flows)]
@@ -1025,13 +1067,19 @@ class ShotTracker:
                 if (self._first_drop_s is None or pt[0] >= self._first_drop_s - 0.05) and pt[0] <= valve_s + 0.05
             ]
             if active_flows:
-                peak_flow = round(max(max(f for _, f in active_flows), avg_flow), 2)
+                peak_flow, initial_surge = _split_peak_and_surge(
+                    active_flows, self._first_drop_s, valve_s, avg_flow, self._peak_flow_gps
+                )
                 channeling = detect_channeling(active_flows, self._first_drop_s, valve_s)
             else:
-                peak_flow = round(max(self._peak_flow_gps, avg_flow), 2)
+                peak_flow, initial_surge = _split_peak_and_surge(
+                    self._flow_series, self._first_drop_s, valve_s, avg_flow, self._peak_flow_gps
+                )
                 channeling = detect_channeling(self._flow_series, self._first_drop_s, valve_s)
         else:
-            peak_flow = round(max(self._peak_flow_gps, avg_flow), 2)
+            peak_flow, initial_surge = _split_peak_and_surge(
+                self._flow_series, self._first_drop_s, valve_s, avg_flow, self._peak_flow_gps
+            )
             channeling = detect_channeling(self._flow_series, self._first_drop_s, valve_s)
         diag = classify_shot(
             final_weight_g=final_g,
@@ -1064,6 +1112,7 @@ class ShotTracker:
             target_dose_g=target_g,
             yield_error_g=yield_err,
             flow_source=flow_source,
+            initial_surge_gps=initial_surge,
             curve=curve,
         )
         self._history.insert(0, record)
