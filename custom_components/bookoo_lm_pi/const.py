@@ -6,6 +6,7 @@ from homeassistant.const import Platform
 
 DOMAIN = "bookoo_lm_pi"
 DEFAULT_HOST = "http://bookoo-bridge.local"
+CONF_ACCESS_TOKEN = "access_token"
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,

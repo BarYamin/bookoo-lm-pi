@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from . import __version__
 from .ota_updater import OtaError
+from .portal_auth import AuthError, PortalAuthManager
 from .shot_tracker import render_shot_svg, render_shots_csv
 
 log = logging.getLogger(__name__)
@@ -29,6 +30,83 @@ HTML_CSP = (
     "base-uri 'none'; "
     "frame-ancestors 'self'"
 )
+
+UNLOCK_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Unlock · BOOKOO ↔ Linea Mini Bridge</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px; min-height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+    background: #0d1117; color: #e6edf3;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  .card {
+    width: 100%; max-width: 380px;
+    background: #161b22; border: 1px solid #2b313a; border-radius: 16px;
+    padding: 22px 20px;
+  }
+  h1 { margin: 0 0 6px; font-size: 1.15rem; font-weight: 700; }
+  .sub { color: #8b949e; font-size: 0.84rem; line-height: 1.4; margin-bottom: 16px; }
+  input[type="password"] {
+    width: 100%; background: #0d1117; color: #e6edf3;
+    border: 1px solid #30363d; border-radius: 10px; padding: 11px 12px;
+    font-size: 0.95rem; margin-bottom: 10px;
+  }
+  button {
+    width: 100%; padding: 11px 14px; border-radius: 10px; border: 1px solid #2196f3;
+    background: #1976d2; color: #fff; font-size: 0.92rem; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: 0.55; cursor: default; }
+  .err { color: #ff8a80; font-size: 0.82rem; min-height: 1.2em; margin-top: 10px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>BOOKOO ↔ Linea Mini</h1>
+    <div class="sub">This bridge portal is password-protected. Enter your portal password to continue.</div>
+    <form id="unlockForm">
+      <input type="password" id="pwInput" autocomplete="current-password" placeholder="Portal password" required autofocus />
+      <button type="submit" id="unlockBtn">Unlock Portal</button>
+    </form>
+    <div class="err" id="errMsg"></div>
+  </div>
+<script>
+document.getElementById('unlockForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = document.getElementById('unlockBtn');
+  const err = document.getElementById('errMsg');
+  const pw = document.getElementById('pwInput').value;
+  err.textContent = '';
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pw })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      err.textContent = d.error || 'Invalid password';
+      document.getElementById('pwInput').select();
+    } else {
+      window.location.reload();
+    }
+  } catch (e) {
+    err.textContent = 'Connection error';
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
+"""
 
 
 class LogRingBuffer(logging.Handler):
@@ -589,6 +667,33 @@ PORTAL_HTML = """<!doctype html>
     </div>
 
     <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+        <h2 style="margin:0">Portal Access Lock</h2>
+        <span class="badge" id="authBadge">Open LAN</span>
+      </div>
+      <div class="sub" id="authDesc" style="margin-bottom:8px">
+        Optional password lock for shared Wi-Fi networks. Stored only as a salted PBKDF2-SHA256 digest (never plaintext).
+      </div>
+      <div id="authCurrentRow" class="inline" style="margin-bottom:8px;display:none">
+        <input type="password" id="authCurrentPw" autocomplete="current-password" placeholder="Current password" />
+      </div>
+      <div class="inline" style="margin-bottom:8px">
+        <input type="password" id="authNewPw" autocomplete="new-password" placeholder="New password (min 4 chars)" />
+      </div>
+      <div class="inline" style="margin-bottom:8px">
+        <input type="password" id="authConfirmPw" autocomplete="new-password" placeholder="Confirm new password" />
+      </div>
+      <div class="actions" style="margin-top:0">
+        <button class="primary" id="authSaveBtn" onclick="savePortalPassword()">Enable Lock</button>
+        <button class="danger" id="authRemoveBtn" onclick="removePortalPassword()" style="display:none">Remove Lock</button>
+        <button id="authLogoutBtn" onclick="logoutPortal()" style="display:none">Sign Out</button>
+      </div>
+      <div class="sub" style="margin-top:8px">
+        Forgot password? Run <code>sudo rm /var/lib/bookoo-lm-pi/auth.json &amp;&amp; sudo systemctl restart bookoo-lm-bridge</code> via SSH.
+      </div>
+    </div>
+
+    <div class="card">
       <h2>Diagnostics Export</h2>
       <div class="sub" style="margin-bottom:8px">
         Download a scrubbed JSON diagnostics bundle (logs, BlueZ info, recent shots — zero credentials) to attach to a bug report.
@@ -715,8 +820,10 @@ function syncUptime(version, uptimeSec) {
 async function poll() {
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
+    if (r.status === 401) { window.location.reload(); return; }
     const d = await r.json();
     syncUptime(d.version, d.uptime_s);
+    syncAuthUi(!!(d.auth && d.auth.enabled));
 
     const wEl = document.getElementById('weight');
     if (d.bookoo.connected && d.bookoo.fresh) {
@@ -1897,6 +2004,84 @@ async function toggleBleDebug(enabled) {
   poll();
 }
 
+let authEnabledState = false;
+function syncAuthUi(enabled) {
+  authEnabledState = !!enabled;
+  const badge = document.getElementById('authBadge');
+  const curRow = document.getElementById('authCurrentRow');
+  const saveBtn = document.getElementById('authSaveBtn');
+  const rmBtn = document.getElementById('authRemoveBtn');
+  const outBtn = document.getElementById('authLogoutBtn');
+  if (badge) {
+    badge.textContent = authEnabledState ? 'Password Locked' : 'Open LAN';
+    badge.className = 'badge ' + (authEnabledState ? 'ok' : '');
+  }
+  if (curRow) curRow.style.display = authEnabledState ? 'flex' : 'none';
+  if (saveBtn) saveBtn.textContent = authEnabledState ? 'Update Password' : 'Enable Lock';
+  if (rmBtn) rmBtn.style.display = authEnabledState ? '' : 'none';
+  if (outBtn) outBtn.style.display = authEnabledState ? '' : 'none';
+}
+
+async function savePortalPassword() {
+  const cur = (document.getElementById('authCurrentPw').value || '');
+  const nw = (document.getElementById('authNewPw').value || '');
+  const cf = (document.getElementById('authConfirmPw').value || '');
+  if (authEnabledState && !cur) { toast('Enter your current password first'); return; }
+  if (nw.length < 4) { toast('Password must be at least 4 characters'); return; }
+  if (nw !== cf) { toast('New passwords do not match'); return; }
+  try {
+    const r = await fetch('/api/auth/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: cur, new_password: nw })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      toast(d.error || 'Could not update password');
+      return;
+    }
+    document.getElementById('authCurrentPw').value = '';
+    document.getElementById('authNewPw').value = '';
+    document.getElementById('authConfirmPw').value = '';
+    syncAuthUi(true);
+    toast(authEnabledState ? 'Portal password saved' : 'Portal access lock enabled');
+  } catch (e) {
+    toast('Failed to update password');
+  }
+}
+
+async function removePortalPassword() {
+  const cur = (document.getElementById('authCurrentPw').value || '');
+  if (!cur) { toast('Enter your current password to remove the lock'); return; }
+  if (!confirm('Remove the portal password lock?')) return;
+  try {
+    const r = await fetch('/api/auth/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: cur, remove: true })
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      toast(d.error || 'Could not remove password');
+      return;
+    }
+    document.getElementById('authCurrentPw').value = '';
+    document.getElementById('authNewPw').value = '';
+    document.getElementById('authConfirmPw').value = '';
+    syncAuthUi(false);
+    toast('Portal access lock removed');
+  } catch (e) {
+    toast('Failed to remove password');
+  }
+}
+
+async function logoutPortal() {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' });
+  } catch (e) {}
+  window.location.reload();
+}
+
 async function copyLogs() {
   const txt = document.getElementById('logBox').textContent || '';
   if (!txt) { toast('Log is empty'); return; }
@@ -1987,10 +2172,12 @@ class WebPortalServer:
         callbacks: PortalCallbacks,
         host: str = "0.0.0.0",
         port: int = 80,
+        auth: Optional[PortalAuthManager] = None,
     ) -> None:
         self._cb = callbacks
         self._host = host
         self._requested_port = port
+        self._auth = auth
         self.bound_port: Optional[int] = None
         self._server: Optional[asyncio.AbstractServer] = None
         self._started_at = time.monotonic()
@@ -2042,11 +2229,23 @@ class WebPortalServer:
             method, path, body, headers = await self._read_request(reader)
             if not method:
                 return
+            peer = writer.get_extra_info("peername")
+            client_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
             if method == "GET" and path.split("?", 1)[0] == "/api/events":
+                if self._auth is not None and not self._auth.is_request_authorized(headers):
+                    await self._write_response(
+                        writer,
+                        "401 Unauthorized",
+                        "application/json; charset=utf-8",
+                        json.dumps({"error": "Authentication required", "auth_required": True}).encode("utf-8"),
+                    )
+                    return
                 await self._stream_events(writer)
                 return
-            status, content_type, payload = await self._dispatch(method, path, body, headers=headers)
-            await self._write_response(writer, status, content_type, payload)
+            status, content_type, payload, extra_headers = await self._dispatch_full(
+                method, path, body, headers=headers, client_ip=client_ip
+            )
+            await self._write_response(writer, status, content_type, payload, extra_headers=extra_headers)
         except (asyncio.TimeoutError, ConnectionError):
             pass
         except ValueError as exc:
@@ -2150,19 +2349,106 @@ class WebPortalServer:
         raw_path: str,
         body: bytes,
         headers: Optional[dict[str, str]] = None,
+        client_ip: str = "",
     ) -> tuple[str, str, bytes]:
+        status, content_type, payload, _ = await self._dispatch_full(
+            method, raw_path, body, headers=headers, client_ip=client_ip
+        )
+        return status, content_type, payload
+
+    async def _dispatch_full(
+        self,
+        method: str,
+        raw_path: str,
+        body: bytes,
+        headers: Optional[dict[str, str]] = None,
+        client_ip: str = "",
+    ) -> tuple[str, str, bytes, list[str]]:
         csrf_err = self._check_csrf(method, headers)
         if csrf_err is not None:
             log.warning("Blocked %s %s (%s)", method, raw_path, csrf_err)
-            return self._json_err("403 Forbidden", csrf_err)
+            st, ct, raw = self._json_err("403 Forbidden", csrf_err)
+            return st, ct, raw, []
         path, _, query = raw_path.partition("?")
-        if method == "GET" and path in ("/", "/index.html"):
-            return "200 OK", "text/html; charset=utf-8", PORTAL_HTML.encode("utf-8")
+        auth = self._auth
+        auth_enabled = bool(auth and auth.is_enabled)
+        is_authed = True if auth is None else auth.is_request_authorized(headers)
 
+        if method == "GET" and path == "/api/auth/status":
+            st, ct, raw = self._json_ok({"enabled": auth_enabled, "authenticated": is_authed})
+            return st, ct, raw, []
+
+        if method == "POST" and path == "/api/auth/login":
+            if auth is None:
+                st, ct, raw = self._json_ok({"ok": True, "enabled": False})
+                return st, ct, raw, []
+            req = self._parse_json(body)
+            password = str(req.get("password") or "")
+            try:
+                tok = auth.login(password, client_ip=client_ip)
+            except AuthError as exc:
+                st, ct, raw = self._json_err(exc.status, str(exc))
+                return st, ct, raw, []
+            st, ct, raw = self._json_ok({"ok": True, "enabled": auth.is_enabled})
+            return st, ct, raw, [f"Set-Cookie: {auth.build_set_cookie(tok)}"]
+
+        if method == "POST" and path == "/api/auth/logout":
+            if auth is not None:
+                auth.logout(auth.extract_session_cookie(headers))
+                cookie = auth.build_set_cookie(None)
+                st, ct, raw = self._json_ok({"ok": True})
+                return st, ct, raw, [f"Set-Cookie: {cookie}"]
+            st, ct, raw = self._json_ok({"ok": True})
+            return st, ct, raw, []
+
+        if method == "GET" and path in ("/", "/index.html"):
+            if auth_enabled and not is_authed:
+                return "200 OK", "text/html; charset=utf-8", UNLOCK_HTML.encode("utf-8"), []
+            return "200 OK", "text/html; charset=utf-8", PORTAL_HTML.encode("utf-8"), []
+
+        if auth_enabled and not is_authed:
+            return (
+                "401 Unauthorized",
+                "application/json; charset=utf-8",
+                json.dumps({"error": "Authentication required", "auth_required": True}).encode("utf-8"),
+                [],
+            )
+
+        if method == "POST" and path == "/api/auth/password":
+            if auth is None:
+                st, ct, raw = self._json_err("501 Not Implemented", "Portal authentication unavailable")
+                return st, ct, raw, []
+            req = self._parse_json(body)
+            cur_pw = str(req.get("current_password") or "")
+            new_pw = str(req.get("new_password") or "")
+            remove = bool(req.get("remove")) or (auth.is_enabled and new_pw == "" and "new_password" in req)
+            try:
+                if remove:
+                    auth.remove_password(cur_pw, client_ip=client_ip)
+                    st, ct, raw = self._json_ok({"ok": True, "enabled": False})
+                    return st, ct, raw, [f"Set-Cookie: {auth.build_set_cookie(None)}"]
+                tok = auth.set_password(new_pw, current_password=cur_pw, client_ip=client_ip)
+                st, ct, raw = self._json_ok({"ok": True, "enabled": True})
+                return st, ct, raw, [f"Set-Cookie: {auth.build_set_cookie(tok)}"]
+            except AuthError as exc:
+                st, ct, raw = self._json_err(exc.status, str(exc))
+                return st, ct, raw, []
+
+        st, ct, raw = await self._dispatch_authed(method, path, query, body)
+        return st, ct, raw, []
+
+    async def _dispatch_authed(
+        self,
+        method: str,
+        path: str,
+        query: str,
+        body: bytes,
+    ) -> tuple[str, str, bytes]:
         if method == "GET" and path == "/api/status":
             data = dict(self._cb.get_status())
             data["version"] = __version__
             data["uptime_s"] = int(time.monotonic() - self._started_at)
+            data["auth"] = {"enabled": bool(self._auth and self._auth.is_enabled)}
             return self._json_ok(data)
 
         if method == "GET" and path == "/api/logs.txt":
@@ -2650,10 +2936,13 @@ class WebPortalServer:
         status: str,
         content_type: str,
         payload: bytes,
+        extra_headers: Optional[list[str]] = None,
     ) -> None:
         extra = ""
         if content_type.lower().startswith("text/html"):
-            extra = f"Content-Security-Policy: {HTML_CSP}\r\n"
+            extra += f"Content-Security-Policy: {HTML_CSP}\r\n"
+        for hdr in extra_headers or []:
+            extra += f"{hdr}\r\n"
         header = (
             f"HTTP/1.1 {status}\r\n"
             f"Content-Type: {content_type}\r\n"

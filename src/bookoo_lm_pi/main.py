@@ -18,6 +18,7 @@ from .bookoo_client import BookooBleClient
 from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
 from .hci_monitor import HciDisconnectMonitor
 from .ota_updater import DEFAULT_CHANNEL, DEFAULT_GITHUB_REPO, OtaUpdater, normalize_channel
+from .portal_auth import PortalAuthManager
 from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
 from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
@@ -143,6 +144,7 @@ async def run_daemon(
         github_repo=github_repo,
         channel=effective_update_channel,
     )
+    portal_auth = PortalAuthManager(state_dir=state_file.parent)
 
     hci_monitor = HciDisconnectMonitor(adapter=adapter)
     bookoo_client = BookooBleClient(
@@ -452,6 +454,7 @@ async def run_daemon(
             ota_github_install=ota.install_from_github,
         ),
         port=web_port,
+        auth=portal_auth,
     )
 
     stop_event = asyncio.Event()

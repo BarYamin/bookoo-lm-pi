@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 
-from .const import CARD_JS_VERSION, DEFAULT_HOST, DOMAIN, PLATFORMS
+from .const import CARD_JS_VERSION, CONF_ACCESS_TOKEN, DEFAULT_HOST, DOMAIN, PLATFORMS
 from .coordinator import BookooLmPiCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,7 +44,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: BookooLmPiConfigEntry) -
     """Set up BOOKOO LM Bridge from a config entry."""
     await _async_register_frontend_card(hass)
     host = str(entry.data.get(CONF_HOST) or DEFAULT_HOST)
-    coordinator = BookooLmPiCoordinator(hass, entry, host)
+    access_token = str(entry.data.get(CONF_ACCESS_TOKEN) or "").strip() or None
+    coordinator = BookooLmPiCoordinator(hass, entry, host, access_token=access_token)
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = coordinator

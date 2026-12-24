@@ -42,8 +42,10 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hass: HomeAssistant,
         entry: ConfigEntry,
         host: str,
+        access_token: str | None = None,
     ) -> None:
         self.base_url = normalize_base_url(host)
+        self._access_token = (access_token or "").strip() or None
         self._entry = entry
         self._session = async_get_clientsession(hass, family=socket.AF_INET)
         self._sse_task: asyncio.Task[None] | None = None
@@ -59,12 +61,17 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             config_entry=entry,
         )
 
+    def _auth_headers(self) -> dict[str, str] | None:
+        if not self._access_token:
+            return None
+        return {"Authorization": f"Bearer {self._access_token}"}
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetches a single snapshot from GET /api/status (initial refresh & fallback)."""
         url = f"{self.base_url}{STATUS_PATH}"
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         try:
-            async with self._session.get(url, timeout=timeout) as resp:
+            async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
                 if resp.status != 200:
                     raise UpdateFailed(f"HTTP {resp.status} from {url}")
                 data = await resp.json()
@@ -88,7 +95,7 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             url = f"{self.base_url}{SHOTS_PATH}"
             timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
             try:
-                async with self._session.get(url, timeout=timeout) as resp:
+                async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
                     if resp.status == 200:
                         payload = await resp.json()
                         shots = payload.get("shots") if isinstance(payload, dict) else None
@@ -111,7 +118,7 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         url = f"{self.base_url}{path}"
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         try:
-            async with self._session.post(url, json=payload, timeout=timeout) as resp:
+            async with self._session.post(url, json=payload, headers=self._auth_headers(), timeout=timeout) as resp:
                 body: dict[str, Any] = {}
                 try:
                     raw = await resp.json()
@@ -139,7 +146,7 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         url = f"{self.base_url}{path}"
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         try:
-            async with self._session.get(url, timeout=timeout) as resp:
+            async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
                 if resp.status != 200:
                     return None
                 return await resp.read()
@@ -221,14 +228,16 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if parsed.query:
             path = f"{path}?{parsed.query}"
         host_header = parsed.netloc or host
+        auth_line = f"Authorization: Bearer {self._access_token}\r\n" if self._access_token else ""
         req_bytes = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host_header}\r\n"
             f"Accept: text/event-stream\r\n"
             f"Cache-Control: no-cache\r\n"
+            f"{auth_line}"
             f"Connection: close\r\n"
             f"\r\n"
-        ).encode("ascii")
+        ).encode("utf-8")
 
         backoff = SSE_RECONNECT_MIN_SECONDS
 

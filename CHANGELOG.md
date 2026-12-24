@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Opt-in Portal Access Lock (Web Portal & Home Assistant):** Set, update, or remove a portal password directly from **System → Portal Access Lock** (no current password needed on first setup; changing or removing requires the current password). Stores only a random-salted `PBKDF2-HMAC-SHA256` digest in root-only `0600` `/var/lib/bookoo-lm-pi/auth.json` (never plaintext), serves a clean dark-mode Unlock page when locked, mints `HttpOnly; SameSite=Strict` session cookies with per-IP brute-force backoff, and accepts `Authorization: Bearer` for Home Assistant (with an optional Portal Password field in the HACS setup flow).
 - **Initial first-drop surge metric (`initial_surge_gps`):** Separately captures peak flow during the first `2.0 s` after 1st drop (e.g. Pre-Brew / initial 9-bar gush) in `ShotRecord`, CSV exports, Web Portal (`AVG / PEAK FLOW`), and Home Assistant sensor attributes & `bookoo-shot-card`.
 
 ### Changed

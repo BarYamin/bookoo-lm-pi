@@ -3,14 +3,16 @@
     "step": {
       "user": {
         "title": "Connect to BOOKOO LM Bridge",
-        "description": "Enter the URL or hostname of your Raspberry Pi BOOKOO LM Bridge (read-only real-time SSE telemetry).",
+        "description": "Enter the URL or hostname of your Raspberry Pi BOOKOO LM Bridge. Leave Portal Password blank unless you enabled Portal Access Lock on the Pi.",
         "data": {
-          "host": "Bridge URL or Hostname"
+          "host": "Bridge URL or Hostname",
+          "access_token": "Portal Password (optional)"
         }
       }
     },
     "error": {
       "cannot_connect": "Unable to reach the bridge at that address. Verify the Pi is online and port 80 is reachable.",
+      "invalid_auth": "Authentication failed. Check your Portal Password.",
       "invalid_response": "The host responded, but did not return valid BOOKOO LM Bridge status JSON.",
       "unknown": "Unexpected error while validating the bridge."
     },

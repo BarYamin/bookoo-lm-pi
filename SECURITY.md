@@ -16,6 +16,7 @@ Security fixes are released on the latest **Stable** release (`main`) and previe
 
 - **Never expose the Web Portal (port `80` / `8080`) to the public internet** (do not port-forward or reverse-proxy it without authentication).
 - The Web Portal enforces **CSRF protection** (`Origin` and `Sec-Fetch-Site` validation on all mutating requests) and standard browser security headers (`CSP`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`) so malicious public websites visited from your phone/laptop cannot trigger bridge actions or OTA updates on your LAN.
+- An **opt-in Portal Access Lock** can be enabled directly in **System → Portal Access Lock** for shared Wi-Fi networks. Only a salted `PBKDF2-HMAC-SHA256` digest (`100,000` iterations) is stored on disk (`/var/lib/bookoo-lm-pi/auth.json`, mode `0600`) — never plaintext — with `HttpOnly; SameSite=Strict` session cookies, per-IP brute-force backoff, and `Authorization: Bearer` support for Home Assistant.
 - Both `install-deb.sh` and in-app GitHub Releases OTA verify **HTTPS `github.com/<repo>/releases/download/` URLs** and **fail-closed SHA-256 checksums** (`SHA256SUMS.txt`), staging OTA packages exclusively in a `0700` root-owned directory (`/var/lib/bookoo-lm-pi/ota/`).
 - No GitHub tokens, cloud credentials, or personal Wi-Fi secrets are stored or transmitted by the bridge.
 

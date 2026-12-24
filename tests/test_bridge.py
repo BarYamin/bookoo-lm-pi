@@ -3701,6 +3701,158 @@ async def test_web_portal_csrf_protection_and_security_headers() -> None:
         await live_srv.stop()
 
 
+@pytest.mark.asyncio
+async def test_portal_access_lock_pbkdf2_sessions_bearer_and_rotation(tmp_path) -> None:
+    import json
+    import socket
+    import stat
+    from bookoo_lm_pi.portal_auth import PortalAuthManager
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    now = [1000.0]
+    auth = PortalAuthManager(state_dir=tmp_path, clock=lambda: now[0], iterations=10_000)
+    assert auth.is_enabled is False
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {"connected": True}, "mini": {}, "logs": ["secret-log-line"]},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0, auth=auth)
+
+    # 1. Open LAN by default (no password set)
+    st, _, raw = await srv._dispatch("GET", "/api/status", b"")
+    assert st == "200 OK"
+    assert json.loads(raw.decode())["auth"] == {"enabled": False}
+
+    # 2. Setting initial password requires no current_password, saves salted PBKDF2 (no plaintext), mints cookie
+    st, _, raw, hdrs = await srv._dispatch_full(
+        "POST", "/api/auth/password", json.dumps({"new_password": "espresso-secret"}).encode()
+    )
+    assert st == "200 OK"
+    assert auth.is_enabled is True
+    assert any("Set-Cookie: bookoo_session=" in h and "HttpOnly" in h and "SameSite=Strict" in h for h in hdrs)
+    saved_text = auth.auth_file.read_text(encoding="utf-8")
+    assert "espresso-secret" not in saved_text
+    assert '"scheme": "pbkdf2_sha256"' in saved_text
+    assert stat.S_IMODE(auth.auth_file.stat().st_mode) == 0o600
+
+    # Reload from disk verifies persistence without plaintext
+    auth_reloaded = PortalAuthManager(state_dir=tmp_path, clock=lambda: now[0], iterations=10_000)
+    assert auth_reloaded.is_enabled is True
+    assert auth_reloaded.verify_password("espresso-secret") is True
+    assert auth_reloaded.verify_password("wrong") is False
+
+    # 3. Unauthenticated requests are blocked: GET / shows Unlock page, APIs & SSE return 401
+    st, ct, html_raw = await srv._dispatch("GET", "/", b"")
+    assert st == "200 OK" and ct.startswith("text/html")
+    assert b"Unlock Portal" in html_raw
+    assert b"secret-log-line" not in html_raw
+    assert b"Software Update (OTA)" not in html_raw
+
+    st, _, _ = await srv._dispatch("GET", "/api/status", b"")
+    assert st == "401 Unauthorized"
+
+    # Live SSE endpoint rejects unauthenticated clients with 401
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+    live_srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=free_port, auth=auth)
+    await live_srv.start()
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", free_port)
+        w.write(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        await w.drain()
+        first_line = await asyncio.wait_for(r.readline(), timeout=3.0)
+        assert b"401 Unauthorized" in first_line
+        w.close()
+        await w.wait_closed()
+    finally:
+        await live_srv.stop()
+
+    # 4. Valid cookie & Authorization: Bearer both unlock API and portal
+    cookie_val = next(h for h in hdrs if h.startswith("Set-Cookie:")).split(":", 1)[1].split(";", 1)[0].strip()
+    st, _, raw = await srv._dispatch("GET", "/api/status", b"", headers={"cookie": cookie_val})
+    assert st == "200 OK"
+    assert json.loads(raw.decode())["auth"] == {"enabled": True}
+
+    st, _, _ = await srv._dispatch("GET", "/api/status", b"", headers={"authorization": "Bearer espresso-secret"})
+    assert st == "200 OK"
+
+    # 5. Brute-force lockout after 5 wrong login attempts
+    for _ in range(5):
+        st, _, _ = await srv._dispatch(
+            "POST", "/api/auth/login", json.dumps({"password": "nope"}).encode(), client_ip="10.0.0.9"
+        )
+        assert st == "401 Unauthorized"
+    st, _, _ = await srv._dispatch(
+        "POST", "/api/auth/login", json.dumps({"password": "espresso-secret"}).encode(), client_ip="10.0.0.9"
+    )
+    assert st == "429 Too Many Requests"
+    now[0] += 61.0
+    st, _, _, login_hdrs = await srv._dispatch_full(
+        "POST", "/api/auth/login", json.dumps({"password": "espresso-secret"}).encode(), client_ip="10.0.0.9"
+    )
+    assert st == "200 OK"
+    assert any("Set-Cookie: bookoo_session=" in h for h in login_hdrs)
+
+    # 6. Changing password requires correct current_password and invalidates old cookies
+    st, _, _ = await srv._dispatch(
+        "POST",
+        "/api/auth/password",
+        json.dumps({"current_password": "wrong", "new_password": "new-pass-2"}).encode(),
+        headers={"cookie": cookie_val},
+    )
+    assert st == "403 Forbidden"
+
+    st, _, _, rot_hdrs = await srv._dispatch_full(
+        "POST",
+        "/api/auth/password",
+        json.dumps({"current_password": "espresso-secret", "new_password": "new-pass-2"}).encode(),
+        headers={"cookie": cookie_val},
+    )
+    assert st == "200 OK"
+    # Old cookie is now invalidated
+    st, _, _ = await srv._dispatch("GET", "/api/status", b"", headers={"cookie": cookie_val})
+    assert st == "401 Unauthorized"
+    # New cookie works
+    new_cookie = next(h for h in rot_hdrs if h.startswith("Set-Cookie:")).split(":", 1)[1].split(";", 1)[0].strip()
+    st, _, _ = await srv._dispatch("GET", "/api/status", b"", headers={"cookie": new_cookie})
+    assert st == "200 OK"
+
+    # 7. Removing password requires current_password, wipes auth.json, re-opens LAN
+    st, _, _ = await srv._dispatch(
+        "POST",
+        "/api/auth/password",
+        json.dumps({"current_password": "wrong", "remove": True}).encode(),
+        headers={"cookie": new_cookie},
+    )
+    assert st == "403 Forbidden"
+
+    st, _, _ = await srv._dispatch(
+        "POST",
+        "/api/auth/password",
+        json.dumps({"current_password": "new-pass-2", "remove": True}).encode(),
+        headers={"cookie": new_cookie},
+    )
+    assert st == "200 OK"
+    assert auth.is_enabled is False
+    assert not auth.auth_file.exists()
+    st, _, _ = await srv._dispatch("GET", "/api/status", b"")
+    assert st == "200 OK"
+
+
+
 
 
 
