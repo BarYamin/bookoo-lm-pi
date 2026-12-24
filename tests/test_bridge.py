@@ -2518,6 +2518,7 @@ async def test_shots_csv_export_endpoint_and_ui() -> None:
             "extraction_time_s": 24.18,
             "avg_flow_gps": 1.48,
             "peak_flow_gps": 1.87,
+            "initial_surge_gps": 3.7,
             "dial_in_tag": "balanced",
             "dial_in_label": "Balanced",
             "channeling_detected": False,
@@ -2548,7 +2549,7 @@ async def test_shots_csv_export_endpoint_and_ui() -> None:
     lines = raw.decode("utf-8").splitlines()
     assert len(lines) == 2
     assert lines[0].startswith("started_at,brew_mode,final_weight_g,")
-    assert "2026-12-14T06:16:28Z,bbw,35.9,36.0,-0.1,34.9,1.0,3.72,27.9,24.18,1.48,1.87,balanced,Balanced,False,10hz_reg" == lines[1]
+    assert "2026-12-14T06:16:28Z,bbw,35.9,36.0,-0.1,34.9,1.0,3.72,27.9,24.18,1.48,1.87,3.7,balanced,Balanced,False,10hz_reg" == lines[1]
 
 
 def test_empty_flush_auto_resets_timer_while_protecting_real_shots_and_choked_aborts() -> None:
