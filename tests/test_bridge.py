@@ -4576,6 +4576,83 @@ async def test_bookoo_mini_v151_fast_startup_protocol_client_and_endpoint() -> N
     assert 'id="fastStartupSel"' in PORTAL_HTML
 
 
+@pytest.mark.asyncio
+async def test_bookoo_touch_guard_and_labs_tab() -> None:
+    """Mini v1.5.1+ 0x10 touch_guard wire format, 03 0C byte-18 decode, API, Labs tab, and green fw-ok badge."""
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    # 1. Exact Mini v1.5.1 0x10 packets & checksums
+    assert bookoo.cmd_set_touch_guard(False) == bytes([0x03, 0x0A, 0x10, 0x00, 0x00, 0x19])
+    assert bookoo.cmd_set_touch_guard(True) == bytes([0x03, 0x0A, 0x10, 0x01, 0x00, 0x18])
+
+    # 2. Byte 18 of 03 0C decodes touch_guard on Mini v1.5.1+ (and stays None on older FW)
+    def _mk_fw(raw_u16: int, byte18: int) -> bytes:
+        buf = bytearray([0x03, 0x0C, (raw_u16 >> 8) & 0xFF, raw_u16 & 0xFF] + list(b"SN2400c422831d") + [byte18])
+        buf.append(bookoo.xor_checksum(buf, len(buf)))
+        return bytes(buf)
+
+    assert bookoo.parse_firmware_version(_mk_fw(151, 1)).touch_guard is True
+    assert bookoo.parse_firmware_version(_mk_fw(151, 0)).touch_guard is False
+    assert bookoo.parse_firmware_version(_mk_fw(143, 1)).touch_guard is None
+
+    session = BridgeSession()
+    client = BookooBleClient(session=session, pinned_mac="E4:31:B9:1E:6A:58")
+
+    class _FakeBle:
+        is_connected = True
+
+    client._client = _FakeBle()
+    client._handle_cmd_notify(_mk_fw(151, 0), source="0xFF12")
+    assert session.bookoo_touch_guard is False
+    while not client._cmd_queue.empty():
+        client._cmd_queue.get_nowait()
+
+    assert await client.send_touch_guard(True) is True
+    assert session.bookoo_touch_guard is True
+    queued = []
+    while not client._cmd_queue.empty():
+        queued.append(client._cmd_queue.get_nowait())
+    assert queued[0][1] == bookoo.cmd_set_touch_guard(True)
+    assert queued[1][1] == bookoo.cmd_get_firmware_version()
+
+    # 3. REST endpoint POST /api/bookoo/settings {"touch_guard": true}
+    tg_calls: list[bool] = []
+
+    async def _set_tg(flag: bool) -> bool:
+        tg_calls.append(flag)
+        return True
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {"connected": True, "touch_guard": True}, "mini": {}, "logs": []},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+        set_bookoo_touch_guard=_set_tg,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    st, _, raw = await srv._dispatch("POST", "/api/bookoo/settings", json.dumps({"touch_guard": True}).encode())
+    assert st == "200 OK"
+    assert json.loads(raw.decode()) == {"ok": True, "touch_guard": True}
+    assert tg_calls == [True]
+
+    # 4. Labs tab consolidation & circular green checkmark firmware indicator
+    assert 'id="tab-labs"' in PORTAL_HTML
+    assert 'data-tab="labs"' in PORTAL_HTML
+    assert 'id="touchGuardCheck"' in PORTAL_HTML
+    assert "fw-ok" in PORTAL_HTML
+
+
+
 
 
 

@@ -245,6 +245,19 @@ class BookooBleClient:
             0.0,
         )
 
+    async def send_touch_guard(self, enabled: bool) -> bool:
+        """Sets BOOKOO Mini v1.5.1+ touch guard (0x10: guards short-hold mode switch & power-off)."""
+        flag = bool(enabled)
+        ok = self._enqueue(
+            f"TOUCH_GUARD({'ON' if flag else 'OFF'})",
+            bookoo.cmd_set_touch_guard(flag),
+            0.0,
+        )
+        if ok:
+            self._session.bookoo_touch_guard = flag
+            self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.15)
+        return ok
+
     async def send_shutdown(self) -> bool:
         self._shutdown_requested_at = time.monotonic()
         model = self._session.bookoo_model

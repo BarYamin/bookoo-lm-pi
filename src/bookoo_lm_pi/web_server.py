@@ -99,6 +99,7 @@ class PortalCallbacks:
     set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_smoothing: Optional[Callable[[bool], Awaitable[bool]]] = None
     set_bookoo_fast_startup: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_bookoo_touch_guard: Optional[Callable[[bool], Awaitable[bool]]] = None
     shutdown_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     refresh_bookoo_mode: Optional[Callable[[], Awaitable[bool]]] = None
     switch_bookoo_mode: Optional[Callable[[int, Optional[int]], Awaitable[bool]]] = None
@@ -526,10 +527,18 @@ class WebPortalServer:
                 resp["fast_startup"] = flag
                 resp["ok"] = resp["ok"] and ok
                 applied = True
+            if "touch_guard" in req:
+                if self._cb.set_bookoo_touch_guard is None:
+                    return self._json_err("501 Not Implemented", "Touch guard control unavailable")
+                flag = bool(req.get("touch_guard"))
+                ok = await self._cb.set_bookoo_touch_guard(flag)
+                resp["touch_guard"] = flag
+                resp["ok"] = resp["ok"] and ok
+                applied = True
             if not applied:
                 return self._json_err(
                     "400 Bad Request",
-                    "Specify at least one of flow_smoothing, buzzer_level, standby_minutes, or fast_startup",
+                    "Specify at least one of flow_smoothing, buzzer_level, standby_minutes, fast_startup, or touch_guard",
                 )
             return self._json_ok(resp)
 
@@ -834,6 +843,7 @@ class WebPortalServer:
             bookoo.get("buzzer_level"),
             bookoo.get("flow_smoothing"),
             bookoo.get("fast_startup"),
+            bookoo.get("touch_guard"),
             bookoo.get("model"),
             bookoo.get("firmware_raw"),
             bookoo.get("firmware_version"),

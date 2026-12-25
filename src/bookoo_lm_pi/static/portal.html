@@ -18,7 +18,8 @@
   <nav class="tabs" role="tablist" aria-label="Bridge sections">
     <button class="tab-btn active" role="tab" aria-selected="true" data-tab="live" onclick="switchTab('live')">Live</button>
     <button class="tab-btn" role="tab" aria-selected="false" data-tab="scale" onclick="switchTab('scale')">Scale<span class="tab-dot" id="scaleTabDot"></span></button>
-    <button class="tab-btn" role="tab" aria-selected="false" data-tab="brew" onclick="switchTab('brew')">Brew &amp; Bridge</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="brew" onclick="switchTab('brew')">Brew</button>
+    <button class="tab-btn" role="tab" aria-selected="false" data-tab="labs" onclick="switchTab('labs')">Labs<span class="tab-dot" id="labsTabDot"></span></button>
     <button class="tab-btn" role="tab" aria-selected="false" data-tab="system" onclick="switchTab('system')">System<span class="tab-dot cyan" id="sysTabDot"></span></button>
   </nav>
 
@@ -110,14 +111,14 @@
       </div>
       <div class="sub" id="scanMsg" style="margin-top:6px"></div>
       <div id="scaleFwSection" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
-          <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:6px">
+          <div style="min-width:0">
             <strong style="font-size:0.86rem" id="scaleFwTitle">Scale Firmware</strong>
             <div class="sub" id="scaleFwSub"></div>
           </div>
-          <div style="display:flex;align-items:center;gap:6px">
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
             <span class="badge" id="scaleFwBadge"></span>
-            <button id="scaleFwCheckBtn" onclick="checkScaleFirmware()" style="flex:0 0 auto;min-width:60px;padding:5px 10px;font-size:0.76rem">Check</button>
+            <button id="scaleFwCheckBtn" onclick="checkScaleFirmware()" style="flex:0 0 auto;min-width:58px;padding:5px 10px;font-size:0.76rem">Check</button>
           </div>
         </div>
         <div class="ota-banner" id="scaleFwBanner">
@@ -176,10 +177,6 @@
       <label class="toggle-row">
         <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
         <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>
-      </label>
-      <label class="toggle-row">
-        <input type="checkbox" id="tapGesturesCheck" onchange="toggleTapGestures(this.checked)" />
-        <span>Platter triple-tap gesture <span class="sub">(emits HA event + 2 beeps; paused while brewing)</span></span>
       </label>
       <label class="toggle-row">
         <input type="checkbox" id="autoTareOnCupCheck" onchange="toggleAutoTareOnCup(this.checked)" />
@@ -263,6 +260,24 @@
     </div>
 
     <div class="card">
+      <h2>Bridge Identity &amp; Standby</h2>
+      <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
+      <div class="inline">
+        <input type="text" id="advName" maxlength="20" placeholder="LMZ-BOOKOO" />
+        <button class="primary" onclick="saveName()">Save</button>
+      </div>
+      <div class="actions">
+        <button id="pairBtn" onclick="togglePairing()">Pairing / Test Mode (3m)</button>
+      </div>
+      <label class="toggle-row">
+        <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
+        <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
+      </label>
+    </div>
+  </section>
+
+  <section class="tab-panel" id="tab-labs" role="tabpanel">
+    <div class="card">
       <div class="shot-hdr">
         <h2>Brew-by-Time</h2>
         <span class="badge fast">EXPERIMENTAL</span>
@@ -290,18 +305,17 @@
     </div>
 
     <div class="card">
-      <h2>Bridge Identity &amp; Standby</h2>
-      <div class="sub" style="margin-bottom:8px">Static Public BLE MAC: <strong id="staticMac" style="color:#fff">--</strong></div>
-      <div class="inline">
-        <input type="text" id="advName" maxlength="20" placeholder="LMZ-BOOKOO" />
-        <button class="primary" onclick="saveName()">Save</button>
+      <div class="shot-hdr">
+        <h2>Scale Labs</h2>
+        <span class="badge fast">EXPERIMENTAL</span>
       </div>
-      <div class="actions">
-        <button id="pairBtn" onclick="togglePairing()">Pairing / Test Mode (3m)</button>
-      </div>
-      <label class="toggle-row">
-        <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
-        <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
+      <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
+        <input type="checkbox" id="tapGesturesCheck" onchange="toggleTapGestures(this.checked)" />
+        <span>Platter triple-tap gesture <span class="sub">(emits HA event + 2 beeps; paused while brewing)</span></span>
+      </label>
+      <label class="toggle-row" id="touchGuardRow">
+        <input type="checkbox" id="touchGuardCheck" onchange="toggleTouchGuard(this.checked)" disabled />
+        <span>Touch Guard <span class="sub" id="touchGuardHint">(Mini v1.5.1+ · guards accidental short-hold mode switch &amp; power-off)</span></span>
       </label>
     </div>
   </section>

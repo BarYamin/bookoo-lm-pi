@@ -106,7 +106,14 @@
   .badge {
     display: inline-block; padding: 3px 9px; border-radius: 999px;
     font-size: 0.74rem; font-weight: 700; letter-spacing: 0.02em;
+    white-space: nowrap; flex-shrink: 0;
     background: #24303a; color: #cfd8dc; border: 1px solid #3a4a58;
+  }
+  .fw-ok {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; border-radius: 50%; flex-shrink: 0;
+    background: #142a1b; border: 1px solid #2e7d32; color: #66bb6a;
+    font-size: 0.78rem; font-weight: 800; line-height: 1;
   }
   .badge.balanced { background: #142a1b; border-color: #2e7d32; color: #a5d6a7; }
   .badge.fast { background: #2b2412; border-color: #8d6e1f; color: var(--amber); }
@@ -171,7 +178,7 @@
   .exp-prog.ready > div { background: var(--green); }
   .tabs {
     position: sticky; top: 8px; z-index: 20;
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px;
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
     padding: 5px; margin-bottom: 14px;
     background: rgba(20, 24, 30, 0.94); backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
@@ -179,9 +186,9 @@
   }
   .tab-btn {
     position: relative; flex: none; min-width: 0; width: 100%;
-    padding: 9px 4px; border: none; border-radius: 10px;
+    padding: 9px 2px; border: none; border-radius: 10px;
     background: transparent; color: var(--muted);
-    font-size: 0.8rem; font-weight: 600; cursor: pointer;
+    font-size: 0.78rem; font-weight: 600; cursor: pointer;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     transition: background 0.15s, color 0.15s;
   }

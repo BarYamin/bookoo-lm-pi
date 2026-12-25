@@ -43,6 +43,7 @@ async def async_setup_entry(
             BookooTapGesturesSwitch(coordinator, entry),
             BookooAutoTareOnCupSwitch(coordinator, entry),
             BookooFastStartupSwitch(coordinator, entry),
+            BookooTouchGuardSwitch(coordinator, entry),
         ]
     )
 
@@ -298,3 +299,34 @@ class BookooFastStartupSwitch(_BookooBaseSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_post(BOOKOO_SETTINGS_PATH, {"fast_startup": False})
+
+
+class BookooTouchGuardSwitch(_BookooBaseSwitch):
+    """Toggles BOOKOO Mini v1.5.1+ Touch Guard (0x10: guards short-hold mode switch & power-off)."""
+
+    _attr_name = "Touch guard (Experimental)"
+    _attr_icon = "mdi:gesture-tap-hold"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "bookoo_touch_guard")
+
+    @property
+    def available(self) -> bool:
+        bk = _bookoo(self.coordinator.data)
+        if not (super().available and bool(bk.get("connected"))):
+            return False
+        return bk.get("touch_guard") is not None or (
+            bk.get("model") == "mini" and int(bk.get("firmware_raw") or 0) >= 151
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        val = _bookoo(self.coordinator.data).get("touch_guard")
+        return bool(val) if val is not None else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(BOOKOO_SETTINGS_PATH, {"touch_guard": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(BOOKOO_SETTINGS_PATH, {"touch_guard": False})

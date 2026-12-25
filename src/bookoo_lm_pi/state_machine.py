@@ -92,6 +92,7 @@ class BridgeSession:
         self.buzzer_level: int | None = None
         self.flow_smoothing: bool | None = None
         self.bookoo_fast_startup: bool | None = None
+        self.bookoo_touch_guard: bool | None = None
         self.bookoo_cmd_notify_subscribed = False
         self.bookoo_cmd_rx_source: str | None = None
         self.bookoo_model: str | None = None
@@ -440,6 +441,8 @@ class BridgeSession:
         self.bookoo_firmware_version = info.version or None
         self.bookoo_firmware_capability = info.capability_flag
         self.bookoo_firmware_extra = info.extra_ascii or None
+        if info.touch_guard is not None:
+            self.bookoo_touch_guard = info.touch_guard
         if info.model_family != "unknown":
             self.bookoo_model = info.model_family
         if info.extra_ascii and len(info.extra_ascii) >= 8 and info.extra_ascii.replace("-", "").isalnum():
@@ -482,6 +485,7 @@ class BridgeSession:
         self.buzzer_level = None
         self.flow_smoothing = None
         self.bookoo_fast_startup = None
+        self.bookoo_touch_guard = None
         self.bookoo_cmd_notify_subscribed = False
         self.bookoo_cmd_rx_source = None
         self.bookoo_model = None

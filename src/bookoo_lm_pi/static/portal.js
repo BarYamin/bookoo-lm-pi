@@ -29,7 +29,7 @@ async function handleAuthExpired() {
   try { await _rawFetch('/api/auth/logout', { method: 'POST' }); } catch (_) {}
   window.location.reload();
 }
-const VALID_TABS = ['live', 'scale', 'brew', 'system'];
+const VALID_TABS = ['live', 'scale', 'brew', 'labs', 'system'];
 function switchTab(tabId) {
   const next = VALID_TABS.includes(tabId) ? tabId : 'live';
   document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -229,14 +229,20 @@ function applyStatus(d) {
       document.getElementById('scaleFwSub').textContent = `Installed ${instTxt} · Latest ${latTxt}${agoTxt}`;
       const fwBadge = document.getElementById('scaleFwBadge');
       if (scaleFw.update_available) {
-        fwBadge.textContent = `v${scaleFw.latest_version} Available`;
+        fwBadge.textContent = `v${scaleFw.latest_version}`;
         fwBadge.className = 'badge fast';
+        fwBadge.title = `Update available: v${scaleFw.latest_version}`;
+        fwBadge.setAttribute('aria-label', `Update available: v${scaleFw.latest_version}`);
       } else if (scaleFw.installed_version && scaleFw.latest_version) {
-        fwBadge.textContent = 'Up to date';
-        fwBadge.className = 'badge balanced';
+        fwBadge.textContent = '✓';
+        fwBadge.className = 'fw-ok';
+        fwBadge.title = 'Up to date';
+        fwBadge.setAttribute('aria-label', 'Up to date');
       } else {
-        fwBadge.textContent = scaleFw.checking ? 'Checking...' : 'Unknown';
+        fwBadge.textContent = scaleFw.checking ? '…' : '?';
         fwBadge.className = 'badge';
+        fwBadge.title = scaleFw.checking ? 'Checking...' : 'Unknown';
+        fwBadge.setAttribute('aria-label', fwBadge.title);
       }
       const chkBtn = document.getElementById('scaleFwCheckBtn');
       if (chkBtn) chkBtn.disabled = !!scaleFw.checking;
@@ -275,6 +281,25 @@ function applyStatus(d) {
       const fsSel = document.getElementById('fastStartupSel');
       if (hasFastStartup && fsSel && d.bookoo.fast_startup !== null && d.bookoo.fast_startup !== undefined && document.activeElement !== fsSel) {
         fsSel.value = d.bookoo.fast_startup ? '1' : '0';
+      }
+    }
+    const tgChk = document.getElementById('touchGuardCheck');
+    const tgHint = document.getElementById('touchGuardHint');
+    const hasTouchGuard = bkConn && (
+      d.bookoo.touch_guard !== null && d.bookoo.touch_guard !== undefined
+      || (d.bookoo.model === 'mini' && (d.bookoo.firmware_raw || 0) >= 151)
+    );
+    if (tgChk) {
+      tgChk.disabled = !hasTouchGuard;
+      if (d.bookoo.touch_guard !== null && d.bookoo.touch_guard !== undefined) {
+        tgChk.checked = !!d.bookoo.touch_guard;
+      } else if (!bkConn) {
+        tgChk.checked = false;
+      }
+      if (tgHint) {
+        tgHint.textContent = hasTouchGuard
+          ? '(Mini v1.5.1+ · guards accidental short-hold mode switch & power-off)'
+          : (bkConn ? '(requires BOOKOO Mini v1.5.1+)' : '(connect BOOKOO Mini v1.5.1+ to configure)');
       }
     }
     const bkModeSec = document.getElementById('bkModeSection');
@@ -340,6 +365,8 @@ function applyStatus(d) {
     const bbtChk = document.getElementById('bbtEnableCheck');
     bbtChk.disabled = !bbtReady;
     bbtChk.checked = bbtReady && !!d.mini.brew_by_time_enabled;
+    const labsTabDot = document.getElementById('labsTabDot');
+    if (labsTabDot) labsTabDot.classList.toggle('show', bbtReady && !!d.mini.brew_by_time_enabled);
     const doseTxt = (d.mini.target_dose_g !== null && d.mini.target_dose_g !== undefined)
       ? `(active Dose ${Number(d.mini.target_dose_g).toFixed(1)}g)`
       : (d.mini.connected ? "(select Dose 1 or 2 — Continuous won't auto-stop)" : '');
@@ -1152,6 +1179,16 @@ async function setFastStartup(rawVal) {
   });
   const d = await r.json();
   toast(d.ok ? (enabled ? 'Power-on set to Short press' : 'Power-on set to Long press') : 'BOOKOO not connected');
+  poll();
+}
+
+async function toggleTouchGuard(enabled) {
+  const r = await fetch('/api/bookoo/settings', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ touch_guard: !!enabled })
+  });
+  const d = await r.json();
+  toast(d.ok ? (enabled ? 'Touch Guard enabled on scale' : 'Touch Guard disabled on scale') : 'BOOKOO not connected');
   poll();
 }
 

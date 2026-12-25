@@ -62,6 +62,13 @@ class BookooFirmwareInfo:
     def is_ultra_modern(self) -> bool:
         return self.model_family == "ultra" and self.raw_u16 >= 320
 
+    @property
+    def touch_guard(self) -> bool | None:
+        """BOOKOO Mini >= V1.5.1 reports touch_guard (0/1) in byte 18 of 03 0C."""
+        if self.model_family == "mini" and self.raw_u16 >= 151 and self.capability_flag in (0, 1):
+            return bool(self.capability_flag)
+        return None
+
 
 @dataclass(frozen=True)
 class BookooUltraFeatureInfo:
@@ -390,6 +397,11 @@ def cmd_set_auto_stop_legacy(condition: int) -> bytes:
 def cmd_set_auto_stop_modern(target_mode: int, condition: int) -> bytes:
     """Set auto-stop condition for Ultra >= V4.0.0 (0x0B: mode 1=timing/2=ratio, cond 0..2)."""
     return _command(0x0B, 1 if int(target_mode) == 1 else 2, max(0, min(2, int(condition))))
+
+
+def cmd_set_touch_guard(enabled: bool) -> bytes:
+    """Set BOOKOO Mini >= V1.5.1 touch guard (0x10: 0=off, 1=on; guards short-hold mode/power)."""
+    return _command(0x10, 0x01 if enabled else 0x00, 0x00)
 
 
 def cmd_get_fast_startup() -> bytes:
