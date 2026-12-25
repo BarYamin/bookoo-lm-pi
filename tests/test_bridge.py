@@ -2410,10 +2410,7 @@ async def test_diagnostics_export_and_log_download_ui() -> None:
         clear_logs=lambda: None,
         get_diagnostics=_fake_diag,
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        free_port = sock.getsockname()[1]
-    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=free_port)
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
     st, _, raw = await srv._dispatch("GET", "/api/diagnostics?note=pi%20dump", b"")
     assert st == "200 OK"
     assert json.loads(raw.decode("utf-8"))["tester_note"] == "pi dump"
@@ -4685,7 +4682,10 @@ async def test_live_sse_wakes_immediately_when_scale_connected() -> None:
         stop_pairing=_noop,
         clear_logs=lambda: None,
     )
-    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=free_port)
     port = await srv.start()
     assert port is not None
     try:
