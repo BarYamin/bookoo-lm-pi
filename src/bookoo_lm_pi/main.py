@@ -470,7 +470,12 @@ async def run_daemon(
     bookoo_client.start()
     await web_server.start()
     ota.start_polling()
-    log.info("BOOKOO <-> Linea Mini bridge running (adapter=%s, name=%s)", adapter, lm_server.advertise_name)
+    try:
+        from importlib.metadata import version as _pkg_ver
+        _ble_deps = f"bleak={_pkg_ver('bleak')}, dbus-fast={_pkg_ver('dbus-fast')}"
+    except Exception:
+        _ble_deps = "bleak=?, dbus-fast=?"
+    log.info("BOOKOO <-> Linea Mini bridge running (adapter=%s, name=%s, %s)", adapter, lm_server.advertise_name, _ble_deps)
 
     try:
         await stop_event.wait()

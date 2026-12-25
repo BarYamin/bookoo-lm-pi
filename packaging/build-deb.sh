@@ -103,7 +103,7 @@ if [[ ! -d "${INSTALL_DIR}/.venv" ]]; then
   python3 -m venv "${INSTALL_DIR}/.venv"
 fi
 "${INSTALL_DIR}/.venv/bin/pip" install --upgrade pip >/dev/null
-"${INSTALL_DIR}/.venv/bin/pip" install --no-cache-dir "${INSTALL_DIR}"
+"${INSTALL_DIR}/.venv/bin/pip" install --no-cache-dir --upgrade "${INSTALL_DIR}"
 
 if [[ -d /run/systemd/system ]]; then
   systemctl daemon-reload

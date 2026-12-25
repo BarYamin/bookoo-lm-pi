@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Updated BLE runtime dependencies:** Widened `bleak` (`>=0.22.0,<4.0`) and `dbus-fast` (`>=2.21.0,<6.0`) together (Dependabot #4 & #5), enabled `pip install --upgrade` in `.deb` `postinst` so upgrades refresh venv dependencies cleanly, and logged installed `bleak`/`dbus-fast` versions at startup.
+- **GitHub Actions updated to Node 24:** Bumped `actions/checkout` (`v7.0.1`), `actions/setup-python` (`v7.1.0`), and `actions/upload-artifact` (`v7.0.2`) (Dependabot #1–#3).
+
 ## [1.5.30] - 2026-12-24
 
 ### Added
