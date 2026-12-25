@@ -500,6 +500,7 @@ async def run_daemon(
         port=web_port,
         auth=portal_auth,
     )
+    bookoo_client.on_live_update = web_server.notify_update
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

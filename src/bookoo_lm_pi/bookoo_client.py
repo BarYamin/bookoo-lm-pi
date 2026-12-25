@@ -122,6 +122,7 @@ class BookooBleClient:
         self._mode_info_seq: int = 0
         self._mode_poll_after_seq: int = -1
         self.on_firmware_updated: Optional[Callable[[Optional[str], Optional[int], Optional[str]], None]] = None
+        self.on_live_update: Optional[Callable[[], None]] = None
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -798,6 +799,8 @@ class BookooBleClient:
         if self._session.consume_auto_tare():
             if self._enqueue("AUTO_TARE", bookoo.cmd_tare(), 0.0):
                 self._last_tare_tx_at = time.monotonic()
+        if self.on_live_update is not None:
+            self.on_live_update()
         return triggered_first_drop
 
     def _handle_cmd_notify(self, raw: bytes, source: str = "0xFF12") -> None:
@@ -950,6 +953,8 @@ class BookooBleClient:
             self._sn_probed = False
             self._fast_startup_probed = False
             self._session.mark_bookoo_disconnected()
+            if self.on_live_update is not None:
+                self.on_live_update()
             disconnected.set()
 
         def _on_notify(_: object, data: bytearray) -> None:

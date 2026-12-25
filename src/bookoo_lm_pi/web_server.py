@@ -142,6 +142,12 @@ class WebPortalServer:
         self._started_at = time.monotonic()
         self._stopping = False
         self._sse_writers: set[asyncio.StreamWriter] = set()
+        self._sse_wake_events: set[asyncio.Event] = set()
+
+    def notify_update(self) -> None:
+        """Wakes active live SSE streams immediately when new scale or bridge data arrives."""
+        for evt in list(self._sse_wake_events):
+            evt.set()
 
     async def start(self) -> Optional[int]:
         if self._requested_port <= 0:
@@ -167,6 +173,7 @@ class WebPortalServer:
 
     async def stop(self) -> None:
         self._stopping = True
+        self.notify_update()
         for writer in list(self._sse_writers):
             try:
                 writer.close()
@@ -922,7 +929,10 @@ class WebPortalServer:
 
         peer = writer.get_extra_info("peername")
         peer_str = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) and len(peer) >= 2 else str(peer)
+        wake_evt = asyncio.Event()
         self._sse_writers.add(writer)
+        if include_live:
+            self._sse_wake_events.add(wake_evt)
         log.info("SSE client connected (%s, active=%d%s)", peer_str, len(self._sse_writers), ", live" if include_live else "")
         try:
             writer.write(header)
@@ -933,9 +943,11 @@ class WebPortalServer:
             last_heartbeat_sent = time.monotonic()
 
             while not self._stopping and not writer.is_closing():
+                wake_evt.clear()
                 now = time.monotonic()
                 snap = self._build_event_snapshot(include_uptime=False, include_live=include_live)
                 key = self._event_change_key(snap)
+                bookoo_connected = bool((snap.get("bookoo") or {}).get("connected"))
                 timer_running = bool((snap.get("mini") or {}).get("timer_running"))
                 live_active = bool(snap.get("active_shot")) or timer_running
 
@@ -952,13 +964,21 @@ class WebPortalServer:
                     await writer.drain()
                     last_heartbeat_sent = now
 
-                await asyncio.sleep(0.1 if (include_live and live_active) else 0.2)
+                if include_live:
+                    timeout = 0.1 if (bookoo_connected or live_active) else 0.25
+                    try:
+                        await asyncio.wait_for(wake_evt.wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.2)
             if not writer.is_closing():
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
         except (asyncio.CancelledError, ConnectionError, OSError):
             pass
         finally:
+            self._sse_wake_events.discard(wake_evt)
             self._sse_writers.discard(writer)
             log.info("SSE client disconnected (%s, active=%d)", peer_str, len(self._sse_writers))
 

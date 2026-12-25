@@ -10,6 +10,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Dedicated `Labs` tab (Web Portal):** Consolidated experimental features into a 5th top-level **`Labs`** tab (`Live` · `Scale` · `Brew` · `Labs` · `System`), housing **Brew-by-Time**, **Platter triple-tap gesture**, and **Touch Guard (`0x10`)**.
 - **BOOKOO Mini `v1.5.1+` Touch Guard (`0x10` `touch_guard`):** Decodes the scale's live `touch_guard` state from byte `18` of the `03 0C` firmware packet, lets you toggle accidental short-hold protection from **Labs → Scale Labs** (`POST /api/bookoo/settings {"touch_guard": bool}`) and Home Assistant (`Touch guard (Experimental)` switch).
 
+### Changed
+- **Instant event-driven Live SSE whenever BOOKOO is connected:** Wired `WebPortalServer.notify_update()` directly to incoming BOOKOO BLE measurement notifications so `/api/events?live=1` pushes every 10 Hz reading within milliseconds of arrival (even outside active brews, e.g. while dosing or taring), and increased the non-SSE polling fallback (e.g. HA sidebar proxy) from `800 ms` to `150 ms` whenever the scale is connected.
+
 ### Fixed
 - **Scale firmware up-to-date indicator:** Replaced the wrapping `"Up to date"` pill next to **Check** with a compact circular green **`✓`** indicator (and `white-space: nowrap` on version pills) so the firmware row stays crisp on narrow mobile screens.
 

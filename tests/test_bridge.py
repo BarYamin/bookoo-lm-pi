@@ -4653,6 +4653,68 @@ async def test_bookoo_touch_guard_and_labs_tab() -> None:
     assert "fw-ok" in PORTAL_HTML
 
 
+@pytest.mark.asyncio
+async def test_live_sse_wakes_immediately_when_scale_connected() -> None:
+    """Live SSE (/api/events?live=1) wakes immediately via notify_update() even when not brewing."""
+    import json
+    import time
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    state = {"grams": 0.0}
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {
+            "bookoo": {"connected": True, "fresh": True, "grams": state["grams"], "flow_gps": 0.0, "battery": 90},
+            "mini": {"connected": False, "timer_running": False},
+            "logs": [],
+        },
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    port = await srv.start()
+    assert port is not None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /api/events?live=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        await writer.drain()
+
+        async def _read_event() -> dict:
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                if line.startswith(b"data: "):
+                    return json.loads(line[6:].decode())
+
+        first = await _read_event()
+        assert first["bookoo"]["grams"] == 0.0
+
+        # Mutate scale weight while NOT brewing and trigger notify_update(); must push well under 80 ms
+        await asyncio.sleep(0.01)
+        state["grams"] = 18.42
+        t0 = time.monotonic()
+        srv.notify_update()
+        second = await _read_event()
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert second["bookoo"]["grams"] == 18.42
+        assert elapsed_ms < 80.0
+
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await srv.stop()
+
+
+
 
 
 

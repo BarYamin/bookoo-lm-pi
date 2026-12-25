@@ -120,6 +120,7 @@ function syncUptime(version, uptimeSec) {
 }
 
 let _activeBrewLive = false;
+let _bookooConnected = false;
 let _sseConnected = false;
 let _liveRenderMode = false;
 
@@ -172,6 +173,7 @@ function applyStatus(d) {
     }
 
     const bkConn = !!d.bookoo.connected;
+    _bookooConnected = bkConn;
     const relRem = d.bookoo.released_remaining_s || 0;
     releaseActive = relRem > 0;
     document.getElementById('smoothCheck').disabled = !bkConn;
@@ -1806,7 +1808,7 @@ function schedulePollLoop() {
   const isSysTab = document.getElementById('tab-system')?.classList.contains('active');
   const delayMs = _sseConnected
     ? (isSysTab ? 2500 : 8000)
-    : (_activeBrewLive ? 200 : 800);
+    : ((_bookooConnected || _activeBrewLive) ? 150 : 1000);
   setTimeout(async () => {
     if (!_sseConnected || document.getElementById('tab-system')?.classList.contains('active')) {
       await poll();
