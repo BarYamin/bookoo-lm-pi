@@ -19,6 +19,7 @@ from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
 from .hci_monitor import HciDisconnectMonitor
 from .ota_updater import DEFAULT_CHANNEL, DEFAULT_GITHUB_REPO, OtaUpdater, normalize_channel
 from .portal_auth import PortalAuthManager
+from .scale_fw_checker import ScaleFirmwareChecker
 from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
 from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
@@ -146,6 +147,30 @@ async def run_daemon(
     )
     portal_auth = PortalAuthManager(state_dir=state_file.parent)
 
+    def _persist_scale_fw(
+        model: str | None, raw_u16: int | None, version: str | None
+    ) -> None:
+        _update_state(
+            state_file,
+            {
+                "scale_model": model,
+                "scale_firmware_raw": raw_u16,
+                "scale_firmware_version": version,
+            },
+        )
+
+    saved_scale_raw = saved.get("scale_firmware_raw")
+    try:
+        parsed_scale_raw = int(saved_scale_raw) if saved_scale_raw is not None else None
+    except (TypeError, ValueError):
+        parsed_scale_raw = None
+    scale_fw = ScaleFirmwareChecker(
+        initial_model=str(saved.get("scale_model") or "") or None,
+        initial_raw=parsed_scale_raw,
+        initial_version=str(saved.get("scale_firmware_version") or "") or None,
+        on_scale_info_changed=_persist_scale_fw,
+    )
+
     hci_monitor = HciDisconnectMonitor(adapter=adapter)
     bookoo_client = BookooBleClient(
         session=session,
@@ -175,6 +200,14 @@ async def run_daemon(
         exclude_disconnect_mac=lambda: bookoo_client.bound_mac,
     )
     bookoo_client.on_battery_changed = lambda _pct: lm_server.push_status_update()
+    bookoo_client.on_firmware_updated = scale_fw.record_scale_info
+
+    async def _forget_bookoo() -> None:
+        await bookoo_client.forget_scale()
+        scale_fw.clear_scale_info()
+
+    async def _check_scale_fw() -> dict[str, Any]:
+        return await scale_fw.check_now(session.bookoo_model)
 
     def _get_status() -> dict[str, Any]:
         shot_tracker.tick()
@@ -199,6 +232,11 @@ async def run_daemon(
                 "firmware_version": session.bookoo_firmware_version,
                 "firmware_capability": session.bookoo_firmware_capability,
                 "firmware_extra": session.bookoo_firmware_extra,
+                "firmware_update": scale_fw.get_status(
+                    live_model=session.bookoo_model,
+                    live_raw=session.bookoo_firmware_raw,
+                    live_version=session.bookoo_firmware_version,
+                ),
                 "serial_number": session.bookoo_serial_number,
                 "current_mode": session.bookoo_current_mode,
                 "current_mode_label": session.bookoo_current_mode_label,
@@ -414,7 +452,8 @@ async def run_daemon(
             get_status=_get_status,
             scan_bookoo=bookoo_client.scan_nearby,
             bind_bookoo=bookoo_client.bind_scale,
-            forget_bookoo=bookoo_client.forget_scale,
+            forget_bookoo=_forget_bookoo,
+            check_scale_firmware=_check_scale_fw,
             tare_bookoo=_portal_tare,
             tare_start_bookoo=bookoo_client.send_tare_and_start,
             set_bookoo_beep=bookoo_client.send_beep_level,
@@ -470,6 +509,7 @@ async def run_daemon(
     bookoo_client.start()
     await web_server.start()
     ota.start_polling()
+    scale_fw.start_polling()
     try:
         from importlib.metadata import version as _pkg_ver
         _ble_deps = f"bleak={_pkg_ver('bleak')}, dbus-fast={_pkg_ver('dbus-fast')}"
@@ -481,6 +521,7 @@ async def run_daemon(
         await stop_event.wait()
     finally:
         log.info("Shutting down bridge...")
+        await scale_fw.stop_polling()
         await ota.stop_polling()
         await web_server.stop()
         await bookoo_client.stop()

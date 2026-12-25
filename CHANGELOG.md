@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **BOOKOO Scale Firmware Update Notifications (Mini & Ultra):** Polls BOOKOO's official public version endpoints politely (every 6 hours or on demand, IPv4-first with ETag caching) and compares against the scale's reported `0xFF12` firmware version (persisted across disconnects/reboots). Displays an update banner with English release notes on the Web Portal **Scale** tab (next to **Release BOOKOO (5 min)** for safe updating in the official BOOKOO N app) and exposes a native read-only Home Assistant `update` entity (`Scale firmware`).
+
 ### Security
 - **Zero-plaintext Challenge-Response & Per-Request `Bookoo-HMAC` auth (Web Portal & Home Assistant):** Replaced plaintext `Authorization: Bearer` tokens and plaintext login/password-change payloads with single-use challenge-response (`GET /api/auth/challenge`) and replay-proof per-request `Bookoo-HMAC` request signing (`METHOD`, `PATH`, `±60 s` timestamp, single-use `nonce`, and `SHA-256(body)`). Browser sessions derive a per-session signing key locally (never sent over the wire) and restrict the `HttpOnly` cookie to the static HTML shell so stolen cookies cannot call `/api/*`. Plaintext `Bearer` and plaintext login are now rejected.
 

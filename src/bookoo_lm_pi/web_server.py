@@ -374,6 +374,7 @@ class PortalCallbacks:
     set_bookoo_ultra_auto_stop: Optional[Callable[[int, int], Awaitable[bool]]] = None
     release_bookoo: Optional[Callable[[float], Awaitable[int]]] = None
     resume_bookoo: Optional[Callable[[], Awaitable[None]]] = None
+    check_scale_firmware: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     ota_set_channel: Optional[Callable[[str], Awaitable[str]]] = None
     ota_github_check: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
     ota_github_install: Optional[Callable[[], Awaitable[dict[str, Any]]]] = None
@@ -681,6 +682,25 @@ PORTAL_HTML = """<!doctype html>
         </div>
       </div>
       <div class="sub" id="scanMsg" style="margin-top:6px"></div>
+      <div id="scaleFwSection" style="display:none;margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+          <div>
+            <strong style="font-size:0.86rem" id="scaleFwTitle">Scale Firmware</strong>
+            <div class="sub" id="scaleFwSub"></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="badge" id="scaleFwBadge"></span>
+            <button id="scaleFwCheckBtn" onclick="checkScaleFirmware()" style="flex:0 0 auto;min-width:60px;padding:5px 10px;font-size:0.76rem">Check</button>
+          </div>
+        </div>
+        <div class="ota-banner" id="scaleFwBanner">
+          <div id="scaleFwBannerMsg"></div>
+          <details id="scaleFwNotesWrap" style="display:none;margin-top:6px">
+            <summary style="cursor:pointer;font-weight:600">Release notes</summary>
+            <pre id="scaleFwNotes" style="margin:6px 0 0;white-space:pre-wrap;font-family:inherit;font-size:0.78rem;line-height:1.45;color:#e6edf3"></pre>
+          </details>
+        </div>
+      </div>
       <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
         <div class="sub" style="margin-bottom:6px">
           Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
@@ -1119,8 +1139,55 @@ async function poll() {
         : (d.bookoo.bound_mac ? `Waiting for ${d.bookoo.bound_mac}...` : 'No scale paired — click Scan BOOKOO to choose one'));
     const pairShortcut = document.getElementById('pairShortcut');
     if (pairShortcut) pairShortcut.style.display = d.bookoo.bound_mac ? 'none' : 'inline-block';
+    const scaleFw = d.bookoo.firmware_update || null;
+    const scaleFwAvail = !!(scaleFw && scaleFw.update_available);
     const scaleTabDot = document.getElementById('scaleTabDot');
-    if (scaleTabDot) scaleTabDot.classList.toggle('show', releaseActive || d.bookoo.bbw_compatible_mode === false);
+    if (scaleTabDot) scaleTabDot.classList.toggle('show', releaseActive || scaleFwAvail || d.bookoo.bbw_compatible_mode === false);
+    const scaleFwSec = document.getElementById('scaleFwSection');
+    if (scaleFwSec && scaleFw && (scaleFw.installed_version || scaleFw.latest_version)) {
+      scaleFwSec.style.display = 'block';
+      const mdl = scaleFw.model === 'ultra' ? 'BOOKOO Ultra' : (scaleFw.model === 'mini' ? 'BOOKOO Mini' : 'BOOKOO Scale');
+      document.getElementById('scaleFwTitle').textContent = `${mdl} Firmware`;
+      const instTxt = scaleFw.installed_version ? `v${scaleFw.installed_version}` : 'unknown';
+      const latTxt = scaleFw.latest_version ? `v${scaleFw.latest_version}` : 'not checked yet';
+      const agoTxt = (scaleFw.last_checked_ago_s !== null && scaleFw.last_checked_ago_s !== undefined)
+        ? ` · checked ${fmtUptime(scaleFw.last_checked_ago_s)} ago` : '';
+      document.getElementById('scaleFwSub').textContent = `Installed ${instTxt} · Latest ${latTxt}${agoTxt}`;
+      const fwBadge = document.getElementById('scaleFwBadge');
+      if (scaleFw.update_available) {
+        fwBadge.textContent = `v${scaleFw.latest_version} Available`;
+        fwBadge.className = 'badge fast';
+      } else if (scaleFw.installed_version && scaleFw.latest_version) {
+        fwBadge.textContent = 'Up to date';
+        fwBadge.className = 'badge balanced';
+      } else {
+        fwBadge.textContent = scaleFw.checking ? 'Checking...' : 'Unknown';
+        fwBadge.className = 'badge';
+      }
+      const chkBtn = document.getElementById('scaleFwCheckBtn');
+      if (chkBtn) chkBtn.disabled = !!scaleFw.checking;
+      const fwBanner = document.getElementById('scaleFwBanner');
+      if (scaleFw.update_available) {
+        fwBanner.className = 'ota-banner show';
+        document.getElementById('scaleFwBannerMsg').textContent =
+          `Update available: v${scaleFw.installed_version} → v${scaleFw.latest_version}. Click "Release BOOKOO (5 min)" below and update via the official BOOKOO N app.`;
+        const notesWrap = document.getElementById('scaleFwNotesWrap');
+        if (scaleFw.release_notes) {
+          notesWrap.style.display = 'block';
+          document.getElementById('scaleFwNotes').textContent = scaleFw.release_notes;
+        } else {
+          notesWrap.style.display = 'none';
+        }
+      } else if (scaleFw.last_error) {
+        fwBanner.className = 'ota-banner show err';
+        document.getElementById('scaleFwBannerMsg').textContent = `Firmware check error: ${scaleFw.last_error}`;
+        document.getElementById('scaleFwNotesWrap').style.display = 'none';
+      } else {
+        fwBanner.className = 'ota-banner';
+      }
+    } else if (scaleFwSec) {
+      scaleFwSec.style.display = 'none';
+    }
     document.getElementById('autoCompatibleModeCheck').checked = d.bookoo.auto_compatible_mode !== false;
     document.getElementById('tapGesturesCheck').checked = d.bookoo.tap_gestures_enabled !== false;
     document.getElementById('autoTareOnCupCheck').checked = d.bookoo.auto_tare_on_cup !== false;
@@ -2390,6 +2457,29 @@ async function openRawLogs() {
   }
 }
 
+async function checkScaleFirmware() {
+  const btn = document.getElementById('scaleFwCheckBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/bookoo/firmware/check', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      toast(d.error || 'Scale firmware check failed');
+    } else if (d.update_available) {
+      toast(`Scale firmware v${d.latest_version} available!`);
+    } else if (d.latest_version) {
+      toast(`Scale firmware is up to date (v${d.latest_version})`);
+    } else {
+      toast('Connect scale once to detect model & firmware');
+    }
+  } catch (e) {
+    toast('Scale firmware check error');
+  } finally {
+    if (btn) btn.disabled = false;
+    poll();
+  }
+}
+
 async function copyLogs() {
   const txt = document.getElementById('logBox').textContent || '';
   if (!txt) { toast('Log is empty'); return; }
@@ -2929,6 +3019,12 @@ class WebPortalServer:
                 return self._json_err("400 Bad Request", "arg1 and arg2 must be integers 0..255")
             ok = await self._cb.set_bookoo_mode_visibility(arg1, arg2)
             return self._json_ok({"ok": ok, "arg1": arg1, "arg2": arg2})
+
+        if method == "POST" and path == "/api/bookoo/firmware/check":
+            if self._cb.check_scale_firmware is None:
+                return self._json_err("501 Not Implemented", "Scale firmware check unavailable")
+            info = await self._cb.check_scale_firmware()
+            return self._json_ok(info)
 
         if method == "POST" and path == "/api/bookoo/ultra":
             req = self._parse_json(body)

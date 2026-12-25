@@ -172,18 +172,29 @@ def _scale_mode_attrs(data: dict[str, Any]) -> dict[str, Any]:
 def _scale_firmware_value(data: dict[str, Any]) -> str | None:
     bookoo = _bookoo(data)
     ver = bookoo.get("firmware_version")
-    return str(ver) if ver else None
+    if ver:
+        return str(ver)
+    fw = bookoo.get("firmware_update")
+    if isinstance(fw, dict) and fw.get("installed_version"):
+        return str(fw["installed_version"])
+    return None
 
 
 def _scale_firmware_attrs(data: dict[str, Any]) -> dict[str, Any]:
     bookoo = _bookoo(data)
+    fw = bookoo.get("firmware_update")
+    fw_dict = fw if isinstance(fw, dict) else {}
     return {
-        "model": bookoo.get("model"),
+        "model": bookoo.get("model") or fw_dict.get("model"),
         "serial_number": bookoo.get("serial_number"),
-        "firmware_raw": bookoo.get("firmware_raw"),
+        "firmware_raw": bookoo.get("firmware_raw") or fw_dict.get("installed_raw"),
         "firmware_capability": bookoo.get("firmware_capability"),
         "cmd_rx_source": bookoo.get("cmd_rx_source"),
         "ultra": bookoo.get("ultra"),
+        "latest_version": fw_dict.get("latest_version"),
+        "update_available": fw_dict.get("update_available"),
+        "last_checked_ago_s": fw_dict.get("last_checked_ago_s"),
+        "update_source": fw_dict.get("source"),
     }
 
 

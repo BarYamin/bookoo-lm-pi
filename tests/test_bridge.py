@@ -4139,6 +4139,149 @@ globalThis.localStorage = {{
     assert mgr.verify_hmac_request("POST", "/api/config?x=1", body_str.encode("utf-8"), {"authorization": out["hdr"]}) is False
 
 
+def _build_synthetic_dfu_zip(fw_version: int) -> bytes:
+    import io
+    import zipfile
+
+    def _varint(n: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    def _len_field(fn: int, payload: bytes) -> bytes:
+        return bytes([(fn << 3) | 2]) + _varint(len(payload)) + payload
+
+    # InitCommand.fw_version (field 1, varint)
+    init_cmd = bytes([(1 << 3) | 0]) + _varint(fw_version)
+    # Command.init (field 2, bytes)
+    cmd = _len_field(2, init_cmd)
+    # SignedCommand.command (field 1, bytes)
+    signed = _len_field(1, cmd)
+    # Packet.signed_command (field 2, bytes)
+    pkt = _len_field(2, signed)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("application.dat", pkt)
+        zf.writestr("manifest.json", '{"manifest":{"application":{"dat_file":"application.dat"}}}')
+    return buf.getvalue()
+
+
+async def test_scale_firmware_checker_mini_ultra_etag_and_portal_endpoint() -> None:
+    import json
+    from bookoo_lm_pi.scale_fw_checker import (
+        MINI_VERSION_API_URL,
+        ScaleFirmwareChecker,
+        ULTRA_DFU_ZIP_URL,
+        _https_get_ipv4,
+        parse_dfu_fw_version,
+    )
+    from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
+
+    # 1. Host allow-list rejects untrusted URLs
+    with pytest.raises(ValueError, match="Disallowed"):
+        _https_get_ipv4("https://evil.example.com/firmware.zip", 1024)
+
+    # 2. Synthetic Nordic DFU protobuf parsing matches 151 & 405
+    ultra_zip = _build_synthetic_dfu_zip(405)
+    assert parse_dfu_fw_version(ultra_zip) == 405
+    assert parse_dfu_fw_version(_build_synthetic_dfu_zip(151)) == 151
+
+    # 3. Mini JSON API + update detection (1.4.3 -> 1.5.1) + Ultra 304 ETag caching
+    now = [500.0]
+    calls: list[tuple[str, str | None]] = []
+    persisted: list[tuple[str | None, int | None, str | None]] = []
+
+    def _fake_fetch(url: str, max_bytes: int, *, etag=None, last_modified=None, timeout=10.0):
+        calls.append((url, etag))
+        if url == MINI_VERSION_API_URL:
+            body = json.dumps(
+                {
+                    "success": True,
+                    "data": [
+                        {
+                            "device": "weight",
+                            "version": "v1.5.1",
+                            "content_en": "## New Features\n1. Faster taring.",
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            return 200, body, {}
+        if url == ULTRA_DFU_ZIP_URL:
+            if etag == '"etag-405"':
+                return 304, b"", {"etag": '"etag-405"'}
+            return 200, ultra_zip, {"etag": '"etag-405"', "last-modified": "Thu, 17 Dec 2026 02:35:00 GMT"}
+        return 404, b"", {}
+
+    checker = ScaleFirmwareChecker(
+        initial_model="mini",
+        initial_raw=143,
+        initial_version="1.4.3",
+        on_scale_info_changed=lambda m, r, v: persisted.append((m, r, v)),
+        fetcher=_fake_fetch,
+        clock=lambda: now[0],
+    )
+    st = await checker.check_now()
+    assert st["model"] == "mini"
+    assert st["installed_version"] == "1.4.3"
+    assert st["latest_version"] == "1.5.1"
+    assert st["latest_raw"] == 151
+    assert st["update_available"] is True
+    assert "Faster taring" in (st["release_notes"] or "")
+    assert st["source"] == "bookoo_api"
+
+    # Once scale updates to 1.5.1, update_available flips to False and persists
+    checker.record_scale_info("mini", 151, "1.5.1")
+    assert persisted[-1] == ("mini", 151, "1.5.1")
+    st2 = checker.get_status()
+    assert st2["update_available"] is False
+
+    # Ultra scale 4.0.0 -> 4.0.5 via DFU zip, then 304 ETag hit preserves cached 4.0.5
+    checker.record_scale_info("ultra", 400, "4.0.0")
+    st_u1 = await checker.check_now("ultra")
+    assert st_u1["latest_version"] == "4.0.5"
+    assert st_u1["latest_raw"] == 405
+    assert st_u1["update_available"] is True
+    assert st_u1["source"] == "bookoo_dfu"
+
+    now[0] += 100.0
+    st_u2 = await checker.check_now("ultra")
+    assert calls[-1] == (ULTRA_DFU_ZIP_URL, '"etag-405"')
+    assert st_u2["latest_version"] == "4.0.5"
+    assert st_u2["last_checked_ago_s"] == 0
+
+    # 4. Web Portal POST /api/bookoo/firmware/check endpoint works
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {"firmware_update": checker.get_status()}, "mini": {}, "logs": []},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+        check_scale_firmware=lambda: checker.check_now("ultra"),
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    http_st, _, raw = await srv._dispatch("POST", "/api/bookoo/firmware/check", b"")
+    assert http_st == "200 OK"
+    resp = json.loads(raw.decode("utf-8"))
+    assert resp["latest_version"] == "4.0.5"
+    assert resp["update_available"] is True
+
+
 
 
 

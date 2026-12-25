@@ -114,6 +114,7 @@ class BookooBleClient:
         self._unexpected_drop_at: Optional[float] = None
         self._reconnect_attempt_num: int = 0
         self._scan_pause_logged_until: float = 0.0
+        self.on_firmware_updated: Optional[Callable[[Optional[str], Optional[int], Optional[str]], None]] = None
 
     @property
     def bound_mac(self) -> Optional[str]:
@@ -758,6 +759,15 @@ class BookooBleClient:
         fw_info = bookoo.parse_firmware_version(raw)
         if fw_info is not None:
             self._session.update_bookoo_firmware_info(fw_info, source=source)
+            if self.on_firmware_updated is not None:
+                try:
+                    self.on_firmware_updated(
+                        self._session.bookoo_model,
+                        self._session.bookoo_firmware_raw,
+                        self._session.bookoo_firmware_version,
+                    )
+                except Exception:
+                    pass
             extra_desc = f", sn/extra='{fw_info.extra_ascii}'" if fw_info.extra_ascii else ""
             log.info(
                 "BOOKOO %s FW_VERSION: %s v%s (raw=0x%04X/%d, cap=%d%s) [%dB: %s]",

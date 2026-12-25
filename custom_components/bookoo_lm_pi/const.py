@@ -17,6 +17,7 @@ PLATFORMS: list[Platform] = [
     Platform.BUTTON,
     Platform.EVENT,
     Platform.IMAGE,
+    Platform.UPDATE,
 ]
 
 STATUS_PATH = "/api/status"
@@ -35,6 +36,7 @@ BOOKOO_RESUME_PATH = "/api/bookoo/resume"
 BOOKOO_MODE_SWITCH_PATH = "/api/bookoo/mode/switch"
 BOOKOO_MODE_VISIBILITY_PATH = "/api/bookoo/mode/visibility"
 BOOKOO_ULTRA_PATH = "/api/bookoo/ultra"
+BOOKOO_FW_CHECK_PATH = "/api/bookoo/firmware/check"
 
 HTTP_TIMEOUT_SECONDS = 10
 SSE_SOCK_READ_TIMEOUT_SECONDS = 45
