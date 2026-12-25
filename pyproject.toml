@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bookoo-lm-pi"
-version = "1.5.33-beta.1"
+version = "1.5.33-beta.2"
 description = "Headless Raspberry Pi Zero 2 W BLE bridge between BOOKOO scale and La Marzocco Linea Mini (LMZ-BOOKOO)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,6 +24,9 @@ bookoo-lm-bridge = "bookoo_lm_pi.main:cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+bookoo_lm_pi = ["static/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

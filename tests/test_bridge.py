@@ -4484,6 +4484,26 @@ async def test_live_10hz_cockpit_active_shot_snapshot_and_sse_isolation(tmp_path
     assert "startLiveStream(" in PORTAL_HTML
 
 
+def test_web_portal_static_assets_packaged_and_valid_js() -> None:
+    import shutil
+    import subprocess
+    from bookoo_lm_pi import web_server as ws
+
+    expected = {"portal.html", "portal.css", "portal.js", "unlock.html", "auth.js"}
+    actual = {p.name for p in ws._STATIC_DIR.iterdir() if p.is_file()}
+    assert expected.issubset(actual)
+    assert "/* __PORTAL_CSS__ */" not in ws.PORTAL_HTML
+    assert "/* __PORTAL_JS__ */" not in ws.PORTAL_HTML
+    assert "/* __AUTH_JS__ */" not in ws.PORTAL_HTML
+    assert "/* __AUTH_JS__ */" not in ws.UNLOCK_HTML
+
+    node = shutil.which("node")
+    if node:
+        for js_name in ("auth.js", "portal.js"):
+            proc = subprocess.run([node, "--check", str(ws._STATIC_DIR / js_name)], text=True, capture_output=True)
+            assert proc.returncode == 0, f"{js_name} syntax error:\n{proc.stderr}"
+
+
 
 
 
