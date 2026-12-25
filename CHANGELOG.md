@@ -6,8 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.31] - 2026-12-25
+
 ### Changed
-- **Updated BLE runtime dependencies:** Widened `bleak` (`>=0.22.0,<4.0`) and `dbus-fast` (`>=2.21.0,<6.0`) together (Dependabot #4 & #5), enabled `pip install --upgrade` in `.deb` `postinst` so upgrades refresh venv dependencies cleanly, and logged installed `bleak`/`dbus-fast` versions at startup.
+- **Updated BLE runtime dependencies:** Widened `bleak` (`>=0.22.0,<4.0`) and `dbus-fast` (`>=2.21.0,<6.0`) together (verified on Pi with `bleak 3.1.0` and `dbus-fast 5.2.0`; supersedes Dependabot #4 & #5), updated `.deb` `postinst` to run `pip install --upgrade --upgrade-strategy eager` so OTA upgrades refresh venv dependencies cleanly, and logged installed `bleak`/`dbus-fast` versions at startup.
 - **GitHub Actions updated to Node 24:** Bumped `actions/checkout` (`v7.0.1`), `actions/setup-python` (`v7.1.0`), and `actions/upload-artifact` (`v7.0.2`) (Dependabot #1–#3).
 
 ## [1.5.30] - 2026-12-24
@@ -57,7 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Home Assistant SSE stability:** Switched the Pi `/api/events` stream to RFC-compliant HTTP/1.1 chunked transfer encoding and updated the HACS coordinator to use a direct `asyncio` TCP stream with cached IPv4 mDNS fallback, resolving 10-second SSE timeouts in Home Assistant Core.
 
-[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.30...HEAD
+[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.31...HEAD
+[1.5.31]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.30...v1.5.31
 [1.5.30]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.29...v1.5.30
 [1.5.29]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.28...v1.5.29
 [1.5.28]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.27...v1.5.28
