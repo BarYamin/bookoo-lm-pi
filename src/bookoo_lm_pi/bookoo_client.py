@@ -14,6 +14,7 @@ from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
 from . import acaia_protocol as acaia
+from . import bluez_recovery
 from . import bookoo_protocol as bookoo
 from .state_machine import BridgeSession
 
@@ -91,6 +92,7 @@ class BookooBleClient:
             on_non_weight_frame=lambda frame: self._handle_cmd_notify(frame, source="0xFF11")
         )
         self._client: Optional[BleakClient] = None
+        self._stale_guard = bluez_recovery.StaleDiscoveryGuard()
         self._cmd_queue: asyncio.Queue[tuple[str, bytes, float]] = asyncio.Queue(maxsize=16)
         self._running = False
         self._scanning = False
@@ -887,6 +889,28 @@ class BookooBleClient:
         log.info("BOOKOO %s RX [%dB]: %s", source, len(raw), hex_str)
 
     async def _connect_and_stream(self, device: BLEDevice | str, *, direct: bool = False) -> None:
+        """One connect/stream cycle, guarded against BlueZ's stale "Connected" state (bluez_recovery.py)."""
+        addr = device.address if isinstance(device, BLEDevice) else str(device)
+        live = self._client
+        if live is None or not live.is_connected:  # no live link of ours: a BlueZ "Connected" is stale
+            try:
+                await bluez_recovery.clear_stale_connection(self._adapter, addr)
+            except Exception as exc:  # a failed check must never block the connect attempt
+                log.warning("BlueZ stale-connection check for %s failed: %s: %s", addr, type(exc).__name__, exc)
+        try:
+            await self._connect_and_stream_once(device, direct=direct)
+        except Exception as exc:
+            try:
+                await self._stale_guard.on_error(exc, self._adapter, addr)
+            except Exception as cleanup_exc:  # never mask the original connect error
+                log.warning("BlueZ recovery for %s failed: %s: %s", addr, type(cleanup_exc).__name__, cleanup_exc)
+            raise
+        else:
+            self._stale_guard.reset()
+        finally:
+            self._client = None  # also after an error mid-session, so the next pre-check runs
+
+    async def _connect_and_stream_once(self, device: BLEDevice | str, *, direct: bool = False) -> None:
         disconnected = asyncio.Event()
         connected_ready = False
         connected_at: Optional[float] = None

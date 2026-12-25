@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import acaia_protocol as acaia
+from . import bluez_watchdog
 from .bluez_gatt import LineaMiniBluezServer
 from .bookoo_client import BookooBleClient
 from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
@@ -500,6 +501,9 @@ async def run_daemon(
     )
 
     stop_event = asyncio.Event()
+    # Started before lm_server registers with bluetoothd: a later bluetoothd restart drops that registration.
+    bluez_watch = bluez_watchdog.BluezRestartWatch(on_restart=stop_event.set)
+    bluez_watch.start()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -530,6 +534,9 @@ async def run_daemon(
         await bookoo_client.stop()
         await lm_server.stop()
         hci_monitor.stop()
+        await bluez_watch.stop()
+    if bluez_watch.restarted:
+        raise SystemExit(bluez_watchdog.EXIT_CODE)  # systemd starts a fresh bridge
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:

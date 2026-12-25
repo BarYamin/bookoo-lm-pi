@@ -60,7 +60,6 @@ EOF
 
 systemctl daemon-reload
 systemctl enable bluetooth
-systemctl restart bluetooth
 
 echo "==> Installing bookoo-lm-pi into ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}" "${STATE_DIR}"
@@ -81,6 +80,10 @@ echo "==> Installing and starting systemd service..."
 cp "${REPO_DIR}/systemd/bookoo-lm-bridge.service" "${SERVICE_FILE}"
 systemctl daemon-reload
 systemctl enable bookoo-lm-bridge.service
+# Restart bluetoothd (new config) only while the bridge is stopped: restarting it under a live scale
+# link can leave BlueZ with a stale "Connected" device (see bluez_recovery.py). Keeps downtime short.
+systemctl stop bookoo-lm-bridge.service 2>/dev/null || true
+systemctl restart bluetooth
 systemctl restart bookoo-lm-bridge.service
 
 sleep 2

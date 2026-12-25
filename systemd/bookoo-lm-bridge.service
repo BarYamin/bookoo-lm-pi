@@ -2,6 +2,9 @@
 Description=BOOKOO <-> La Marzocco Linea Mini BLE Bridge (LMZ-BOOKOO)
 After=bluetooth.target network.target
 Requires=bluetooth.target
+# Never give up restarting: after a bluetoothd restart the bridge exits on purpose (bluez_watchdog.py)
+# and must keep retrying while bluetoothd comes back.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
 
@@ -1514,6 +1515,7 @@ async def test_ota_polling_manual_bypass_and_pull_gating(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux-only AF_UNIX SOCK_SEQPACKET")
 async def test_acquire_notify_direct_socket_delivers_frames_and_cleans_up_on_hup() -> None:
     import os
     from pathlib import Path
@@ -2606,6 +2608,7 @@ def test_empty_flush_auto_resets_timer_while_protecting_real_shots_and_choked_ab
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux-only select.epoll")
 async def test_run_probe_cmd_provides_epollable_stdin_and_strips_ansi() -> None:
     import sys
     from bookoo_lm_pi.diagnostics import _run_probe_cmd
