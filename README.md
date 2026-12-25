@@ -45,7 +45,7 @@ Served directly from the Raspberry Pi at **`http://bookoo-bridge.local`** (zero 
 ### 4-Tab Web Portal (`http://bookoo-bridge.local`)
 Zero external dependencies — served directly from the Pi in a mobile-friendly dark UI:
 - **`Live` tab:** Large real-time weight, flow rate (`g/s`), shot timer, battery %, quick **Tare / Tare + Start / Power Off** buttons, connection status badges, and the **Last Shot & Dial-In** interactive card.
-- **`Scale` tab:** **Scan BOOKOO** & pair/forget, **Release BOOKOO (5 min)** (temporarily pauses bridge reconnect so you can use the official BOOKOO phone app for firmware updates), and full `0xFF12` scale controls.
+- **`Scale` tab:** **Scan BOOKOO** & pair/forget, **Scale Firmware Update** status + release notes (checks BOOKOO's official Mini & Ultra versions), **Release BOOKOO (5 min)** (temporarily pauses bridge reconnect so you can update safely in the official BOOKOO N app), and full `0xFF12` scale controls.
 - **`Brew & Bridge` tab:** Brew automations, Experimental Brew-by-Time, bridge advertised name (`LMZ-BOOKOO`), static MAC readout, **Pairing / Test Mode (3m)**, and Keepalive/Smart Standby toggle.
 - **`System` tab:** 1-click SHA-256 verified GitHub OTA updates (**Stable** / **Beta**), optional **Portal Access Lock** (salted PBKDF2-SHA256 password protection for shared Wi-Fi), scrubbed JSON **Diagnostics Export**, verbose BLE packet logging toggle, and live scrolling log viewer.
 
@@ -59,6 +59,8 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 - **BBW Auto-Guard:** Automatically switches your BOOKOO into BBW-compatible **Timing** mode on connect (and ensures Timing mode is enabled in the scale's mode list) so BBW never silently fails because the scale was left in Auto/Weight mode.
 - **Mode Switcher & Visibility Manager:** Read current mode, switch modes remotely, and enable/disable visible modes on both **BOOKOO Mini** and **BOOKOO Ultra**.
 - **Hardware Settings:** Flow smoothing toggle (turn OFF for lowest BBW lag), buzzer volume (`0–5` on Mini, `0–3` on Ultra FW `>= 4.0.0`), auto-standby timeout (`5–30 min`), and remote power-off (`0x15`, with legacy `0x11` fallback for Mini v1.4.2).
+- **Scale Firmware Update Alerts (Mini & Ultra):** Decodes your scale's `0xFF12` firmware version (persisted across disconnects/reboots), politely checks BOOKOO's official public version endpoints, shows an update banner with English release notes in the **Scale** tab right above **Release BOOKOO (5 min)**, and exposes a native Home Assistant `update` entity.
+- **Fast & Quiet BLE Connection:** Event-driven `BleakScanner` discovery connects the millisecond your scale powers on, suppresses reconnect spam after intentional `0x15` power-off, and sends periodic `0x25` standby keepalives while your Linea Mini is awake and idle.
 - **BOOKOO Ultra Identification & Settings:** Detects Ultra hardware/firmware and exposes weight limit, body color, and auto-stop timing controls.
 
 ### Brew Automations & Platter Gestures
@@ -72,7 +74,7 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 ### Native Home Assistant Integration (HACS)
 - Included directly in `custom_components/bookoo_lm_pi/` (HACS-compatible).
 - Real-time **local-push SSE** (`/api/events`) with automatic IPv4 mDNS fallback.
-- Exposes sensors, binary sensors, switches, select, numbers, buttons, an `event` entity (`Scale tap` → `triple_tap`), an SVG `image` entity (`Last shot curve`), and a built-in interactive Lovelace `bookoo-shot-card`.
+- Exposes sensors, binary sensors, switches, select, numbers, buttons, an `event` entity (`Scale tap` → `triple_tap`), an SVG `image` entity (`Last shot curve`), a read-only `update` entity (`Scale firmware`), and a built-in interactive Lovelace `bookoo-shot-card`.
 
 ---
 
@@ -202,7 +204,7 @@ This repository includes a native local-push Home Assistant integration (`custom
 3. Install **BOOKOO LM Bridge** and **restart Home Assistant**.
 4. Go to **Settings → Devices & Services → Add Integration** → search **BOOKOO LM Bridge**.
 5. Enter your bridge URL (e.g. `http://bookoo-bridge.local` or `http://<PI_IP_ADDRESS>`).
-   - **Portal Password (optional):** Leave blank unless you enabled **Portal Access Lock** on the Pi (in which case enter the same password — Home Assistant sends it via `Authorization: Bearer` on REST & SSE calls).
+   - **Portal Password (optional):** Leave blank unless you enabled **Portal Access Lock** on the Pi (in which case enter the same password — Home Assistant authenticates via zero-plaintext challenge-response & per-request `Bookoo-HMAC` signatures on REST & SSE calls, never sending the password over the network).
    - *(If you enable or change the portal password after already setting up Home Assistant, HA automatically prompts you to re-authenticate — or click **⋮ → Reconfigure** on the **BOOKOO LM Bridge** integration to update the password in place without losing any entities, history, or dashboard cards.)*
 
 ### Exposed Entities
@@ -210,7 +212,7 @@ This repository includes a native local-push Home Assistant integration (`custom
 - **Binary Sensors:** `BOOKOO scale connected`, `Linea Mini connected`, `Brew-by-Weight streaming`, `Shot timer running`, `BLE advertising`, `Scale released for official app`, `Scale BBW mode ready`.
 - **Switches:** `Flow smoothing`, `Release scale (5 min)`, `Start timer on 1st drop`, `BBW Auto-Guard`, `Platter tap gestures`, `Auto-tare on glass settled`, `Brew-by-Time (Experimental)`, `Brew-by-Time from 1st drop (Experimental)`.
 - **Select / Numbers / Buttons:** `Scale mode control`, `Buzzer volume`, `Auto-standby timeout`, `1st-drop timer threshold`, `Brew-by-Time target`, `Tare scale`, `Tare + Start timer`, `Power off scale`.
-- **Event & Image:** `Scale tap` (`event_type: triple_tap`) and `Last shot curve` (SVG).
+- **Event, Image & Update:** `Scale tap` (`event_type: triple_tap`), `Last shot curve` (SVG), and `Scale firmware` (read-only firmware update notifications + release notes).
 
 ### Interactive Shot Card (Lovelace)
 The integration automatically registers the `bookoo-shot-card` frontend module. Add a Manual card to any dashboard:
@@ -305,15 +307,15 @@ By default, the Web Portal requires no login for zero-friction home use. If othe
 1. Open **`http://bookoo-bridge.local`** → **System** tab → **Portal Access Lock**.
 2. **Enable Lock:** Enter a new password (min 4 characters) and confirm — your current browser stays signed in automatically while other devices see a dark-mode **Unlock Portal** screen and `/api/*` + `/api/events` SSE return `401 Unauthorized`.
 3. **Update or Remove Lock:** Enter your **Current password** to change the password (revokes all other sessions) or remove the lock completely.
-4. **Home Assistant & API clients:** Enter the same password in the optional **Portal Password** field when adding the HACS integration (or pass `Authorization: Bearer <password>` in custom scripts).
+4. **Home Assistant & API clients:** Enter the same password in the optional **Portal Password** field when adding the HACS integration — Home Assistant derives the `PBKDF2-HMAC-SHA256` key locally from `GET /api/auth/challenge` and signs every request with `Authorization: Bookoo-HMAC` (timestamp + single-use nonce + body hash; plaintext `Bearer` is rejected).
 5. **Forgot your password?** Reset it cleanly over SSH:
    ```bash
    sudo rm -f /var/lib/bookoo-lm-pi/auth.json && sudo systemctl restart bookoo-lm-bridge
    ```
 
 ### Built-In Hardening
-- **Zero plaintext password storage:** Only a random 16-byte salt + `PBKDF2-HMAC-SHA256` (`100,000` iterations) digest is written to root-only `0600` `/var/lib/bookoo-lm-pi/auth.json` — never in `state.json`, logs, or diagnostics exports.
-- **Session & brute-force protection:** Browser logins use `HttpOnly; SameSite=Strict` cookies with per-IP backoff (5 failed attempts → 60 s cooldown).
+- **Zero plaintext passwords at rest or on the wire:** Only a random 16-byte salt + `PBKDF2-HMAC-SHA256` (`100,000` iterations) digest is written to root-only `0600` `/var/lib/bookoo-lm-pi/auth.json`. Both the Web Portal (via zero-dep challenge-response) and Home Assistant never transmit the plaintext password — not even during login or password rotation.
+- **Per-request `Bookoo-HMAC` & replay protection:** Every `/api/*` and `/api/events` request is signed with a `±60 s` timestamp, single-use random nonce (rejected on replay), and `SHA-256` body hash. Browser sessions derive a per-session signing key locally (never sent over HTTP) and restrict the `HttpOnly; SameSite=Strict` cookie to the static HTML shell so stealing the cookie alone cannot call `/api/*`. Per-IP brute-force backoff enforces a 60 s cooldown after 5 failed attempts.
 - **CSRF & browser headers:** All mutating `POST` requests enforce `Sec-Fetch-Site` / `Origin` validation (blocking malicious public websites from triggering bridge actions over LAN), with `CSP`, `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
 - **Fail-closed SHA-256 OTA & installer:** Both `install-deb.sh` and in-app OTA strictly verify `https://github.com/BarYamin/bookoo-lm-pi/releases/download/` URLs and `SHA256SUMS.txt` digests before installing.
 
