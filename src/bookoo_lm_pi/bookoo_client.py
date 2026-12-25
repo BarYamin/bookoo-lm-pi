@@ -26,6 +26,8 @@ DIRECT_CONNECT_AFTER_MISSES = 2
 DIRECT_CONNECT_BACKOFF_SEC = 30.0
 DIRECT_CONNECT_TIMEOUT_SEC = 6.0
 HOT_RECONNECT_LOG_WINDOW_SEC = 120.0
+SHUTDOWN_GRACE_SEC = 15.0
+STANDBY_KEEPALIVE_INTERVAL_SEC = 60.0
 TARE_DEBOUNCE_SEC = 1.8
 TIMER_START_DEBOUNCE_SEC = 2.0
 MIN_WRITE_SPACING_SEC = 0.08
@@ -114,6 +116,10 @@ class BookooBleClient:
         self._unexpected_drop_at: Optional[float] = None
         self._reconnect_attempt_num: int = 0
         self._scan_pause_logged_until: float = 0.0
+        self._shutdown_requested_at: float = 0.0
+        self._last_standby_keepalive_at: float = 0.0
+        self._mode_info_seq: int = 0
+        self._mode_poll_after_seq: int = -1
         self.on_firmware_updated: Optional[Callable[[Optional[str], Optional[int], Optional[str]], None]] = None
 
     @property
@@ -230,6 +236,7 @@ class BookooBleClient:
         )
 
     async def send_shutdown(self) -> bool:
+        self._shutdown_requested_at = time.monotonic()
         model = self._session.bookoo_model
         fw = self._session.bookoo_firmware_raw
         if model == "mini" and fw == 142:
@@ -338,7 +345,8 @@ class BookooBleClient:
             delay,
         )
         if ok:
-            self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.25)
+            self._mode_poll_after_seq = self._mode_info_seq
+            self._enqueue("AUTO_GUARD_GET_MODE(0x0F)", bookoo.cmd_get_mode_config(), 0.35)
         return ok
 
     async def ensure_compatible_mode(self) -> bool:
@@ -567,6 +575,9 @@ class BookooBleClient:
                 since_write = now - self._last_write_at
                 if 0.0 <= since_write < MIN_WRITE_SPACING_SEC:
                     await asyncio.sleep(MIN_WRITE_SPACING_SEC - since_write)
+            if label == "AUTO_GUARD_GET_MODE(0x0F)" and self._mode_info_seq > self._mode_poll_after_seq:
+                log.debug("Skipping redundant %s (scale already pushed fresh MODE_INFO)", label)
+                continue
             client = self._client
             if client is None or not client.is_connected:
                 continue
@@ -576,7 +587,10 @@ class BookooBleClient:
                 self._last_write_at = written_at
                 if label == "TARE":
                     self._last_tare_written_at = written_at
-                log.info("BOOKOO TX %s (%s)", label, payload.hex(" ").upper())
+                if label.startswith("RESET_STANDBY"):
+                    log.debug("BOOKOO TX %s (%s)", label, payload.hex(" ").upper())
+                else:
+                    log.info("BOOKOO TX %s (%s)", label, payload.hex(" ").upper())
             except Exception as exc:
                 log.warning("BOOKOO TX %s failed: %s", label, exc)
 
@@ -685,31 +699,61 @@ class BookooBleClient:
             if self._running:
                 await asyncio.sleep(RECONNECT_DELAY_SEC)
 
+    def _is_intentional_poweroff(
+        self, hci_reason_code: Optional[int], now: Optional[float] = None
+    ) -> bool:
+        """Returns True when the disconnect was caused by scale power-off (HCI 0x15 or our shutdown cmd)."""
+        if hci_reason_code == 0x15:
+            return True
+        ts = time.monotonic() if now is None else now
+        return self._shutdown_requested_at > 0.0 and 0.0 <= (ts - self._shutdown_requested_at) <= SHUTDOWN_GRACE_SEC
+
+    def _should_send_standby_keepalive(self, now: Optional[float] = None) -> bool:
+        """Returns True when connected + Linea Mini awake + firmware supports 0x25/0x12 + interval elapsed."""
+        if not (self._session.subscribed and self._session.paired):
+            return False
+        if self._session.valve_is_open or self._session.timer_running or self._session.awaiting_first_drop:
+            return False
+        model = self._session.bookoo_model
+        fw = self._session.bookoo_firmware_raw or 0
+        supported = (model == "mini" and fw >= 142) or (model == "ultra" and fw >= 401)
+        if not supported:
+            return False
+        ts = time.monotonic() if now is None else now
+        return (ts - self._last_standby_keepalive_at) >= STANDBY_KEEPALIVE_INTERVAL_SEC
+
     async def _discover_once(self) -> Optional[BLEDevice]:
+        """Event-driven BLE discovery: returns immediately the millisecond the bound BOOKOO advertises."""
         if not self._bound_mac:
             return None
+        found_evt = asyncio.Event()
+        matched_device: Optional[BLEDevice] = None
+        matched_rssi: Optional[int] = None
+        seen_addrs: set[str] = set()
+
+        def _on_detect(device: BLEDevice, adv: AdvertisementData) -> None:
+            nonlocal matched_device, matched_rssi
+            if device.address:
+                seen_addrs.add(device.address.upper())
+            if matched_device is None and is_bookoo_advertisement(device, adv, self._bound_mac):
+                matched_device = device
+                matched_rssi = adv.rssi if adv.rssi is not None else -100
+                found_evt.set()
+
         async with self._scan_lock:
             self._scanning = True
             try:
-                found = await BleakScanner.discover(
-                    timeout=SCAN_WINDOW_SEC,
-                    return_adv=True,
-                    adapter=self._adapter,
-                )
+                async with BleakScanner(detection_callback=_on_detect, adapter=self._adapter):
+                    try:
+                        await asyncio.wait_for(found_evt.wait(), timeout=SCAN_WINDOW_SEC)
+                    except asyncio.TimeoutError:
+                        pass
             finally:
                 self._scanning = False
-        self._last_scan_total = len(found)
-        best_device: Optional[BLEDevice] = None
-        best_rssi = -999
-        for device, adv in found.values():
-            if is_bookoo_advertisement(device, adv, self._bound_mac):
-                rssi = adv.rssi if adv.rssi is not None else -100
-                if rssi > best_rssi:
-                    best_rssi = rssi
-                    best_device = device
-        if best_device is not None:
-            self._last_rssi = best_rssi
-        return best_device
+        self._last_scan_total = len(seen_addrs)
+        if matched_device is not None:
+            self._last_rssi = matched_rssi
+        return matched_device
 
     def _handle_measurement(self, m: bookoo.BookooMeasurement) -> bool:
         """Processes a decoded BOOKOO frame, persisting battery changes and returning 1st-drop trigger."""
@@ -740,6 +784,7 @@ class BookooBleClient:
         hex_str = raw.hex(" ").upper()
         mode_info = bookoo.parse_mode_info(raw)
         if mode_info is not None:
+            self._mode_info_seq += 1
             self._session.update_bookoo_mode_info(mode_info, source=source)
             sub_desc = ""
             if mode_info.flow_submode is not None or mode_info.ratio_submode is not None:
@@ -839,13 +884,22 @@ class BookooBleClient:
                 if self._hci_monitor is not None
                 else None
             )
+            hci_reason = hci_evt.reason_code if hci_evt is not None else None
             if hci_evt is not None:
                 details.append(f"hci=0x{hci_evt.reason_code:02X} ({hci_evt.reason_name})")
+            now_disc = time.monotonic()
+            intentional_off = self._is_intentional_poweroff(hci_reason, now=now_disc)
             log.info("BOOKOO disconnected (%s, %s)", addr, ", ".join(details))
-            if rx_frames > 0 and self._running and not self.is_released():
+            if intentional_off:
+                self._prefer_direct_reconnect = False
+                self._unexpected_drop_at = None
+                self._reconnect_attempt_num = 0
+                self._scan_misses = 0
+                self._shutdown_requested_at = 0.0
+            elif rx_frames > 0 and self._running and not self.is_released():
                 self._prefer_direct_reconnect = True
                 self._last_direct_connect_at = 0.0
-                self._unexpected_drop_at = time.monotonic()
+                self._unexpected_drop_at = now_disc
                 self._reconnect_attempt_num = 0
                 self._scan_pause_logged_until = 0.0
             self._last_scale_timer_ms = None
@@ -935,12 +989,17 @@ class BookooBleClient:
             )
             self._enqueue("GET_FW_VERSION(0x0A)", bookoo.cmd_get_firmware_version(), 0.25)
             self._enqueue("GET_MODE_CONFIG(0x0F)", bookoo.cmd_get_mode_config(), 0.15)
+            self._last_standby_keepalive_at = time.monotonic()
             while (
                 self._running
                 and not disconnected.is_set()
                 and not self.is_released()
                 and client.is_connected
             ):
+                now_loop = time.monotonic()
+                if self._should_send_standby_keepalive(now=now_loop):
+                    self._last_standby_keepalive_at = now_loop
+                    await self.send_reset_standby()
                 await asyncio.sleep(0.5)
             if not disconnected.is_set():
                 reason = "stopping" if not self._running else "client.is_connected=False"

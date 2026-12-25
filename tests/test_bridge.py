@@ -4282,6 +4282,112 @@ async def test_scale_firmware_checker_mini_ultra_etag_and_portal_endpoint() -> N
     assert resp["update_available"] is True
 
 
+async def test_bookoo_instant_discovery_poweroff_keepalive_and_mode_poll_skip(monkeypatch) -> None:
+    import time
+    from types import SimpleNamespace
+    import bookoo_lm_pi.bookoo_client as bc_mod
+    from bookoo_lm_pi import bookoo_protocol as bookoo
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+
+    session = BridgeSession()
+    client = BookooBleClient(session=session, pinned_mac="E4:31:B9:1E:6A:58")
+
+    # 1. Instant-match _discover_once returns as soon as bound MAC advertises (<< 3.0s)
+    class _FakeScanner:
+        def __init__(self, detection_callback=None, adapter=None):
+            self._cb = detection_callback
+
+        async def __aenter__(self):
+            async def _emit():
+                await asyncio.sleep(0.02)
+                other = SimpleNamespace(address="11:22:33:44:55:66", name="Other")
+                adv_other = SimpleNamespace(local_name="Other", service_uuids=[], rssi=-85)
+                self._cb(other, adv_other)
+                dev = SimpleNamespace(address="E4:31:B9:1E:6A:58", name="BOOKOO_SC 582801")
+                adv = SimpleNamespace(local_name="BOOKOO_SC 582801", service_uuids=[bookoo.SERVICE_UUID], rssi=-68)
+                self._cb(dev, adv)
+
+            self._task = asyncio.create_task(_emit())
+            return self
+
+        async def __aexit__(self, *args):
+            if hasattr(self, "_task"):
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+
+    monkeypatch.setattr(bc_mod, "BleakScanner", _FakeScanner)
+    t0 = time.monotonic()
+    found = await client._discover_once()
+    elapsed = time.monotonic() - t0
+    assert found is not None and found.address == "E4:31:B9:1E:6A:58"
+    assert elapsed < 1.0
+    assert client._last_rssi == -68
+    assert client._last_scan_total == 2
+
+    # 2. Intentional power-off suppresses hot-reconnect spam while real drops stay hot
+    assert client._is_intentional_poweroff(0x15, now=100.0) is True
+    assert client._is_intentional_poweroff(0x08, now=100.0) is False
+    assert client._is_intentional_poweroff(0x13, now=100.0) is False
+    client._shutdown_requested_at = 95.0
+    assert client._is_intentional_poweroff(None, now=100.0) is True
+    assert client._is_intentional_poweroff(0x13, now=120.0) is False
+
+    # 3. Periodic standby keepalive only fires when Mini is connected/idle & FW supports 0x25/0x12
+    session.bookoo_model = "mini"
+    session.bookoo_firmware_raw = 151
+    client._last_standby_keepalive_at = 100.0
+    assert client._should_send_standby_keepalive(now=200.0) is False  # Mini not connected yet
+    session.on_mini_subscribed()
+    session.paired = True
+    assert client._should_send_standby_keepalive(now=130.0) is False  # < 60s elapsed
+    assert client._should_send_standby_keepalive(now=165.0) is True   # ready!
+    session._timer_running = True
+    assert client._should_send_standby_keepalive(now=165.0) is False  # suppressed while brewing
+    session._timer_running = False
+    session.bookoo_firmware_raw = 141
+    assert client._should_send_standby_keepalive(now=165.0) is False  # v1.4.1 lacks 0x25/0x12
+    session.bookoo_model = "ultra"
+    session.bookoo_firmware_raw = 405
+    assert client._should_send_standby_keepalive(now=165.0) is True
+
+    # 4. Redundant AUTO_GUARD_GET_MODE(0x0F) skipped when v1.5.1 pushes MODE_INFO automatically
+    written: list[bytes] = []
+
+    class _FakeBleakClient:
+        is_connected = True
+
+        async def write_gatt_char(self, uuid, payload, response=False):
+            written.append(bytes(payload))
+            if payload == bookoo.cmd_switch_mode(1, 0):
+                # Simulate Mini v1.5.1 immediately pushing 03 0E Timing mode notification
+                pushed = bytearray([0x03, 0x0E, 0x01, 0x02] + [0x00] * 15)
+                pushed.append(bookoo.xor_checksum(pushed, len(pushed)))
+                client._handle_cmd_notify(bytes(pushed), source="0xFF12")
+
+    session.bookoo_model = "mini"
+    session.bookoo_firmware_raw = 151
+    client._client = _FakeBleakClient()
+    client._running = True
+    writer_task = asyncio.create_task(client._writer_loop())
+    try:
+        # Incoming Weight mode (id=0) triggers Auto-Guard -> queues 0x0C + delayed 0x0F
+        weight_pkt = bytearray([0x03, 0x0E, 0x00, 0x02] + [0x00] * 15)
+        weight_pkt.append(bookoo.xor_checksum(weight_pkt, len(weight_pkt)))
+        client._handle_cmd_notify(bytes(weight_pkt), source="0xFF12")
+        await asyncio.sleep(0.55)
+    finally:
+        client._running = False
+        writer_task.cancel()
+        try:
+            await writer_task
+        except asyncio.CancelledError:
+            pass
+    assert written == [bookoo.cmd_switch_mode(1, 0)]
+
+
 
 
 

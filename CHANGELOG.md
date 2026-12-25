@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **BOOKOO Scale Firmware Update Notifications (Mini & Ultra):** Polls BOOKOO's official public version endpoints politely (every 6 hours or on demand, IPv4-first with ETag caching) and compares against the scale's reported `0xFF12` firmware version (persisted across disconnects/reboots). Displays an update banner with English release notes on the Web Portal **Scale** tab (next to **Release BOOKOO (5 min)** for safe updating in the official BOOKOO N app) and exposes a native read-only Home Assistant `update` entity (`Scale firmware`).
 
+### Changed
+- **Faster & cleaner BOOKOO BLE connection (`bookoo_client.py`):** Switched bound-scale discovery to event-driven `BleakScanner(detection_callback=...)` (connects the millisecond the scale advertises instead of waiting out the full 3 s scan window), suppressed aggressive 2-minute reconnect spam after intentional power-off (`HCI 0x15` / `SHUTDOWN`), wired up periodic `RESET_STANDBY(0x25)` keepalive every 60 s while the Linea Mini is connected & idle (Mini `v1.4.2+` / Ultra `v4.0.1+`), and skipped the redundant `GET_MODE_CONFIG(0x0F)` poll when Mini `v1.5.1+` already pushes `MODE_INFO` automatically.
+
 ### Security
 - **Zero-plaintext Challenge-Response & Per-Request `Bookoo-HMAC` auth (Web Portal & Home Assistant):** Replaced plaintext `Authorization: Bearer` tokens and plaintext login/password-change payloads with single-use challenge-response (`GET /api/auth/challenge`) and replay-proof per-request `Bookoo-HMAC` request signing (`METHOD`, `PATH`, `±60 s` timestamp, single-use `nonce`, and `SHA-256(body)`). Browser sessions derive a per-session signing key locally (never sent over the wire) and restrict the `HttpOnly` cookie to the static HTML shell so stolen cookies cannot call `/api/*`. Plaintext `Bearer` and plaintext login are now rejected.
 
