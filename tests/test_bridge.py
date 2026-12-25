@@ -2410,7 +2410,10 @@ async def test_diagnostics_export_and_log_download_ui() -> None:
         clear_logs=lambda: None,
         get_diagnostics=_fake_diag,
     )
-    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=free_port)
     st, _, raw = await srv._dispatch("GET", "/api/diagnostics?note=pi%20dump", b"")
     assert st == "200 OK"
     assert json.loads(raw.decode("utf-8"))["tester_note"] == "pi dump"
@@ -4657,6 +4660,7 @@ async def test_bookoo_touch_guard_and_labs_tab() -> None:
 async def test_live_sse_wakes_immediately_when_scale_connected() -> None:
     """Live SSE (/api/events?live=1) wakes immediately via notify_update() even when not brewing."""
     import json
+    import socket
     import time
     from bookoo_lm_pi.web_server import PortalCallbacks, WebPortalServer
 
