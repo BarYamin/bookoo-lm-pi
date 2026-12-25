@@ -390,3 +390,27 @@ def cmd_set_auto_stop_legacy(condition: int) -> bytes:
 def cmd_set_auto_stop_modern(target_mode: int, condition: int) -> bytes:
     """Set auto-stop condition for Ultra >= V4.0.0 (0x0B: mode 1=timing/2=ratio, cond 0..2)."""
     return _command(0x0B, 1 if int(target_mode) == 1 else 2, max(0, min(2, int(condition))))
+
+
+def cmd_get_fast_startup() -> bytes:
+    """Query BOOKOO Mini >= V1.5.1 power-on press mode (0x27 FF -> replies 20-byte 03 27 <0|1>)."""
+    return _command(0x27, 0xFF, 0x00)
+
+
+def cmd_set_fast_startup(enabled: bool) -> bytes:
+    """Set BOOKOO Mini >= V1.5.1 power-on press mode (0x27: 0=long press, 1=short press)."""
+    return _command(0x27, 0x01 if enabled else 0x00, 0x00)
+
+
+def parse_fast_startup(data: bytes) -> bool | None:
+    """Parses a 20-byte BOOKOO 0x03 0x27 fast_startup reply (False=long press, True=short press)."""
+    if len(data) < 4:
+        return None
+    if data[0] != 0x03 or data[1] != 0x27:
+        return None
+    if xor_checksum(data, len(data) - 1) != data[-1]:
+        return None
+    val = data[2]
+    if val not in (0, 1):
+        return None
+    return bool(val)

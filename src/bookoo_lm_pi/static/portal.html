@@ -164,6 +164,15 @@
           <button id="standbyBtn" onclick="setStandbyMinutes()" disabled>Set</button>
         </div>
       </div>
+      <div class="ctl-row" id="fastStartupRow" style="display:none">
+        <span>Power-on press <span class="sub">(Mini v1.5.1+)</span></span>
+        <div class="ctl-right">
+          <select id="fastStartupSel" onchange="setFastStartup(this.value)">
+            <option value="0">Long press</option>
+            <option value="1">Short press</option>
+          </select>
+        </div>
+      </div>
       <label class="toggle-row">
         <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
         <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>

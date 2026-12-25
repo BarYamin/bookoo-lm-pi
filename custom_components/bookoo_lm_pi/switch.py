@@ -42,6 +42,7 @@ async def async_setup_entry(
             BookooAutoCompatibleModeSwitch(coordinator, entry),
             BookooTapGesturesSwitch(coordinator, entry),
             BookooAutoTareOnCupSwitch(coordinator, entry),
+            BookooFastStartupSwitch(coordinator, entry),
         ]
     )
 
@@ -266,3 +267,34 @@ class BookooAutoTareOnCupSwitch(_BookooBaseSwitch):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_post(CONFIG_PATH, {"auto_tare_on_cup": False})
+
+
+class BookooFastStartupSwitch(_BookooBaseSwitch):
+    """Toggles BOOKOO Mini v1.5.1+ short-press power-on (ON=short press, OFF=long press)."""
+
+    _attr_name = "Short-press power on"
+    _attr_icon = "mdi:power-settings"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
+        super().__init__(coordinator, entry, "bookoo_fast_startup")
+
+    @property
+    def available(self) -> bool:
+        bk = _bookoo(self.coordinator.data)
+        if not (super().available and bool(bk.get("connected"))):
+            return False
+        return bk.get("fast_startup") is not None or (
+            bk.get("model") == "mini" and int(bk.get("firmware_raw") or 0) >= 151
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        val = _bookoo(self.coordinator.data).get("fast_startup")
+        return bool(val) if val is not None else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(BOOKOO_SETTINGS_PATH, {"fast_startup": True})
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_post(BOOKOO_SETTINGS_PATH, {"fast_startup": False})

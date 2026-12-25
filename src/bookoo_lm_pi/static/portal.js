@@ -265,6 +265,18 @@ function applyStatus(d) {
     document.getElementById('autoCompatibleModeCheck').checked = d.bookoo.auto_compatible_mode !== false;
     document.getElementById('tapGesturesCheck').checked = d.bookoo.tap_gestures_enabled !== false;
     document.getElementById('autoTareOnCupCheck').checked = d.bookoo.auto_tare_on_cup !== false;
+    const fsRow = document.getElementById('fastStartupRow');
+    const hasFastStartup = bkConn && (
+      d.bookoo.fast_startup !== null && d.bookoo.fast_startup !== undefined
+      || (d.bookoo.model === 'mini' && (d.bookoo.firmware_raw || 0) >= 151)
+    );
+    if (fsRow) {
+      fsRow.style.display = hasFastStartup ? 'flex' : 'none';
+      const fsSel = document.getElementById('fastStartupSel');
+      if (hasFastStartup && fsSel && d.bookoo.fast_startup !== null && d.bookoo.fast_startup !== undefined && document.activeElement !== fsSel) {
+        fsSel.value = d.bookoo.fast_startup ? '1' : '0';
+      }
+    }
     const bkModeSec = document.getElementById('bkModeSection');
     const hasMode = bkConn && d.bookoo.current_mode !== null && d.bookoo.current_mode !== undefined;
     bkModeSec.style.display = hasMode ? 'block' : 'none';
@@ -1129,6 +1141,17 @@ async function setStandbyMinutes() {
   const d = await r.json();
   standbyDirty = false;
   toast(d.ok ? `Auto-standby set to ${val} min` : 'BOOKOO not connected');
+  poll();
+}
+
+async function setFastStartup(rawVal) {
+  const enabled = String(rawVal) === '1';
+  const r = await fetch('/api/bookoo/settings', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ fast_startup: enabled })
+  });
+  const d = await r.json();
+  toast(d.ok ? (enabled ? 'Power-on set to Short press' : 'Power-on set to Long press') : 'BOOKOO not connected');
   poll();
 }
 

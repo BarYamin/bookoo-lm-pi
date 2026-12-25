@@ -108,6 +108,7 @@ class BookooBleClient:
         self._auto_mode_attempts: int = 0
         self._ultra_feature_probed: bool = False
         self._sn_probed: bool = False
+        self._fast_startup_probed: bool = False
         self._scan_misses: int = 0
         self._last_direct_connect_at: float = 0.0
         self._prefer_direct_reconnect: bool = False
@@ -232,6 +233,15 @@ class BookooBleClient:
         return self._enqueue(
             f"SMOOTHING({'ON' if flag else 'OFF'})",
             bookoo.cmd_flow_smoothing(flag),
+            0.0,
+        )
+
+    async def send_fast_startup(self, enabled: bool) -> bool:
+        """Sets BOOKOO Mini v1.5.1+ power-on press mode (True=short press, False=long press)."""
+        flag = bool(enabled)
+        return self._enqueue(
+            f"FAST_STARTUP({'SHORT' if flag else 'LONG'})",
+            bookoo.cmd_set_fast_startup(flag),
             0.0,
         )
 
@@ -829,6 +839,9 @@ class BookooBleClient:
             if fw_info.is_ultra_modern and not self._ultra_feature_probed:
                 self._ultra_feature_probed = True
                 self._enqueue("GET_ULTRA_FEATURE(0x14)", bookoo.cmd_get_ultra_feature_info(), 0.15)
+            if fw_info.model_family == "mini" and fw_info.raw_u16 >= 151 and not self._fast_startup_probed:
+                self._fast_startup_probed = True
+                self._enqueue("GET_FAST_STARTUP(0x27)", bookoo.cmd_get_fast_startup(), 0.18)
             if not self._session.bookoo_serial_number and not self._sn_probed:
                 self._sn_probed = True
                 self._enqueue("GET_SN_PREFIX(0x23)", bookoo.cmd_get_production_sn_prefix(), 0.15)
@@ -856,6 +869,17 @@ class BookooBleClient:
                 log.info("BOOKOO %s SN_%s='%s' -> full SN=%s", source, kind, sn_part.text, full_sn)
             else:
                 log.info("BOOKOO %s SN_%s='%s' [%dB: %s]", source, kind, sn_part.text, len(raw), hex_str)
+            return
+        fast_startup = bookoo.parse_fast_startup(raw)
+        if fast_startup is not None:
+            self._session.bookoo_fast_startup = fast_startup
+            log.info(
+                "BOOKOO %s FAST_STARTUP: %s [%dB: %s]",
+                source,
+                "short_press" if fast_startup else "long_press",
+                len(raw),
+                hex_str,
+            )
             return
         if len(raw) >= 2 and raw[0] == 0x03 and raw[1] in (13, 15):
             log.debug("BOOKOO %s AUX(0x%02X) [%dB]: %s", source, raw[1], len(raw), hex_str)
@@ -911,6 +935,7 @@ class BookooBleClient:
             self._auto_mode_attempts = 0
             self._ultra_feature_probed = False
             self._sn_probed = False
+            self._fast_startup_probed = False
             self._session.mark_bookoo_disconnected()
             disconnected.set()
 

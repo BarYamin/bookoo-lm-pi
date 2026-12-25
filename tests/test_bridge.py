@@ -4504,6 +4504,78 @@ def test_web_portal_static_assets_packaged_and_valid_js() -> None:
             assert proc.returncode == 0, f"{js_name} syntax error:\n{proc.stderr}"
 
 
+async def test_bookoo_mini_v151_fast_startup_protocol_client_and_endpoint() -> None:
+    import json
+    from bookoo_lm_pi import bookoo_protocol as bookoo
+    from bookoo_lm_pi.bookoo_client import BookooBleClient
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    # 1. Exact Mini v1.5.1 0x27 packets & checksums
+    assert bookoo.cmd_get_fast_startup() == bytes([0x03, 0x0A, 0x27, 0xFF, 0x00, 0xD1])
+    assert bookoo.cmd_set_fast_startup(False) == bytes([0x03, 0x0A, 0x27, 0x00, 0x00, 0x2E])
+    assert bookoo.cmd_set_fast_startup(True) == bytes([0x03, 0x0A, 0x27, 0x01, 0x00, 0x2F])
+
+    def _mk_reply(val: int) -> bytes:
+        buf = bytearray([0x03, 0x27, val] + [0x00] * 16)
+        buf.append(bookoo.xor_checksum(buf, len(buf)))
+        return bytes(buf)
+
+    assert bookoo.parse_fast_startup(_mk_reply(0)) is False
+    assert bookoo.parse_fast_startup(_mk_reply(1)) is True
+    assert bookoo.parse_fast_startup(_mk_reply(2)) is None
+
+    # 2. Client auto-probes 0x27 when Mini v1.5.1 connects and updates session on reply
+    session = BridgeSession()
+    client = BookooBleClient(session=session, pinned_mac="E4:31:B9:1E:6A:58")
+
+    class _FakeBle:
+        is_connected = True
+
+    client._client = _FakeBle()
+    fw151 = bytearray([0x03, 0x0C, 0x00, 0x97] + list(b"SN2400c422831d") + [0x01])
+    fw151.append(bookoo.xor_checksum(fw151, len(fw151)))
+    client._handle_cmd_notify(bytes(fw151), source="0xFF12")
+    queued = []
+    while not client._cmd_queue.empty():
+        queued.append(client._cmd_queue.get_nowait())
+    assert any(lbl == "GET_FAST_STARTUP(0x27)" and pl == bookoo.cmd_get_fast_startup() for lbl, pl, _ in queued)
+
+    client._handle_cmd_notify(_mk_reply(1), source="0xFF12")
+    assert session.bookoo_fast_startup is True
+    client._handle_cmd_notify(_mk_reply(0), source="0xFF12")
+    assert session.bookoo_fast_startup is False
+
+    # 3. REST endpoint POST /api/bookoo/settings {"fast_startup": true}
+    calls: list[bool] = []
+
+    async def _set_fs(flag: bool) -> bool:
+        calls.append(flag)
+        return True
+
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {"bookoo": {"connected": True, "fast_startup": True}, "mini": {}, "logs": []},
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+        set_bookoo_fast_startup=_set_fs,
+    )
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=0)
+    st, _, raw = await srv._dispatch("POST", "/api/bookoo/settings", json.dumps({"fast_startup": True}).encode())
+    assert st == "200 OK"
+    assert json.loads(raw.decode()) == {"ok": True, "fast_startup": True}
+    assert calls == [True]
+    assert 'id="fastStartupSel"' in PORTAL_HTML
+
+
 
 
 

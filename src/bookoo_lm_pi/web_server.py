@@ -98,6 +98,7 @@ class PortalCallbacks:
     set_bookoo_beep: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_auto_off: Optional[Callable[[int], Awaitable[bool]]] = None
     set_bookoo_smoothing: Optional[Callable[[bool], Awaitable[bool]]] = None
+    set_bookoo_fast_startup: Optional[Callable[[bool], Awaitable[bool]]] = None
     shutdown_bookoo: Optional[Callable[[], Awaitable[bool]]] = None
     refresh_bookoo_mode: Optional[Callable[[], Awaitable[bool]]] = None
     switch_bookoo_mode: Optional[Callable[[int, Optional[int]], Awaitable[bool]]] = None
@@ -517,10 +518,18 @@ class WebPortalServer:
                 resp["standby_minutes"] = minutes
                 resp["ok"] = resp["ok"] and ok
                 applied = True
+            if "fast_startup" in req:
+                if self._cb.set_bookoo_fast_startup is None:
+                    return self._json_err("501 Not Implemented", "Power-on press control unavailable")
+                flag = bool(req.get("fast_startup"))
+                ok = await self._cb.set_bookoo_fast_startup(flag)
+                resp["fast_startup"] = flag
+                resp["ok"] = resp["ok"] and ok
+                applied = True
             if not applied:
                 return self._json_err(
                     "400 Bad Request",
-                    "Specify at least one of flow_smoothing, buzzer_level, or standby_minutes",
+                    "Specify at least one of flow_smoothing, buzzer_level, standby_minutes, or fast_startup",
                 )
             return self._json_ok(resp)
 
@@ -824,6 +833,7 @@ class WebPortalServer:
             bookoo.get("standby_minutes"),
             bookoo.get("buzzer_level"),
             bookoo.get("flow_smoothing"),
+            bookoo.get("fast_startup"),
             bookoo.get("model"),
             bookoo.get("firmware_raw"),
             bookoo.get("firmware_version"),

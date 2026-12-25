@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **Live 10 Hz Extraction Cockpit (Web Portal):** Switched the Web Portal to a persistent `Bookoo-HMAC`-signed SSE stream (`GET /api/events?live=1`, 10 Hz during active brews while keeping Home Assistant's `/api/events` stream lean), added a real-time **Target Dose** progress bar under the weight readout, and added live point-by-point **Weight & Flow SVG curve** rendering (`Live · Brewing` → `Live · Settling` → saved dial-in summary) with a dashed target-dose guide line.
+- **BOOKOO Mini `v1.5.1+` Power-On Press Control (`0x27` `fast_startup`):** Auto-queries and lets you toggle **Long press** vs **Short press** power-on directly from the Web Portal **Scale** tab (`POST /api/bookoo/settings`) and Home Assistant (`Short-press power on` switch).
 
 ### Changed
 - **Modularized Web Portal frontend (`src/bookoo_lm_pi/static/`):** Extracted the embedded HTML, CSS, and JS out of `web_server.py` into standalone `portal.html`, `portal.css`, `portal.js`, `unlock.html`, and `auth.js` package files (cutting `web_server.py` from ~3,590 lines to ~985 lines with zero new dependencies and 100% identical runtime output).

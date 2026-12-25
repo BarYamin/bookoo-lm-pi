@@ -91,6 +91,7 @@ class BridgeSession:
         self.standby_minutes: int | None = None
         self.buzzer_level: int | None = None
         self.flow_smoothing: bool | None = None
+        self.bookoo_fast_startup: bool | None = None
         self.bookoo_cmd_notify_subscribed = False
         self.bookoo_cmd_rx_source: str | None = None
         self.bookoo_model: str | None = None
@@ -480,6 +481,7 @@ class BridgeSession:
         self.standby_minutes = None
         self.buzzer_level = None
         self.flow_smoothing = None
+        self.bookoo_fast_startup = None
         self.bookoo_cmd_notify_subscribed = False
         self.bookoo_cmd_rx_source = None
         self.bookoo_model = None
