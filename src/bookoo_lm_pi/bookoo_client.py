@@ -7,14 +7,16 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 
 from . import acaia_protocol as acaia
+from . import bluez_recovery
 from . import bookoo_protocol as bookoo
+from . import felicita_protocol as felicita
 from .state_machine import BridgeSession
 
 log = logging.getLogger(__name__)
@@ -58,8 +60,20 @@ def is_bookoo_advertisement(
     return name.startswith(("BOOKOO", "THEMIS", "BK-"))
 
 
+def scale_type_of_advertisement(device: BLEDevice, adv: AdvertisementData) -> Optional[str]:
+    """Supported scale type of an (unbound) scan result: "bookoo", "felicita" or None."""
+    if is_bookoo_advertisement(device, adv):
+        return "bookoo"
+    if felicita.is_felicita_advertisement(device, adv):
+        return "felicita"
+    return None
+
+
 class BookooBleClient:
     """Always-on auto-reconnecting BOOKOO Mini/Ultra client designed for Pi Zero 2 W."""
+
+    SCALE_TYPE = "bookoo"  # backend this client speaks; subclasses for other scales override it
+    SCALE_LABEL = "BOOKOO Scale"
 
     def __init__(
         self,
@@ -69,7 +83,13 @@ class BookooBleClient:
         state_file: Optional[Path] = None,
         on_battery_changed: Optional[Callable[[int], None]] = None,
         hci_monitor: Optional[Any] = None,
+        scan_types: Optional[Sequence[str]] = None,
     ) -> None:
+        # Scale types the portal scan lists. A bind to another type than SCALE_TYPE calls
+        # on_scale_type_changed(new_type) so the daemon can restart with the matching backend.
+        self._scan_types: tuple[str, ...] = tuple(scan_types or (self.SCALE_TYPE,))
+        self._scan_seen_types: dict[str, str] = {}
+        self.on_scale_type_changed: Optional[Callable[[str], None]] = None
         self._session = session
         self._adapter = adapter
         self._pinned_mac = pinned_mac.strip().upper() if pinned_mac else None
@@ -91,6 +111,7 @@ class BookooBleClient:
             on_non_weight_frame=lambda frame: self._handle_cmd_notify(frame, source="0xFF11")
         )
         self._client: Optional[BleakClient] = None
+        self._stale_guard = bluez_recovery.StaleDiscoveryGuard()
         self._cmd_queue: asyncio.Queue[tuple[str, bytes, float]] = asyncio.Queue(maxsize=16)
         self._running = False
         self._scanning = False
@@ -466,31 +487,40 @@ class BookooBleClient:
 
         scales: list[dict[str, object]] = []
         for device, adv in found.values():
-            if is_bookoo_advertisement(device, adv, bound_mac=None):
-                scales.append(
-                    {
-                        "name": adv.local_name or device.name or "BOOKOO Scale",
-                        "address": (device.address or "").upper(),
-                        "rssi": adv.rssi if adv.rssi is not None else -100,
-                    }
-                )
+            scale_type = scale_type_of_advertisement(device, adv)
+            if scale_type is None or scale_type not in self._scan_types:
+                continue
+            address = (device.address or "").upper()
+            self._scan_seen_types[address] = scale_type
+            scales.append(
+                {
+                    "name": adv.local_name or device.name or ("BOOKOO Scale" if scale_type == "bookoo" else "Felicita Scale"),
+                    "address": address,
+                    "rssi": adv.rssi if adv.rssi is not None else -100,
+                    "type": scale_type,
+                }
+            )
         scales.sort(key=lambda item: int(item["rssi"]), reverse=True)
         return scales
 
     async def bind_scale(self, address: str, name: str = "BOOKOO Scale") -> None:
         clean_mac = address.strip().upper()
-        clean_name = name.strip() or "BOOKOO Scale"
+        clean_name = name.strip() or self.SCALE_LABEL
+        scale_type = self._scan_seen_types.get(clean_mac, self.SCALE_TYPE)
         changed = clean_mac != self._bound_mac
         self._bound_mac = clean_mac
         self._bound_name = clean_name
         self._released_until = 0.0
-        self._save_scale(clean_mac, clean_name)
-        log.info("Bound BOOKOO scale via portal: %s (%s)", clean_name, clean_mac)
+        self._save_scale(clean_mac, clean_name, scale_type)
+        log.info("Bound %s scale via portal: %s (%s)", scale_type, clean_name, clean_mac)
         if changed:
             self._persisted_battery = None
             self._save_battery(None)
             self._session.reset_battery_percent()
             await self._disconnect_quietly()
+        if scale_type != self.SCALE_TYPE and self.on_scale_type_changed is not None:
+            log.info("Bound scale is a %s scale; restarting with the %s backend", scale_type, scale_type)
+            self.on_scale_type_changed(scale_type)
 
     async def forget_scale(self) -> None:
         self._bound_mac = None
@@ -887,6 +917,28 @@ class BookooBleClient:
         log.info("BOOKOO %s RX [%dB]: %s", source, len(raw), hex_str)
 
     async def _connect_and_stream(self, device: BLEDevice | str, *, direct: bool = False) -> None:
+        """One connect/stream cycle, guarded against BlueZ's stale "Connected" state (bluez_recovery.py)."""
+        addr = device.address if isinstance(device, BLEDevice) else str(device)
+        live = self._client
+        if live is None or not live.is_connected:  # no live link of ours: a BlueZ "Connected" is stale
+            try:
+                await bluez_recovery.clear_stale_connection(self._adapter, addr)
+            except Exception as exc:  # a failed check must never block the connect attempt
+                log.warning("BlueZ stale-connection check for %s failed: %s: %s", addr, type(exc).__name__, exc)
+        try:
+            await self._connect_and_stream_once(device, direct=direct)
+        except Exception as exc:
+            try:
+                await self._stale_guard.on_error(exc, self._adapter, addr)
+            except Exception as cleanup_exc:  # never mask the original connect error
+                log.warning("BlueZ recovery for %s failed: %s: %s", addr, type(cleanup_exc).__name__, cleanup_exc)
+            raise
+        else:
+            self._stale_guard.reset()
+        finally:
+            self._client = None  # also after an error mid-session, so the next pre-check runs
+
+    async def _connect_and_stream_once(self, device: BLEDevice | str, *, direct: bool = False) -> None:
         disconnected = asyncio.Event()
         connected_ready = False
         connected_at: Optional[float] = None
@@ -1080,7 +1132,7 @@ class BookooBleClient:
         except Exception as exc:
             log.debug("Could not persist last BOOKOO battery to %s: %s", self._state_file, exc)
 
-    def _save_scale(self, mac: Optional[str], name: Optional[str]) -> None:
+    def _save_scale(self, mac: Optional[str], name: Optional[str], scale_type: Optional[str] = None) -> None:
         if not self._state_file:
             return
         try:
@@ -1090,9 +1142,11 @@ class BookooBleClient:
             if mac:
                 existing["bookoo_mac"] = mac
                 existing["bookoo_name"] = name or "BOOKOO"
+                existing["scale_type"] = scale_type or self.SCALE_TYPE
             else:
                 existing.pop("bookoo_mac", None)
                 existing.pop("bookoo_name", None)
+                existing.pop("scale_type", None)
                 existing.pop("last_battery_percent", None)
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
             self._state_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")

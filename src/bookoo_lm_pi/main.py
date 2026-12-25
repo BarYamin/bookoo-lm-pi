@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from . import acaia_protocol as acaia
+from . import bluez_watchdog
+from . import scales
 from .bluez_gatt import LineaMiniBluezServer
-from .bookoo_client import BookooBleClient
 from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
 from .hci_monitor import HciDisconnectMonitor
 from .ota_updater import DEFAULT_CHANNEL, DEFAULT_GITHUB_REPO, OtaUpdater, normalize_channel
@@ -22,7 +23,7 @@ from .portal_auth import PortalAuthManager
 from .scale_fw_checker import ScaleFirmwareChecker
 from .shot_tracker import ShotTracker
 from .state_machine import BridgeSession
-from .web_server import LogRingBuffer, PortalCallbacks, WebPortalServer
+from .web_server import PORTAL_HTML, UNLOCK_HTML, LogRingBuffer, PortalCallbacks, WebPortalServer
 
 log = logging.getLogger("bookoo_lm_pi")
 
@@ -58,6 +59,7 @@ async def run_daemon(
     github_repo: str,
     update_channel: str,
     log_buffer: LogRingBuffer,
+    scale_type_setting: str = "auto",
 ) -> None:
     started_at = time.monotonic()
     saved = _load_state(state_file)
@@ -172,12 +174,15 @@ async def run_daemon(
     )
 
     hci_monitor = HciDisconnectMonitor(adapter=adapter)
-    bookoo_client = BookooBleClient(
+    scale_type = scales.resolve_scale_type(scale_type_setting, state_file)
+    log.info("Scale backend: %s (SCALE_TYPE=%s)", scale_type, scale_type_setting)
+    bookoo_client = scales.CLIENT_CLASSES[scale_type](
         session=session,
         adapter=adapter,
         pinned_mac=bookoo_mac,
         state_file=state_file,
         hci_monitor=hci_monitor,
+        scan_types=scales.scan_types(scale_type_setting, scale_type),
     )
     hci_monitor._bookoo_mac_getter = lambda: bookoo_client.bound_mac
 
@@ -214,6 +219,7 @@ async def run_daemon(
         bbt_ref = session.bbt_reference_profile().to_status_dict()
         return {
             "bookoo": {
+                "scale_type": scale_type,
                 "connected": bookoo_client.is_connected,
                 "fresh": session.is_weight_fresh(),
                 "grams": round(session.weight_grams, 2),
@@ -497,9 +503,21 @@ async def run_daemon(
         ),
         port=web_port,
         auth=portal_auth,
+        portal_html=scales.portal_html_for(PORTAL_HTML, scale_type),
+        unlock_html=scales.unlock_html_for(UNLOCK_HTML, scale_type),
     )
 
     stop_event = asyncio.Event()
+    scale_switch: list[str] = []
+
+    def _on_scale_type_changed(new_type: str) -> None:
+        scale_switch.append(new_type)
+        stop_event.set()
+
+    bookoo_client.on_scale_type_changed = _on_scale_type_changed
+    # Started before lm_server registers with bluetoothd: a later bluetoothd restart drops that registration.
+    bluez_watch = bluez_watchdog.BluezRestartWatch(on_restart=stop_event.set)
+    bluez_watch.start()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
@@ -530,6 +548,12 @@ async def run_daemon(
         await bookoo_client.stop()
         await lm_server.stop()
         hci_monitor.stop()
+        await bluez_watch.stop()
+    if bluez_watch.restarted:
+        raise SystemExit(bluez_watchdog.EXIT_CODE)  # systemd starts a fresh bridge
+    if scale_switch:
+        log.info("Restarting with the %s scale backend", scale_switch[-1])
+        raise SystemExit(scales.RESTART_EXIT_CODE)
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:
@@ -556,7 +580,13 @@ def cli() -> None:
     parser.add_argument(
         "--bookoo-mac",
         default=os.environ.get("BOOKOO_MAC") or None,
-        help="Optional BOOKOO MAC address to pin (auto-binds first BOOKOO if omitted)",
+        help="Optional scale MAC address to pin, any supported scale (auto-binds first BOOKOO if omitted)",
+    )
+    parser.add_argument(
+        "--scale-type",
+        default=os.environ.get("SCALE_TYPE", "auto"),
+        choices=list(scales.SCALE_TYPE_CHOICES),
+        help="Scale backend: auto (default: type of the bound scale, BOOKOO if none), bookoo, felicita",
     )
     parser.add_argument(
         "--state-file",
@@ -619,6 +649,7 @@ def cli() -> None:
             github_repo=args.github_repo,
             update_channel=args.update_channel,
             log_buffer=log_buffer,
+            scale_type_setting=args.scale_type,
         )
     )
 
