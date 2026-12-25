@@ -4579,6 +4579,7 @@ async def test_bookoo_mini_v151_fast_startup_protocol_client_and_endpoint() -> N
 @pytest.mark.asyncio
 async def test_bookoo_touch_guard_and_labs_tab() -> None:
     """Mini v1.5.1+ 0x10 touch_guard wire format, 03 0C byte-18 decode, API, Labs tab, and green fw-ok badge."""
+    import json
     from bookoo_lm_pi.bookoo_client import BookooBleClient
     from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
 
