@@ -28,7 +28,7 @@ Served directly from the Raspberry Pi at **`http://bookoo-bridge.local`** (zero 
 | Live Extraction & Dial-In | Scale Pairing & `0xFF12` Controls |
 | :---: | :---: |
 | ![Live tab](docs/screenshots/portal-live.png) | ![Scale tab](docs/screenshots/portal-scale.png) |
-| **Brew Automations & Brew-by-Time** | **OTA Updates, Diagnostics & Logs** |
+| **Brew Automations & Brew-by-Time** | **OTA Updates, Access Lock, Diagnostics & Logs** |
 | ![Brew & Bridge tab](docs/screenshots/portal-brew.png) | ![System tab](docs/screenshots/portal-system.png) |
 
 ---
