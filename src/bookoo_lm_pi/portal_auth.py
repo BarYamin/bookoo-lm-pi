@@ -1,4 +1,18 @@
-"""Opt-in Web Portal & API password protection using salted PBKDF2-SHA256 (zero plaintext storage)."""
+"""Opt-in Web Portal & API password protection using salted PBKDF2-SHA256 and replay-proof Bookoo-HMAC.
+
+Security model (hardened for plain HTTP LANs):
+- At rest: ``auth.json`` (0600) stores only a random 16-byte salt + PBKDF2-HMAC-SHA256 digest (100k iters).
+- On the wire: plaintext passwords are NEVER transmitted (not for login, not for API calls, not even when
+  setting/changing/removing the password).
+- Login: single-use challenge-response proving knowledge of ``K = PBKDF2(password, salt, iterations)``.
+  Both client and server independently derive a per-session signing key ``session_key`` that never crosses
+  the wire.
+- API requests: every ``/api/*`` request requires an ``Authorization: Bookoo-HMAC`` header signing
+  ``METHOD\\nPATH\\nts\\nnonce\\nSHA256(body)`` within a ±60s window and a server-tracked single-use nonce
+  cache, blocking both passive credential sniffing and request replay.
+- Browser cookie: the ``HttpOnly; SameSite=Strict`` cookie only gates ``GET /`` (static HTML shell);
+  stealing the cookie alone grants zero access to any ``/api/*`` endpoint.
+"""
 
 from __future__ import annotations
 
@@ -7,17 +21,21 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 log = logging.getLogger(__name__)
 
 AUTH_FILENAME = "auth.json"
 PBKDF2_SCHEME = "pbkdf2_sha256"
 PBKDF2_ITERATIONS = 100_000
+MIN_ITERATIONS = 10_000
+MAX_ITERATIONS = 500_000
 SALT_BYTES = 16
+DIGEST_BYTES = 32
 MIN_PASSWORD_LEN = 4
 MAX_PASSWORD_LEN = 128
 
@@ -25,8 +43,19 @@ SESSION_COOKIE_NAME = "bookoo_session"
 SESSION_TTL_SEC = 7 * 24 * 3600
 MAX_SESSIONS = 32
 
+CHALLENGE_TTL_SEC = 60.0
+MAX_CHALLENGES = 128
+
+HMAC_SCHEME = "Bookoo-HMAC"
+HMAC_TIME_WINDOW_SEC = 60
+HMAC_NONCE_TTL_SEC = 150.0
+MAX_SEEN_NONCES = 2048
+
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SEC = 60.0
+
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
 
 class AuthError(RuntimeError):
@@ -37,8 +66,68 @@ class AuthError(RuntimeError):
         self.status = status
 
 
-def _derive_pbkdf2(password: str, salt: bytes, iterations: int) -> bytes:
+def derive_pbkdf2(password: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS) -> bytes:
+    """Derives the 32-byte PBKDF2-HMAC-SHA256 master key from password + salt."""
     return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+
+
+def compute_request_signature(
+    key: bytes,
+    method: str,
+    raw_path: str,
+    ts: int,
+    nonce: str,
+    body: bytes = b"",
+) -> str:
+    """Computes hex HMAC-SHA256 signature over canonical HTTP request fields."""
+    body_hash = hashlib.sha256(body or b"").hexdigest()
+    canonical = f"{method.upper()}\n{raw_path}\n{int(ts)}\n{nonce}\n{body_hash}".encode("utf-8")
+    return hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+
+def build_hmac_header(
+    key: bytes,
+    method: str,
+    raw_path: str,
+    ts: int,
+    nonce: str,
+    body: bytes = b"",
+    sid: Optional[str] = None,
+) -> str:
+    """Builds a complete ``Authorization: Bookoo-HMAC ...`` header value."""
+    sig = compute_request_signature(key, method, raw_path, ts, nonce, body)
+    if sid:
+        return f"{HMAC_SCHEME} sid={sid}, ts={int(ts)}, nonce={nonce}, sig={sig}"
+    return f"{HMAC_SCHEME} ts={int(ts)}, nonce={nonce}, sig={sig}"
+
+
+def compute_login_proof(key: bytes, challenge: str, client_nonce: str) -> str:
+    msg = f"login\n{challenge}\n{client_nonce}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def derive_session_key(key: bytes, sid: str, challenge: str, client_nonce: str) -> bytes:
+    msg = f"session\n{sid}\n{challenge}\n{client_nonce}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).digest()
+
+
+def compute_password_change_proof(
+    current_key: bytes,
+    challenge: str,
+    client_nonce: str,
+    new_salt_hex: str,
+    new_digest_hex: str,
+) -> str:
+    msg = (
+        f"password_change\n{challenge}\n{client_nonce}\n"
+        f"{new_salt_hex.lower()}\n{new_digest_hex.lower()}"
+    ).encode("utf-8")
+    return hmac.new(current_key, msg, hashlib.sha256).hexdigest()
+
+
+def compute_password_remove_proof(current_key: bytes, challenge: str, client_nonce: str) -> str:
+    msg = f"password_remove\n{challenge}\n{client_nonce}".encode("utf-8")
+    return hmac.new(current_key, msg, hashlib.sha256).hexdigest()
 
 
 def parse_cookies(cookie_header: str) -> dict[str, str]:
@@ -53,25 +142,70 @@ def parse_cookies(cookie_header: str) -> dict[str, str]:
     return out
 
 
+def parse_hmac_header(auth_header: str) -> Optional[dict[str, str]]:
+    """Parses ``Bookoo-HMAC [sid=...,] ts=..., nonce=..., sig=...``."""
+    raw = (auth_header or "").strip()
+    prefix = HMAC_SCHEME.lower() + " "
+    if not raw.lower().startswith(prefix):
+        return None
+    rest = raw[len(prefix):].strip()
+    if not rest:
+        return None
+    params: dict[str, str] = {}
+    for item in rest.split(","):
+        part = item.strip()
+        if not part or "=" not in part:
+            return None
+        k, v = part.split("=", 1)
+        ks = k.strip().lower()
+        vs = v.strip().strip('"')
+        if not ks or not vs or ks in params:
+            return None
+        params[ks] = vs
+    if not {"ts", "nonce", "sig"}.issubset(params):
+        return None
+    return params
+
+
+def _validate_hex_bytes(value: Any, expected_len: int, field_name: str) -> bytes:
+    if not isinstance(value, str):
+        raise AuthError(f"Invalid {field_name}", status="400 Bad Request")
+    s = value.strip().lower()
+    if len(s) != expected_len * 2 or not _HEX_RE.match(s):
+        raise AuthError(f"Invalid {field_name}", status="400 Bad Request")
+    return bytes.fromhex(s)
+
+
+def _validate_client_nonce(value: Any) -> str:
+    if not isinstance(value, str) or not _NONCE_RE.match(value.strip()):
+        raise AuthError("Invalid client_nonce", status="400 Bad Request")
+    return value.strip()
+
+
 class PortalAuthManager:
-    """Manages opt-in salted PBKDF2-SHA256 portal password, session cookies, and Bearer auth."""
+    """Manages salted PBKDF2-SHA256 portal credentials, challenge-response login, and Bookoo-HMAC."""
 
     def __init__(
         self,
         state_dir: Path,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
         iterations: int = PBKDF2_ITERATIONS,
     ) -> None:
         self._state_dir = state_dir
         self._auth_file = state_dir / AUTH_FILENAME
         self._clock = clock
-        self._iterations = max(10_000, int(iterations))
+        self._wall_clock = wall_clock
+        self._iterations = max(MIN_ITERATIONS, min(MAX_ITERATIONS, int(iterations)))
         self._salt: Optional[bytes] = None
         self._digest: Optional[bytes] = None
         self._stored_iterations: int = self._iterations
-        self._sessions: dict[str, float] = {}
-        self._bearer_cache_key = secrets.token_bytes(32)
-        self._verified_bearer_hmacs: set[bytes] = set()
+        # sid -> (expires_monotonic, 32-byte per-session signing key)
+        self._sessions: dict[str, tuple[float, bytes]] = {}
+        # challenge_hex -> expires_monotonic (single-use)
+        self._challenges: dict[str, float] = {}
+        # (scope, nonce) -> expires_monotonic (replay protection)
+        self._seen_nonces: dict[tuple[str, str], float] = {}
         self._failures: dict[str, tuple[int, float]] = {}
         self._load()
 
@@ -82,6 +216,10 @@ class PortalAuthManager:
     @property
     def is_enabled(self) -> bool:
         return self._salt is not None and self._digest is not None
+
+    @property
+    def iterations(self) -> int:
+        return self._stored_iterations if self.is_enabled else self._iterations
 
     def _load(self) -> None:
         if not self._auth_file.exists():
@@ -96,7 +234,7 @@ class PortalAuthManager:
             salt = bytes.fromhex(str(raw["salt"]))
             digest = bytes.fromhex(str(raw["digest"]))
             iters = int(raw.get("iterations") or self._iterations)
-            if len(salt) < 8 or len(digest) != 32 or iters < 10_000:
+            if len(salt) < 8 or len(digest) != DIGEST_BYTES or iters < MIN_ITERATIONS:
                 log.warning("Ignoring malformed auth record in %s", self._auth_file)
                 return
             self._salt = salt
@@ -165,68 +303,169 @@ class PortalAuthManager:
 
     def _prune_sessions(self) -> None:
         now = self._clock()
-        expired = [tok for tok, exp in self._sessions.items() if exp <= now]
-        for tok in expired:
-            self._sessions.pop(tok, None)
+        expired = [sid for sid, (exp, _) in self._sessions.items() if exp <= now]
+        for sid in expired:
+            self._sessions.pop(sid, None)
 
-    def _mint_session(self) -> str:
+    def _prune_challenges(self) -> None:
+        now = self._clock()
+        expired = [ch for ch, exp in self._challenges.items() if exp <= now]
+        for ch in expired:
+            self._challenges.pop(ch, None)
+
+    def _prune_nonces(self) -> None:
+        now = self._clock()
+        expired = [k for k, exp in self._seen_nonces.items() if exp <= now]
+        for k in expired:
+            self._seen_nonces.pop(k, None)
+
+    def _mint_session(self, master_key: bytes, challenge: str, client_nonce: str) -> str:
         self._prune_sessions()
         while len(self._sessions) >= MAX_SESSIONS:
-            oldest = min(self._sessions, key=lambda k: self._sessions[k])
+            oldest = min(self._sessions, key=lambda s: self._sessions[s][0])
             self._sessions.pop(oldest, None)
-        token = secrets.token_urlsafe(32)
-        self._sessions[token] = self._clock() + SESSION_TTL_SEC
-        return token
+        sid = secrets.token_hex(16)
+        session_key = derive_session_key(master_key, sid, challenge, client_nonce)
+        self._sessions[sid] = (self._clock() + SESSION_TTL_SEC, session_key)
+        return sid
 
-    def verify_password(self, candidate: str) -> bool:
-        if not self.is_enabled or not candidate:
+    def _consume_challenge(self, challenge: Any) -> str:
+        self._prune_challenges()
+        if not isinstance(challenge, str) or not challenge:
+            raise AuthError("Challenge expired or invalid; please retry", status="401 Unauthorized")
+        ch = challenge.strip().lower()
+        matched: Optional[str] = None
+        for existing in list(self._challenges):
+            if hmac.compare_digest(existing, ch):
+                matched = existing
+        if matched is None:
+            raise AuthError("Challenge expired or invalid; please retry", status="401 Unauthorized")
+        self._challenges.pop(matched, None)
+        return matched
+
+    def create_challenge(self) -> dict[str, Any]:
+        """Issues a public challenge payload (and single-use nonce when lock is enabled)."""
+        server_time = int(self._wall_clock())
+        if not self.is_enabled or self._salt is None:
+            return {
+                "enabled": False,
+                "scheme": PBKDF2_SCHEME,
+                "iterations": self._iterations,
+                "server_time": server_time,
+            }
+        self._prune_challenges()
+        while len(self._challenges) >= MAX_CHALLENGES:
+            oldest = min(self._challenges, key=lambda c: self._challenges[c])
+            self._challenges.pop(oldest, None)
+        ch = secrets.token_hex(16)
+        self._challenges[ch] = self._clock() + CHALLENGE_TTL_SEC
+        return {
+            "enabled": True,
+            "scheme": PBKDF2_SCHEME,
+            "salt": self._salt.hex(),
+            "iterations": self._stored_iterations,
+            "challenge": ch,
+            "server_time": server_time,
+        }
+
+    def verify_password(self, password: str) -> bool:
+        """Local verification helper (used in unit tests / local diagnostics only)."""
+        if not self.is_enabled or self._salt is None or self._digest is None:
             return False
-        assert self._salt is not None and self._digest is not None
-        derived = _derive_pbkdf2(candidate, self._salt, self._stored_iterations)
-        return hmac.compare_digest(derived, self._digest)
+        if not isinstance(password, str) or not password:
+            return False
+        candidate = derive_pbkdf2(password, self._salt, self._stored_iterations)
+        return hmac.compare_digest(candidate, self._digest)
 
-    def set_password(
+    def login_with_proof(
         self,
-        new_password: str,
-        current_password: Optional[str] = None,
+        challenge: str,
+        client_nonce: str,
+        proof: str,
         client_ip: str = "",
-    ) -> str:
-        """Sets or updates the portal password (requires current_password when already set)."""
-        if self.is_enabled:
+    ) -> tuple[str, int]:
+        """Verifies a single-use challenge-response login proof and mints a scoped session."""
+        if not self.is_enabled or self._digest is None:
+            raise AuthError("Portal access lock is not enabled", status="400 Bad Request")
+        self._check_rate_limit(client_ip)
+        cn = _validate_client_nonce(client_nonce)
+        ch = self._consume_challenge(challenge)
+        if not isinstance(proof, str) or len(proof.strip()) != 64:
+            self._record_failure(client_ip)
+            raise AuthError("Invalid password", status="401 Unauthorized")
+        expected = compute_login_proof(self._digest, ch, cn)
+        if not hmac.compare_digest(expected, proof.strip().lower()):
+            self._record_failure(client_ip)
+            raise AuthError("Invalid password", status="401 Unauthorized")
+        self._clear_failures(client_ip)
+        sid = self._mint_session(self._digest, ch, cn)
+        return sid, int(self._wall_clock())
+
+    def set_verifier(
+        self,
+        new_salt_hex: str,
+        new_digest_hex: str,
+        new_iterations: int,
+        client_nonce: str,
+        challenge: str = "",
+        current_proof: str = "",
+        client_ip: str = "",
+    ) -> tuple[str, int]:
+        """Sets or rotates the portal verifier without ever transmitting plaintext passwords."""
+        cn = _validate_client_nonce(client_nonce)
+        new_salt = _validate_hex_bytes(new_salt_hex, SALT_BYTES, "new_salt")
+        new_digest = _validate_hex_bytes(new_digest_hex, DIGEST_BYTES, "new_digest")
+        if int(new_iterations) != self._iterations:
+            raise AuthError(
+                f"Invalid iteration count (expected {self._iterations})",
+                status="400 Bad Request",
+            )
+
+        session_challenge = "setup"
+        if self.is_enabled and self._digest is not None:
             self._check_rate_limit(client_ip)
-            if not current_password or not self.verify_password(current_password):
+            ch = self._consume_challenge(challenge)
+            if not isinstance(current_proof, str) or len(current_proof.strip()) != 64:
+                self._record_failure(client_ip)
+                raise AuthError("Current password is incorrect", status="403 Forbidden")
+            expected = compute_password_change_proof(
+                self._digest, ch, cn, new_salt.hex(), new_digest.hex()
+            )
+            if not hmac.compare_digest(expected, current_proof.strip().lower()):
                 self._record_failure(client_ip)
                 raise AuthError("Current password is incorrect", status="403 Forbidden")
             self._clear_failures(client_ip)
+            session_challenge = ch
 
-        if not isinstance(new_password, str) or len(new_password) < MIN_PASSWORD_LEN:
-            raise AuthError(
-                f"Password must be at least {MIN_PASSWORD_LEN} characters",
-                status="400 Bad Request",
-            )
-        if len(new_password) > MAX_PASSWORD_LEN:
-            raise AuthError(
-                f"Password must be at most {MAX_PASSWORD_LEN} characters",
-                status="400 Bad Request",
-            )
-
-        salt = secrets.token_bytes(SALT_BYTES)
-        digest = _derive_pbkdf2(new_password, salt, self._iterations)
-        self._save(salt, digest, self._iterations)
-        self._salt = salt
-        self._digest = digest
+        self._save(new_salt, new_digest, self._iterations)
+        self._salt = new_salt
+        self._digest = new_digest
         self._stored_iterations = self._iterations
         self._sessions.clear()
-        self._verified_bearer_hmacs.clear()
+        self._challenges.clear()
+        self._seen_nonces.clear()
         log.info("Portal access password updated (salted PBKDF2-SHA256 saved to %s)", self._auth_file)
-        return self._mint_session()
+        sid = self._mint_session(new_digest, session_challenge, cn)
+        return sid, int(self._wall_clock())
 
-    def remove_password(self, current_password: str, client_ip: str = "") -> None:
-        """Removes the portal password (requires valid current_password)."""
-        if not self.is_enabled:
+    def remove_verifier(
+        self,
+        challenge: str,
+        client_nonce: str,
+        current_proof: str,
+        client_ip: str = "",
+    ) -> None:
+        """Removes the portal password lock after verifying a bound challenge-response proof."""
+        if not self.is_enabled or self._digest is None:
             return
         self._check_rate_limit(client_ip)
-        if not current_password or not self.verify_password(current_password):
+        cn = _validate_client_nonce(client_nonce)
+        ch = self._consume_challenge(challenge)
+        if not isinstance(current_proof, str) or len(current_proof.strip()) != 64:
+            self._record_failure(client_ip)
+            raise AuthError("Current password is incorrect", status="403 Forbidden")
+        expected = compute_password_remove_proof(self._digest, ch, cn)
+        if not hmac.compare_digest(expected, current_proof.strip().lower()):
             self._record_failure(client_ip)
             raise AuthError("Current password is incorrect", status="403 Forbidden")
         self._clear_failures(client_ip)
@@ -234,19 +473,9 @@ class PortalAuthManager:
         self._salt = None
         self._digest = None
         self._sessions.clear()
-        self._verified_bearer_hmacs.clear()
+        self._challenges.clear()
+        self._seen_nonces.clear()
         log.info("Portal access lock removed (deleted %s)", self._auth_file)
-
-    def login(self, password: str, client_ip: str = "") -> str:
-        """Validates password and mints a fresh session cookie token."""
-        if not self.is_enabled:
-            return self._mint_session()
-        self._check_rate_limit(client_ip)
-        if not password or not self.verify_password(password):
-            self._record_failure(client_ip)
-            raise AuthError("Invalid password", status="401 Unauthorized")
-        self._clear_failures(client_ip)
-        return self._mint_session()
 
     def logout(self, session_token: Optional[str]) -> None:
         if not session_token:
@@ -258,32 +487,86 @@ class PortalAuthManager:
         if matched is not None:
             self._sessions.pop(matched, None)
 
-    def validate_session(self, session_token: Optional[str]) -> bool:
-        if not session_token:
-            return False
+    def _lookup_session_key(self, sid: str) -> Optional[tuple[str, bytes]]:
+        if not sid:
+            return None
         self._prune_sessions()
         matched: Optional[str] = None
         for existing in list(self._sessions):
-            if hmac.compare_digest(existing, session_token):
+            if hmac.compare_digest(existing, sid):
                 matched = existing
         if matched is None:
-            return False
-        self._sessions[matched] = self._clock() + SESSION_TTL_SEC
-        return True
+            return None
+        _, key = self._sessions[matched]
+        self._sessions[matched] = (self._clock() + SESSION_TTL_SEC, key)
+        return matched, key
 
-    def validate_bearer(self, token: str) -> bool:
-        if not self.is_enabled or not token:
-            return False
-        cache_tag = hmac.new(self._bearer_cache_key, token.encode("utf-8"), hashlib.sha256).digest()
-        for cached in list(self._verified_bearer_hmacs):
-            if hmac.compare_digest(cached, cache_tag):
-                return True
-        if self.verify_password(token):
-            if len(self._verified_bearer_hmacs) >= 8:
-                self._verified_bearer_hmacs.clear()
-            self._verified_bearer_hmacs.add(cache_tag)
+    def has_valid_session_cookie(self, headers: Optional[dict[str, str]]) -> bool:
+        """Checks only whether the HttpOnly cookie matches an active session (for static GET / shell)."""
+        if not self.is_enabled:
             return True
-        return False
+        sid = self.extract_session_cookie(headers)
+        if not sid:
+            return False
+        return self._lookup_session_key(sid) is not None
+
+    def verify_hmac_request(
+        self,
+        method: str,
+        raw_path: str,
+        body: bytes,
+        headers: Optional[dict[str, str]],
+    ) -> bool:
+        """Verifies ``Authorization: Bookoo-HMAC`` signature, timestamp window, and single-use nonce."""
+        if not self.is_enabled:
+            return True
+        if not headers or self._digest is None:
+            return False
+        params = parse_hmac_header(headers.get("authorization", ""))
+        if not params:
+            return False
+
+        try:
+            ts = int(params["ts"])
+        except ValueError:
+            return False
+        now_wall = int(self._wall_clock())
+        if abs(now_wall - ts) > HMAC_TIME_WINDOW_SEC:
+            return False
+
+        nonce = params["nonce"]
+        if not _NONCE_RE.match(nonce):
+            return False
+
+        sig = params["sig"].lower()
+        if len(sig) != 64 or not _HEX_RE.match(sig):
+            return False
+
+        sid = params.get("sid")
+        if sid is not None:
+            session_info = self._lookup_session_key(sid)
+            if session_info is None:
+                return False
+            scope, signing_key = session_info
+        else:
+            scope = "master"
+            signing_key = self._digest
+
+        self._prune_nonces()
+        nonce_key = (scope, nonce)
+        if nonce_key in self._seen_nonces:
+            return False
+
+        expected = compute_request_signature(signing_key, method, raw_path, ts, nonce, body)
+        if not hmac.compare_digest(expected, sig):
+            return False
+
+        # Record nonce ONLY after cryptographic verification succeeds
+        if len(self._seen_nonces) >= MAX_SEEN_NONCES:
+            oldest = min(self._seen_nonces, key=lambda k: self._seen_nonces[k])
+            self._seen_nonces.pop(oldest, None)
+        self._seen_nonces[nonce_key] = self._clock() + HMAC_NONCE_TTL_SEC
+        return True
 
     @staticmethod
     def extract_session_cookie(headers: Optional[dict[str, str]]) -> Optional[str]:
@@ -291,21 +574,6 @@ class PortalAuthManager:
             return None
         cookies = parse_cookies(headers.get("cookie", ""))
         return cookies.get(SESSION_COOKIE_NAME)
-
-    def is_request_authorized(self, headers: Optional[dict[str, str]]) -> bool:
-        if not self.is_enabled:
-            return True
-        if not headers:
-            return False
-        cookie_tok = self.extract_session_cookie(headers)
-        if cookie_tok and self.validate_session(cookie_tok):
-            return True
-        auth_hdr = headers.get("authorization", "").strip()
-        if auth_hdr.lower().startswith("bearer "):
-            bearer = auth_hdr[7:].strip()
-            if bearer and self.validate_bearer(bearer):
-                return True
-        return False
 
     @staticmethod
     def build_set_cookie(token: Optional[str]) -> str:

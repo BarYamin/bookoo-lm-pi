@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- **Zero-plaintext Challenge-Response & Per-Request `Bookoo-HMAC` auth (Web Portal & Home Assistant):** Replaced plaintext `Authorization: Bearer` tokens and plaintext login/password-change payloads with single-use challenge-response (`GET /api/auth/challenge`) and replay-proof per-request `Bookoo-HMAC` request signing (`METHOD`, `PATH`, `±60 s` timestamp, single-use `nonce`, and `SHA-256(body)`). Browser sessions derive a per-session signing key locally (never sent over the wire) and restrict the `HttpOnly` cookie to the static HTML shell so stolen cookies cannot call `/api/*`. Plaintext `Bearer` and plaintext login are now rejected.
+
 ## [1.5.31] - 2026-12-25
 
 ### Changed

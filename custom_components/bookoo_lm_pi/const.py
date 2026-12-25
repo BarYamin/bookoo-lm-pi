@@ -21,6 +21,7 @@ PLATFORMS: list[Platform] = [
 
 STATUS_PATH = "/api/status"
 EVENTS_PATH = "/api/events"
+AUTH_CHALLENGE_PATH = "/api/auth/challenge"
 CONFIG_PATH = "/api/config"
 SHOTS_PATH = "/api/shots"
 SHOT_CURVE_SVG_PATH = "/api/shots/latest.svg"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import socket
 import time
@@ -17,6 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .auth import BookooHmacClient
 from .const import (
     DOMAIN,
     EVENTS_PATH,
@@ -46,6 +48,7 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         self.base_url = normalize_base_url(host)
         self._access_token = (access_token or "").strip() or None
+        self._hmac = BookooHmacClient(self.base_url, self._access_token)
         self._entry = entry
         self._session = async_get_clientsession(hass, family=socket.AF_INET)
         self._sse_task: asyncio.Task[None] | None = None
@@ -61,24 +64,39 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             config_entry=entry,
         )
 
-    def _auth_headers(self) -> dict[str, str] | None:
-        if not self._access_token:
-            return None
-        return {"Authorization": f"Bearer {self._access_token}"}
+    async def _async_signed_headers(
+        self,
+        method: str,
+        raw_path: str,
+        body: bytes = b"",
+        *,
+        force_refresh: bool = False,
+    ) -> dict[str, str]:
+        if not self._hmac.has_password:
+            return {}
+        await self._hmac.async_ensure_key(self._session, force_refresh=force_refresh)
+        return self._hmac.build_headers(method, raw_path, body)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetches a single snapshot from GET /api/status (initial refresh & fallback)."""
         url = f"{self.base_url}{STATUS_PATH}"
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         try:
-            async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
-                if resp.status == 401:
-                    raise ConfigEntryAuthFailed(
-                        "BOOKOO LM Bridge requires a Portal Password; reconfigure the integration."
-                    )
-                if resp.status != 200:
-                    raise UpdateFailed(f"HTTP {resp.status} from {url}")
-                data = await resp.json()
+            for attempt in range(2):
+                headers = await self._async_signed_headers(
+                    "GET", STATUS_PATH, force_refresh=(attempt == 1)
+                )
+                async with self._session.get(url, headers=headers or None, timeout=timeout) as resp:
+                    if resp.status == 401:
+                        if attempt == 0 and self._hmac.has_password:
+                            continue
+                        raise ConfigEntryAuthFailed(
+                            "BOOKOO LM Bridge requires a Portal Password; reconfigure the integration."
+                        )
+                    if resp.status != 200:
+                        raise UpdateFailed(f"HTTP {resp.status} from {url}")
+                    data = await resp.json()
+                    break
         except ConfigEntryAuthFailed:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
@@ -101,15 +119,22 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             url = f"{self.base_url}{SHOTS_PATH}"
             timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
             try:
-                async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
-                    if resp.status == 200:
-                        payload = await resp.json()
-                        shots = payload.get("shots") if isinstance(payload, dict) else None
-                        if isinstance(shots, list) and shots and isinstance(shots[0], dict):
-                            curve = shots[0].get("curve")
-                            if isinstance(curve, list):
-                                self.last_shot_curve = curve
-                                self._curve_shot_id = sid
+                for attempt in range(2):
+                    headers = await self._async_signed_headers(
+                        "GET", SHOTS_PATH, force_refresh=(attempt == 1)
+                    )
+                    async with self._session.get(url, headers=headers or None, timeout=timeout) as resp:
+                        if resp.status == 401 and attempt == 0 and self._hmac.has_password:
+                            continue
+                        if resp.status == 200:
+                            payload = await resp.json()
+                            shots = payload.get("shots") if isinstance(payload, dict) else None
+                            if isinstance(shots, list) and shots and isinstance(shots[0], dict):
+                                curve = shots[0].get("curve")
+                                if isinstance(curve, list):
+                                    self.last_shot_curve = curve
+                                    self._curve_shot_id = sid
+                        break
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
                 pass
         if self.last_shot_curve and self._curve_shot_id == sid:
@@ -120,21 +145,37 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         path: str,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Sends a POST command to the bridge REST API and refreshes telemetry."""
+        """Sends a signed POST command to the bridge REST API and refreshes telemetry."""
         url = f"{self.base_url}{path}"
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
+        body_bytes = (
+            json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            if payload is not None
+            else b""
+        )
         try:
-            async with self._session.post(url, json=payload, headers=self._auth_headers(), timeout=timeout) as resp:
-                body: dict[str, Any] = {}
-                try:
-                    raw = await resp.json()
-                    if isinstance(raw, dict):
-                        body = raw
-                except ValueError:
-                    pass
-                if resp.status != 200:
-                    err = body.get("error") or f"HTTP {resp.status}"
-                    raise HomeAssistantError(f"BOOKOO LM Bridge rejected {path}: {err}")
+            for attempt in range(2):
+                headers = await self._async_signed_headers(
+                    "POST", path, body_bytes, force_refresh=(attempt == 1)
+                )
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                async with self._session.post(
+                    url, data=body_bytes or None, headers=headers or None, timeout=timeout
+                ) as resp:
+                    if resp.status == 401 and attempt == 0 and self._hmac.has_password:
+                        continue
+                    body: dict[str, Any] = {}
+                    try:
+                        raw = await resp.json()
+                        if isinstance(raw, dict):
+                            body = raw
+                    except ValueError:
+                        pass
+                    if resp.status != 200:
+                        err = body.get("error") or f"HTTP {resp.status}"
+                        raise HomeAssistantError(f"BOOKOO LM Bridge rejected {path}: {err}")
+                    break
         except HomeAssistantError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -152,12 +193,19 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         url = f"{self.base_url}{path}"
         timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
         try:
-            async with self._session.get(url, headers=self._auth_headers(), timeout=timeout) as resp:
-                if resp.status != 200:
-                    return None
-                return await resp.read()
+            for attempt in range(2):
+                headers = await self._async_signed_headers(
+                    "GET", path, force_refresh=(attempt == 1)
+                )
+                async with self._session.get(url, headers=headers or None, timeout=timeout) as resp:
+                    if resp.status == 401 and attempt == 0 and self._hmac.has_password:
+                        continue
+                    if resp.status != 200:
+                        return None
+                    return await resp.read()
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return None
+        return None
 
     def start_sse(self) -> None:
         """Starts the persistent background SSE listener task."""
@@ -234,22 +282,31 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if parsed.query:
             path = f"{path}?{parsed.query}"
         host_header = parsed.netloc or host
-        auth_line = f"Authorization: Bearer {self._access_token}\r\n" if self._access_token else ""
-        req_bytes = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host_header}\r\n"
-            f"Accept: text/event-stream\r\n"
-            f"Cache-Control: no-cache\r\n"
-            f"{auth_line}"
-            f"Connection: close\r\n"
-            f"\r\n"
-        ).encode("utf-8")
 
         backoff = SSE_RECONNECT_MIN_SECONDS
+        auth_refreshed = False
 
         while not self._stopping:
             writer: asyncio.StreamWriter | None = None
             try:
+                auth_hdrs = await self._async_signed_headers(
+                    "GET", path, force_refresh=auth_refreshed
+                )
+                auth_line = (
+                    f"Authorization: {auth_hdrs['Authorization']}\r\n"
+                    if "Authorization" in auth_hdrs
+                    else ""
+                )
+                req_bytes = (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {host_header}\r\n"
+                    f"Accept: text/event-stream\r\n"
+                    f"Cache-Control: no-cache\r\n"
+                    f"{auth_line}"
+                    f"Connection: close\r\n"
+                    f"\r\n"
+                ).encode("utf-8")
+
                 async with asyncio.timeout(HTTP_TIMEOUT_SECONDS):
                     reader, writer = await self._open_sse_connection(host, port, use_ssl)
                     writer.write(req_bytes)
@@ -266,12 +323,18 @@ class BookooLmPiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             break
 
                 if status_code == 401:
+                    writer.close()
+                    writer = None
+                    if self._hmac.has_password and not auth_refreshed:
+                        auth_refreshed = True
+                        continue
                     _LOGGER.warning(
                         "BOOKOO LM Bridge SSE returned HTTP 401 — triggering reauth flow"
                     )
-                    writer.close()
                     self._entry.async_start_reauth(self.hass)
                     return
+
+                auth_refreshed = False
 
                 if status_code == 404:
                     _LOGGER.info(
