@@ -504,6 +504,15 @@ PORTAL_HTML = """<!doctype html>
   .badge.fast { background: #2b2412; border-color: #8d6e1f; color: var(--amber); }
   .badge.slow { background: #132536; border-color: #1e6ea8; color: var(--cyan); }
   .badge.channeling, .badge.choked { background: #2d1618; border-color: #8e2c32; color: #ef9a9a; }
+  .badge.live { background: #102a36; border-color: #29b6f6; color: var(--cyan); animation: livePulse 1.4s ease-in-out infinite; }
+  .badge.settling { background: #2b2412; border-color: #8d6e1f; color: var(--amber); }
+  @keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.62; } }
+  .dose-wrap { margin-top: 10px; display: none; }
+  .dose-meta { display: flex; justify-content: space-between; font-size: 0.74rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-bottom: 4px; }
+  .dose-track { height: 7px; border-radius: 999px; background: #12171e; border: 1px solid #242c36; overflow: hidden; }
+  .dose-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #29b6f6, #4fc3f7); transition: width 90ms linear; border-radius: 999px; }
+  .dose-fill.near { background: linear-gradient(90deg, #43a047, #66bb6a); }
+  .dose-fill.over { background: linear-gradient(90deg, #fb8c00, #ffd54f); }
   .shot-grid {
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px;
   }
@@ -607,6 +616,10 @@ PORTAL_HTML = """<!doctype html>
         <div><span class="m-lbl">FLOW</span><span class="flow" id="flow">0.00 g/s</span></div>
         <div><span class="m-lbl">BATTERY</span><span id="batt">--%</span></div>
       </div>
+      <div class="dose-wrap" id="doseBarWrap">
+        <div class="dose-meta"><span id="doseBarLbl">TARGET DOSE</span><span id="doseBarVal">0.0 / 36.0 g</span></div>
+        <div class="dose-track"><div class="dose-fill" id="doseBarFill"></div></div>
+      </div>
       <div class="actions" style="margin-top:12px">
         <button class="primary" id="tareBtn" onclick="tareScale()">Tare</button>
         <button id="tareStartBtn" onclick="tareStartScale()" disabled>Tare + Start</button>
@@ -635,7 +648,7 @@ PORTAL_HTML = """<!doctype html>
 
     <div class="card" id="shotCard">
       <div class="shot-hdr">
-        <h2>Last Shot &amp; Dial-In</h2>
+        <h2 id="shotCardTitle">Last Shot &amp; Dial-In</h2>
         <span class="badge" id="shotBadge">No shots yet</span>
       </div>
       <div class="sub" id="shotHint" style="margin-bottom:8px">Pull an espresso shot (&gt;= 5 g) to record extraction curve, drip-tail, and dial-in hints.</div>
@@ -1076,11 +1089,21 @@ function syncUptime(version, uptimeSec) {
   }
 }
 
+let _activeBrewLive = false;
+let _sseConnected = false;
+let _liveRenderMode = false;
+
 async function poll() {
   try {
     const r = await fetch('/api/status', { cache: 'no-store' });
     if (r.status === 401) { await handleAuthExpired(); return; }
     const d = await r.json();
+    applyStatus(d);
+  } catch (e) {}
+}
+
+function applyStatus(d) {
+  try {
     syncUptime(d.version, d.uptime_s);
     syncAuthUi(!!(d.auth && d.auth.enabled));
 
@@ -1096,6 +1119,27 @@ async function poll() {
     document.getElementById('flow').textContent = `${(d.bookoo.flow_gps || 0).toFixed(2)} g/s`;
     document.getElementById('batt').textContent = d.bookoo.connected ? `${d.bookoo.battery}%` : '--%';
     document.getElementById('tareBtn').disabled = !d.bookoo.connected;
+
+    // Live target-dose progress bar
+    const doseWrap = document.getElementById('doseBarWrap');
+    const targetDose = (d.active_shot && d.active_shot.target_dose_g) || d.mini.target_dose_g;
+    if (doseWrap && d.mini.connected && targetDose && Number(targetDose) > 0) {
+      const tgt = Number(targetDose);
+      const curG = (d.active_shot && typeof d.active_shot.current_weight_g === 'number')
+        ? Math.max(0, d.active_shot.current_weight_g)
+        : (d.bookoo.connected && d.bookoo.fresh ? Math.max(0, Number(d.bookoo.grams) || 0) : 0);
+      const pct = Math.max(0, Math.min(100, (curG / tgt) * 100));
+      doseWrap.style.display = 'block';
+      document.getElementById('doseBarLbl').textContent = d.mini.brew_by_time_enabled
+        ? `BBT ${Number(d.mini.brew_by_time_sec || 28).toFixed(0)}s · TARGET ${tgt.toFixed(1)} g`
+        : `TARGET DOSE ${tgt.toFixed(1)} g`;
+      document.getElementById('doseBarVal').textContent = `${curG.toFixed(1)} / ${tgt.toFixed(1)} g · ${Math.round(pct)}%`;
+      const fill = document.getElementById('doseBarFill');
+      fill.style.width = `${pct.toFixed(1)}%`;
+      fill.className = 'dose-fill' + (curG > tgt * 1.05 ? ' over' : (curG >= tgt * 0.94 ? ' near' : ''));
+    } else if (doseWrap) {
+      doseWrap.style.display = 'none';
+    }
 
     const bkConn = !!d.bookoo.connected;
     const relRem = d.bookoo.released_remaining_s || 0;
@@ -1332,16 +1376,29 @@ async function poll() {
         : (updAvail && latestVer ? `Pull & Install v${latestVer}` : 'Pull & Install');
     }
 
-    const lb = document.getElementById('logBox');
-    const newLogs = (d.logs || []).join('\\n');
-    const sel = window.getSelection ? window.getSelection().toString() : '';
-    if (newLogs !== lastLogText && !sel) {
-      const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
-      lb.textContent = newLogs;
-      lastLogText = newLogs;
-      if (atBottom) lb.scrollTop = lb.scrollHeight;
+    if (Array.isArray(d.logs)) {
+      const lb = document.getElementById('logBox');
+      const newLogs = d.logs.join('\\n');
+      const sel = window.getSelection ? window.getSelection().toString() : '';
+      if (newLogs !== lastLogText && !sel) {
+        const atBottom = lb.scrollHeight - lb.scrollTop - lb.clientHeight < 30;
+        lb.textContent = newLogs;
+        lastLogText = newLogs;
+        if (atBottom) lb.scrollTop = lb.scrollHeight;
+      }
     }
-    syncLastShot(d.last_shot || null);
+    _activeBrewLive = !!(d.active_shot || (d.mini && d.mini.timer_running));
+    if (d.active_shot && (d.active_shot.state === 'brewing' || d.active_shot.state === 'settling')) {
+      renderLiveExtraction(d.active_shot);
+    } else {
+      if (_liveRenderMode) {
+        _liveRenderMode = false;
+        const hdr = document.getElementById('shotCardTitle');
+        if (hdr) hdr.textContent = 'Last Shot & Dial-In';
+        loadShots(true);
+      }
+      syncLastShot(d.last_shot || null);
+    }
   } catch (e) {}
 }
 
@@ -1562,6 +1619,11 @@ function drawShotChart() {
     const lx = Math.min(W - padR - 18, Math.max(padL + 18, xv)).toFixed(1);
     markers += `<line x1="${xv.toFixed(1)}" y1="${padT}" x2="${xv.toFixed(1)}" y2="${baseY}" stroke="#ef9a9a" stroke-dasharray="3,3" stroke-width="1.2" opacity="0.85"/>`;
     markers += `<text x="${lx}" y="${padT - 6}" fill="#ef9a9a" font-size="9.5" font-family="sans-serif" text-anchor="middle">Cut</text>`;
+  }
+  if (shot.target_dose_g && Number(shot.target_dose_g) > 0 && Number(shot.target_dose_g) <= maxW) {
+    const yt = yW(Number(shot.target_dose_g));
+    markers += `<line x1="${padL}" y1="${yt.toFixed(1)}" x2="${W - padR}" y2="${yt.toFixed(1)}" stroke="#ffd54f" stroke-dasharray="4,4" stroke-width="1" opacity="0.42"/>`;
+    markers += `<text x="${(W - padR - 2).toFixed(1)}" y="${(yt - 3).toFixed(1)}" fill="#ffd54f" font-size="8.8" font-family="ui-monospace,monospace" text-anchor="end" opacity="0.72">Target ${Number(shot.target_dose_g).toFixed(1)}g</text>`;
   }
 
   let ticks = '';
@@ -1823,7 +1885,57 @@ function renderShotCurve(shot) {
   drawShotChart();
 }
 
+function renderLiveExtraction(active) {
+  _liveRenderMode = true;
+  const hdr = document.getElementById('shotCardTitle');
+  const body = document.getElementById('shotBody');
+  const badge = document.getElementById('shotBadge');
+  const hint = document.getElementById('shotHint');
+  if (hdr) hdr.textContent = 'Live Extraction';
+  body.style.display = 'block';
+  const settling = active.state === 'settling';
+  badge.className = 'badge ' + (settling ? 'settling' : 'live');
+  badge.textContent = settling ? 'Live · Settling' : 'Live · Brewing';
+  hint.textContent = settling
+    ? 'Valve closed — measuring drip tail and computing dial-in summary...'
+    : 'Streaming real-time weight & flow curve from BOOKOO scale...';
+
+  const curG = Number(active.current_weight_g || 0);
+  const tgt = active.target_dose_g;
+  if (settling && active.valve_cut_g !== null && active.valve_cut_g !== undefined) {
+    const drip = Math.max(0, curG - Number(active.valve_cut_g));
+    document.getElementById('shotYield').textContent =
+      `${curG.toFixed(1)}g (${Number(active.valve_cut_g).toFixed(1)} + ${drip.toFixed(1)})`;
+  } else {
+    document.getElementById('shotYield').textContent = tgt
+      ? `${curG.toFixed(1)}g / ${Number(tgt).toFixed(1)}g`
+      : `${curG.toFixed(1)}g`;
+  }
+  const fd = (active.first_drop_s !== null && active.first_drop_s !== undefined)
+    ? `${Number(active.first_drop_s).toFixed(1)}s` : 'waiting...';
+  const extS = (active.first_drop_s !== null && active.first_drop_s !== undefined)
+    ? Math.max(0, Number(active.elapsed_s || 0) - Number(active.first_drop_s))
+    : Number(active.elapsed_s || 0);
+  document.getElementById('shotTime').textContent = `${fd} / ${extS.toFixed(1)}s`;
+  document.getElementById('shotFlow').textContent =
+    `${Number(active.live_flow_gps || 0).toFixed(2)} / ${Number(active.peak_flow_gps || 0).toFixed(2)} g/s`;
+  const modeLbl = active.brew_mode === 'bbt' ? 'BBT' : 'BBW';
+  document.getElementById('shotValve').textContent =
+    `${Number(active.elapsed_s || 0).toFixed(1)}s · ${modeLbl}${tgt ? ` (${Number(tgt).toFixed(1)}g)` : ''}`;
+
+  const syntheticShot = {
+    final_weight_g: Math.max(curG, tgt ? Number(tgt) : 10),
+    first_drop_s: active.first_drop_s,
+    valve_time_s: active.valve_time_s,
+    target_dose_g: tgt,
+    flow_source: '10hz_reg',
+    curve: active.curve || []
+  };
+  renderShotCurve(syntheticShot);
+}
+
 function renderSelectedShot() {
+  if (_liveRenderMode) return;
   const body = document.getElementById('shotBody');
   const badge = document.getElementById('shotBadge');
   const hint = document.getElementById('shotHint');
@@ -2553,8 +2665,61 @@ async function clearLogs() {
   document.getElementById('logBox').textContent = '';
 }
 
-poll();
-setInterval(poll, 600);
+async function startLiveStream() {
+  if (_isHaProxy || !window.ReadableStream || !window.TextDecoder) return;
+  let backoffMs = 1000;
+  while (true) {
+    try {
+      const r = await fetch('/api/events?live=1', {
+        cache: 'no-store',
+        headers: { 'Accept': 'text/event-stream' }
+      });
+      if (r.status === 401) { await handleAuthExpired(); return; }
+      if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
+      _sseConnected = true;
+      backoffMs = 1000;
+      const reader = r.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\\n\\n')) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of block.split('\\n')) {
+            if (line.startsWith('data:')) {
+              try { applyStatus(JSON.parse(line.slice(5).trim())); } catch (_) {}
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    _sseConnected = false;
+    await new Promise(res => setTimeout(res, backoffMs));
+    backoffMs = Math.min(5000, backoffMs * 1.5);
+  }
+}
+
+function schedulePollLoop() {
+  const isSysTab = document.getElementById('tab-system')?.classList.contains('active');
+  const delayMs = _sseConnected
+    ? (isSysTab ? 2500 : 8000)
+    : (_activeBrewLive ? 200 : 800);
+  setTimeout(async () => {
+    if (!_sseConnected || document.getElementById('tab-system')?.classList.contains('active')) {
+      await poll();
+    }
+    schedulePollLoop();
+  }, delayMs);
+}
+
+poll().then(() => {
+  startLiveStream();
+  schedulePollLoop();
+});
 setInterval(renderUptime, 1000);
 </script>
 </body>
@@ -2638,7 +2803,9 @@ class WebPortalServer:
                         json.dumps({"error": "Authentication required", "auth_required": True}).encode("utf-8"),
                     )
                     return
-                await self._stream_events(writer)
+                _, _, qs = path.partition("?")
+                include_live = "live=1" in qs.split("&")
+                await self._stream_events(writer, include_live=include_live)
                 return
             status, content_type, payload, extra_headers = await self._dispatch_full(
                 method, path, body, headers=headers, client_ip=client_ip
@@ -3227,10 +3394,18 @@ class WebPortalServer:
 
         return self._json_err("404 Not Found", f"Unknown endpoint {method} {path}")
 
-    def _build_event_snapshot(self, now: Optional[float] = None, include_uptime: bool = True) -> dict[str, Any]:
+    def _build_event_snapshot(
+        self,
+        now: Optional[float] = None,
+        include_uptime: bool = True,
+        include_live: bool = False,
+    ) -> dict[str, Any]:
         raw = dict(self._cb.get_status())
         raw.pop("logs", None)
+        if not include_live:
+            raw.pop("active_shot", None)
         raw["version"] = __version__
+        raw["auth"] = {"enabled": bool(self._auth and self._auth.is_enabled)}
         if include_uptime:
             raw["uptime_s"] = int((time.monotonic() if now is None else now) - self._started_at)
         return raw
@@ -3241,6 +3416,8 @@ class WebPortalServer:
         mini = snap.get("mini") or {}
         ota = snap.get("ota") or {}
         last_shot = snap.get("last_shot") or {}
+        active_shot = snap.get("active_shot") or {}
+        fw_upd = bookoo.get("firmware_update") or {}
         bbt = mini.get("brew_by_time") or {}
         return (
             bool(bookoo.get("connected")),
@@ -3256,6 +3433,8 @@ class WebPortalServer:
             bookoo.get("model"),
             bookoo.get("firmware_raw"),
             bookoo.get("firmware_version"),
+            fw_upd.get("latest_version"),
+            bool(fw_upd.get("update_available")),
             bookoo.get("serial_number"),
             bookoo.get("current_mode"),
             bookoo.get("bbw_compatible_mode"),
@@ -3289,14 +3468,22 @@ class WebPortalServer:
             ota.get("channel"),
             ota.get("latest_version"),
             bool(ota.get("update_available")),
+            active_shot.get("state"),
+            active_shot.get("elapsed_s"),
+            len(active_shot.get("curve") or []),
             last_shot.get("id"),
             last_shot.get("final_weight_g"),
             last_shot.get("dial_in_tag"),
             snap.get("version"),
         )
 
-    async def _stream_events(self, writer: asyncio.StreamWriter) -> None:
-        """Streams real-time bridge status over Server-Sent Events (5 Hz active, 15 s idle keepalive)."""
+    async def _stream_events(
+        self,
+        writer: asyncio.StreamWriter,
+        *,
+        include_live: bool = False,
+    ) -> None:
+        """Streams real-time bridge status over SSE (10 Hz live cockpit / 5 Hz HA, 15 s idle keepalive)."""
         if len(self._sse_writers) >= 8:
             await self._write_response(
                 writer,
@@ -3322,7 +3509,7 @@ class WebPortalServer:
         peer = writer.get_extra_info("peername")
         peer_str = f"{peer[0]}:{peer[1]}" if isinstance(peer, tuple) and len(peer) >= 2 else str(peer)
         self._sse_writers.add(writer)
-        log.info("SSE client connected (%s, active=%d)", peer_str, len(self._sse_writers))
+        log.info("SSE client connected (%s, active=%d%s)", peer_str, len(self._sse_writers), ", live" if include_live else "")
         try:
             writer.write(header)
             await writer.drain()
@@ -3333,9 +3520,10 @@ class WebPortalServer:
 
             while not self._stopping and not writer.is_closing():
                 now = time.monotonic()
-                snap = self._build_event_snapshot(include_uptime=False)
+                snap = self._build_event_snapshot(include_uptime=False, include_live=include_live)
                 key = self._event_change_key(snap)
                 timer_running = bool((snap.get("mini") or {}).get("timer_running"))
+                live_active = bool(snap.get("active_shot")) or timer_running
 
                 if last_key is None or key != last_key or timer_running or (now - last_data_sent) >= 60.0:
                     snap["uptime_s"] = int(now - self._started_at)
@@ -3350,7 +3538,7 @@ class WebPortalServer:
                     await writer.drain()
                     last_heartbeat_sent = now
 
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.1 if (include_live and live_active) else 0.2)
             if not writer.is_closing():
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()

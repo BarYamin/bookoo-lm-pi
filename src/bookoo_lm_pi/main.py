@@ -286,6 +286,7 @@ async def run_daemon(
                 "pairing_remaining_s": session.pairing_remaining_sec(),
             },
             "ota": ota.get_cached_status(),
+            "active_shot": shot_tracker.active_shot_snapshot(),
             "last_shot": shot_tracker.last_shot_summary(),
             "logs": log_buffer.snapshot(),
         }

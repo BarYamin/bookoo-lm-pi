@@ -823,6 +823,35 @@ class ShotTracker:
         shot = self.last_shot
         return shot.to_summary_dict() if shot is not None else None
 
+    def active_shot_snapshot(self) -> Optional[dict[str, Any]]:
+        """Returns a compact live extraction snapshot while brewing/settling, or None when idle."""
+        if self._state == "idle":
+            return None
+        elapsed_s = round(max(0.0, self._clock() - self._started_mono), 2)
+        curve = [list(pt) for pt in self._curve]
+        live_w = round(max(0.0, self._last_grams), 2)
+        if self._curve_flow_count > 0:
+            live_f = round(self._curve_flow_sum / self._curve_flow_count, 2)
+        elif self._flow_series:
+            live_f = round(self._flow_series[-1][1], 2)
+        else:
+            live_f = 0.0
+        if not curve or elapsed_s > curve[-1][0] + 0.04:
+            curve.append([elapsed_s, live_w, live_f])
+        return {
+            "state": self._state,
+            "elapsed_s": round(elapsed_s, 1),
+            "first_drop_s": round(self._first_drop_s, 2) if self._first_drop_s is not None else None,
+            "valve_time_s": round(self._valve_time_s, 2) if self._state == "settling" else None,
+            "valve_cut_g": round(self._valve_cut_g, 2) if self._state == "settling" else None,
+            "current_weight_g": live_w,
+            "live_flow_gps": live_f,
+            "peak_flow_gps": round(self._peak_flow_gps, 2),
+            "target_dose_g": self._active_target_dose_g,
+            "brew_mode": self._active_brew_mode,
+            "curve": curve,
+        }
+
     def get_history(self) -> list[dict[str, Any]]:
         return [shot.to_dict() for shot in self._history]
 

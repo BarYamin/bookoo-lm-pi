@@ -4388,6 +4388,102 @@ async def test_bookoo_instant_discovery_poweroff_keepalive_and_mode_poll_skip(mo
     assert written == [bookoo.cmd_switch_mode(1, 0)]
 
 
+async def test_live_10hz_cockpit_active_shot_snapshot_and_sse_isolation(tmp_path) -> None:
+    import json
+    import socket
+    from bookoo_lm_pi.shot_tracker import ShotTracker
+    from bookoo_lm_pi.web_server import PORTAL_HTML, PortalCallbacks, WebPortalServer
+
+    now = [100.0]
+    tracker = ShotTracker(shots_file=tmp_path / "shots.json", clock=lambda: now[0])
+    assert tracker.active_shot_snapshot() is None
+
+    # Open valve and feed samples -> active_shot_snapshot streams live curve
+    tracker.on_valve_open(0.2, brew_mode="bbw", target_dose_g=36.0)
+    tracker.on_sample(0.0, 0.0)
+    now[0] += 3.5
+    tracker.on_sample(0.3, 0.4)
+    now[0] += 5.0
+    tracker.on_sample(8.2, 1.65)
+
+    snap_brew = tracker.active_shot_snapshot()
+    assert snap_brew is not None
+    assert snap_brew["state"] == "brewing"
+    assert snap_brew["target_dose_g"] == 36.0
+    assert snap_brew["first_drop_s"] == 3.5
+    assert snap_brew["valve_time_s"] is None
+    assert snap_brew["current_weight_g"] == 8.2
+    assert len(snap_brew["curve"]) >= 2
+
+    # Close valve -> settling state includes valve_time_s & valve_cut_g
+    now[0] += 15.0
+    tracker.on_sample(35.0, 1.7)
+    tracker.on_valve_close()
+    now[0] += 0.8
+    tracker.on_sample(35.6, 0.5)
+    snap_settle = tracker.active_shot_snapshot()
+    assert snap_settle is not None
+    assert snap_settle["state"] == "settling"
+    assert snap_settle["valve_cut_g"] == 35.0
+    assert snap_settle["valve_time_s"] == 23.5
+
+    # Verify /api/events omits active_shot (keeps HA lean) while /api/events?live=1 includes it
+    async def _noop(*_a, **_kw):
+        return True
+
+    cb = PortalCallbacks(
+        get_status=lambda: {
+            "bookoo": {"connected": True, "fresh": True, "grams": 35.6, "flow_gps": 0.5, "battery": 85},
+            "mini": {"connected": True, "timer_s": 23.5, "timer_running": False, "target_dose_g": 36.0},
+            "active_shot": tracker.active_shot_snapshot(),
+            "last_shot": None,
+            "logs": ["log-line"],
+        },
+        scan_bookoo=lambda: asyncio.sleep(0, result=[]),
+        bind_bookoo=_noop,
+        forget_bookoo=_noop,
+        tare_bookoo=_noop,
+        set_advertise_name=_noop,
+        set_keepalive_when_off=_noop,
+        start_pairing=lambda: asyncio.sleep(0, result=180),
+        stop_pairing=_noop,
+        clear_logs=lambda: None,
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+    srv = WebPortalServer(callbacks=cb, host="127.0.0.1", port=free_port)
+    await srv.start()
+    try:
+        async def _read_first_sse_json(req_path: str) -> dict:
+            r, w = await asyncio.open_connection("127.0.0.1", free_port)
+            w.write(f"GET {req_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+            await w.drain()
+            try:
+                while True:
+                    line = await asyncio.wait_for(r.readline(), timeout=3.0)
+                    if line.startswith(b"data:"):
+                        return json.loads(line[5:].decode("utf-8").strip())
+            finally:
+                w.close()
+                await w.wait_closed()
+
+        ha_ev = await _read_first_sse_json("/api/events")
+        assert "active_shot" not in ha_ev
+        assert "logs" not in ha_ev
+
+        live_ev = await _read_first_sse_json("/api/events?live=1")
+        assert "active_shot" in live_ev and live_ev["active_shot"]["state"] == "settling"
+        assert "logs" not in live_ev
+    finally:
+        await srv.stop()
+
+    assert "doseBarWrap" in PORTAL_HTML
+    assert "renderLiveExtraction(" in PORTAL_HTML
+    assert "startLiveStream(" in PORTAL_HTML
+
+
 
 
 

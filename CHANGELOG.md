@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Live 10 Hz Extraction Cockpit (Web Portal):** Switched the Web Portal to a persistent `Bookoo-HMAC`-signed SSE stream (`GET /api/events?live=1`, 10 Hz during active brews while keeping Home Assistant's `/api/events` stream lean), added a real-time **Target Dose** progress bar under the weight readout, and added live point-by-point **Weight & Flow SVG curve** rendering (`Live · Brewing` → `Live · Settling` → saved dial-in summary) with a dashed target-dose guide line.
+
 ## [1.5.32] - 2026-12-25
 
 ### Added
