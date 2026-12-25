@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.33] - 2026-12-25
+
 ### Added
 - **Live 10 Hz Extraction Cockpit (Web Portal):** Switched the Web Portal to a persistent `Bookoo-HMAC`-signed SSE stream (`GET /api/events?live=1`, 10 Hz during active brews while keeping Home Assistant's `/api/events` stream lean), added a real-time **Target Dose** progress bar under the weight readout, and added live point-by-point **Weight & Flow SVG curve** rendering (`Live · Brewing` → `Live · Settling` → saved dial-in summary) with a dashed target-dose guide line.
 - **BOOKOO Mini `v1.5.1+` Power-On Press Control (`0x27` `fast_startup`):** Auto-queries and lets you toggle **Long press** vs **Short press** power-on directly from the Web Portal **Scale** tab (`POST /api/bookoo/settings`) and Home Assistant (`Short-press power on` switch).
@@ -77,7 +79,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Home Assistant SSE stability:** Switched the Pi `/api/events` stream to RFC-compliant HTTP/1.1 chunked transfer encoding and updated the HACS coordinator to use a direct `asyncio` TCP stream with cached IPv4 mDNS fallback, resolving 10-second SSE timeouts in Home Assistant Core.
 
-[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.32...HEAD
+[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.33...HEAD
+[1.5.33]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.32...v1.5.33
 [1.5.32]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.31...v1.5.32
 [1.5.31]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.30...v1.5.31
 [1.5.30]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.29...v1.5.30
