@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Linea Mini cannot reconnect after a `bluetoothd` restart:** The LM GATT application and advertisement are registered once at startup and are silently dropped when `bluetoothd` restarts (crash, package upgrade, `systemctl restart bluetooth`). A watchdog follows the `org.bluez` bus-name owner; when a new `bluetoothd` appears the bridge shuts down cleanly and exits `75`, and systemd starts a fresh bridge (`bluez_watchdog.py`, `StartLimitIntervalSec=0`). A late `bluetoothd` at boot is not treated as a restart.
 - **Installers:** `install.sh` and the `.deb` `postinst` restart `bluetoothd` only while the bridge is stopped (`install.sh` now does it after the venv install, keeping bridge downtime to seconds).
 
+### Added
+- **Felicita scale backend (Arc / Incline / Parallel):** New `SCALE_TYPE` (`auto` default, `bookoo`, `felicita`). In `auto` the portal scan lists BOOKOO and Felicita scales; the bound scale's type is stored in `state.json` (`scale_type`) and pairing a scale of the other type restarts the bridge with the matching backend (exit `75`). Existing installs keep the BOOKOO backend (no stored type = BOOKOO). `FelicitaBleClient` reuses `BookooBleClient` pairing, bound-MAC discovery, reconnect, BlueZ recovery, tare/timer debouncing, auto-tare and 1st-drop logic; it decodes the 0xFFE1 weight frames (weight, unit, battery), estimates flow from the weight stream, maps TARE/TIMER to the Felicita `T`/`R`/`S`/`C` commands, and drops BOOKOO-only commands. With a Felicita the portal shows "Felicita" and hides BOOKOO-only controls; the BOOKOO portal is byte-identical.
+
 ### Changed
 - Two tests that need Linux-only kernel APIs (`AF_UNIX SOCK_SEQPACKET`, `select.epoll`) are skipped on non-Linux hosts.
 

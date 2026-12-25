@@ -131,8 +131,13 @@ class WebPortalServer:
         host: str = "0.0.0.0",
         port: int = 80,
         auth: Optional[PortalAuthManager] = None,
+        portal_html: Optional[str] = None,
+        unlock_html: Optional[str] = None,
     ) -> None:
         self._cb = callbacks
+        # Rendered for the active scale backend by main.py (scales.portal_html_for); default: BOOKOO.
+        self._portal_html = (portal_html if portal_html is not None else PORTAL_HTML).encode("utf-8")
+        self._unlock_html = (unlock_html if unlock_html is not None else UNLOCK_HTML).encode("utf-8")
         self._host = host
         self._requested_port = port
         self._auth = auth
@@ -385,8 +390,8 @@ class WebPortalServer:
         if method == "GET" and path in ("/", "/index.html"):
             has_shell_cookie = bool(auth is None or auth.has_valid_session_cookie(headers))
             if auth_enabled and not (is_hmac_authed or has_shell_cookie):
-                return "200 OK", "text/html; charset=utf-8", UNLOCK_HTML.encode("utf-8"), []
-            return "200 OK", "text/html; charset=utf-8", PORTAL_HTML.encode("utf-8"), []
+                return "200 OK", "text/html; charset=utf-8", self._unlock_html, []
+            return "200 OK", "text/html; charset=utf-8", self._portal_html, []
 
         if auth_enabled and not is_hmac_authed:
             return (

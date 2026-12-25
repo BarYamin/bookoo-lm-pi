@@ -86,7 +86,7 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 | **OS** | Raspberry Pi OS Lite 64-bit (Bookworm or newer; 32-bit `armhf` also works) |
 | **Storage & Power** | 8 GB+ microSD card + reliable 5V 1.5A–2.5A power supply placed within ~2–3 m of your Linea Mini |
 | **Network** | **2.4 GHz Wi-Fi** (note: Pi Zero 2 W does not support 5 GHz Wi-Fi) |
-| **Scale** | **BOOKOO Mini** (firmware v1.4.2+; v1.4.3+ recommended for `0x15` shutdown & `0xFF12` mode telemetry) or **BOOKOO Ultra** |
+| **Scale** | **BOOKOO Mini** (firmware v1.4.2+; v1.4.3+ recommended for `0x15` shutdown & `0xFF12` mode telemetry) or **BOOKOO Ultra**; also **Felicita Arc / Incline / Parallel** (weight, flow, battery, tare, timer — no BOOKOO-only controls) |
 | **Espresso Machine** | **La Marzocco Linea Mini** (connected / BBW-capable firmware paired via the official La Marzocco app) |
 | **Home Assistant** *(optional)* | Any modern Home Assistant instance on the same LAN (for HACS integration, Lovelace shot card, and triple-tap automations) |
 
@@ -181,6 +181,7 @@ Press `Ctrl+C` to exit logs.
    - Its MAC address is saved to `/var/lib/bookoo-lm-pi/state.json` and the Pi will reconnect automatically whenever you turn the scale on.
    - With **BBW Auto-Guard** enabled (default), the bridge automatically ensures the scale is in BBW-compatible **Timing** mode whenever it connects.
    - For lowest BBW lag, turn **Flow rate smoothing OFF** in the **Scale** tab.
+4. **Felicita scale instead?** The scan also lists Felicita scales (`SCALE_TYPE=auto`, the default). Pair it the same way; the bridge restarts once with the Felicita backend and the portal then shows "Felicita" and hides the BOOKOO-only controls (power-off, buzzer, auto-standby, smoothing, modes, Ultra settings). Brew-by-Weight works the same: the bridge computes the flow rate from the weight stream, and tare/timer use the Felicita's own commands.
 
 ---
 
@@ -269,7 +270,8 @@ Edit and restart with `sudo systemctl restart bookoo-lm-bridge`:
 |---|---|---|
 | `ADVERTISE_NAME` | `LMZ-BOOKOO` | Advertised BLE name (max 20 chars; can also be changed in the portal) |
 | `ADAPTER` | `hci0` | BlueZ HCI adapter |
-| `BOOKOO_MAC` | *(empty)* | Optional pinned BOOKOO MAC (leave empty to pair via Web Portal) |
+| `SCALE_TYPE` | `auto` | Scale backend: `auto` (type of the paired scale, BOOKOO if none), `bookoo`, or `felicita` |
+| `BOOKOO_MAC` | *(empty)* | Optional pinned scale MAC (leave empty to pair via Web Portal) |
 | `WEB_PORT` | `80` | Web Portal HTTP port (`0` to disable; auto-falls back to `8080` if busy) |
 | `KEEPALIVE_WHEN_OFF` | `true` | `true` = 0.00 g keepalive; `false` = Smart Standby |
 | `GITHUB_REPO` | `BarYamin/bookoo-lm-pi` | GitHub repo checked for 1-click Releases OTA updates |
