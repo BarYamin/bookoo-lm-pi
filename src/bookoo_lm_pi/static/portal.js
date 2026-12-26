@@ -150,6 +150,8 @@ function syncScaleDriverUi(bk) {
     if (relDesc) relDesc.textContent = `Need the official ${nextBrand} app? Release the scale so your phone can connect:`;
     const pairLink = document.getElementById('pairShortcut');
     if (pairLink) pairLink.textContent = `Pair a ${nextBrand} scale →`;
+    const autoShutLbl = document.getElementById('autoShutdownLbl');
+    if (autoShutLbl) autoShutLbl.textContent = `Auto power-off ${nextBrand} when Linea Mini enters standby`;
     document.querySelectorAll('.brand-name').forEach(el => { el.textContent = nextBrand; });
   }
   const tapHint = document.getElementById('tapGesturesHint');
