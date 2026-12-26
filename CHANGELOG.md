@@ -12,9 +12,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Instant event-driven Live SSE whenever BOOKOO is connected:** Wired `WebPortalServer.notify_update()` directly to incoming BOOKOO BLE measurement notifications so `/api/events?live=1` pushes every 10 Hz reading within milliseconds of arrival (even outside active brews, e.g. while dosing or taring), and increased the non-SSE polling fallback (e.g. HA sidebar proxy) from `800 ms` to `150 ms` whenever the scale is connected.
+- Two tests that need Linux-only kernel APIs (`AF_UNIX SOCK_SEQPACKET`, `select.epoll`) are skipped on non-Linux hosts.
 
 ### Fixed
 - **Scale firmware up-to-date indicator:** Replaced the wrapping `"Up to date"` pill next to **Check** with a compact circular green **`✓`** indicator (and `white-space: nowrap` on version pills) so the firmware row stays crisp on narrow mobile screens.
+- **Scale never reconnects after a link loss (BlueZ stale `Connected` state):** After a supervision timeout (e.g. the scale falls asleep) or a `bluetoothd` restart under a live link, BlueZ 5.66 can keep the scale's `Device1` marked `Connected`; every reconnect then fails with `failed to discover services, device disconnected`, forever. Before each connect the bridge now asks BlueZ whether it still claims a link the bridge does not hold and removes the stale device object (`Adapter1.RemoveDevice`; the bridge's own binding is kept). Because BlueZ can also keep the stale link internally while `Device1.Connected` already reads `false`, the first `failed to discover services` error removes the device object too (`bluez_recovery.py`).
+- **Linea Mini cannot reconnect after a `bluetoothd` restart:** The LM GATT application and advertisement are registered once at startup and are silently dropped when `bluetoothd` restarts (crash, package upgrade, `systemctl restart bluetooth`). A watchdog follows the `org.bluez` bus-name owner; when a new `bluetoothd` appears the bridge shuts down cleanly and exits `75`, and systemd starts a fresh bridge (`bluez_watchdog.py`, `StartLimitIntervalSec=0`). A late `bluetoothd` at boot is not treated as a restart.
+- **Installers:** `install.sh` and the `.deb` `postinst` restart `bluetoothd` only while the bridge is stopped (`install.sh` now does it after the venv install, keeping bridge downtime to seconds).
 
 ## [1.5.33] - 2026-12-25
 

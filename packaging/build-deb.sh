@@ -108,6 +108,7 @@ fi
 if [[ -d /run/systemd/system ]]; then
   systemctl daemon-reload
   systemctl enable bluetooth >/dev/null 2>&1 || true
+  systemctl stop bookoo-lm-bridge.service 2>/dev/null || true  # never restart bluetoothd under a live link
   systemctl restart bluetooth || true
   systemctl enable bookoo-lm-bridge.service
   systemctl restart bookoo-lm-bridge.service
