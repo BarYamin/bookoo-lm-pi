@@ -470,6 +470,91 @@ async def test_ota_hardening_url_checksum_and_private_staging(tmp_path) -> None:
         await updater.install_from_github()
 
 
+async def test_ota_dual_repo_and_brewbyproxy_package_migration_prep(tmp_path, monkeypatch) -> None:
+    from bookoo_lm_pi.ota_updater import (
+        OtaError,
+        OtaUpdater,
+        inspect_deb_package,
+        validate_release_asset_url,
+    )
+
+    # 1. Both BarYamin/bookoo-lm-pi and BarYamin/BrewByProxy URLs pass when configured with either slug
+    validate_release_asset_url(
+        "https://github.com/BarYamin/BrewByProxy/releases/download/v2.0.0/brewbyproxy_2.0.0_all.deb",
+        "BarYamin/bookoo-lm-pi",
+    )
+    validate_release_asset_url(
+        "https://github.com/BarYamin/bookoo-lm-pi/releases/download/v1.5.35/bookoo-lm-pi_1.5.35_all.deb",
+        "BarYamin/BrewByProxy",
+    )
+    # Still strictly fail-closed for third-party repos, custom forks, and path traversal
+    with pytest.raises(OtaError, match="outside BarYamin/bookoo-lm-pi releases"):
+        validate_release_asset_url(
+            "https://github.com/attacker/BrewByProxy/releases/download/v2.0.0/brewbyproxy_2.0.0_all.deb",
+            "BarYamin/bookoo-lm-pi",
+        )
+    with pytest.raises(OtaError, match="outside someone/fork releases"):
+        validate_release_asset_url(
+            "https://github.com/BarYamin/BrewByProxy/releases/download/v2.0.0/brewbyproxy_2.0.0_all.deb",
+            "someone/fork",
+        )
+    with pytest.raises(OtaError, match="outside BarYamin/bookoo-lm-pi releases"):
+        validate_release_asset_url(
+            "https://github.com/BarYamin/BrewByProxy/releases/download/../evil/brewbyproxy_2.0.0_all.deb",
+            "BarYamin/bookoo-lm-pi",
+        )
+
+    # 2. Release parser recognizes future brewbyproxy_*.deb assets
+    rel = OtaUpdater._parse_release_entry(
+        {
+            "id": 99,
+            "tag_name": "v2.0.0",
+            "prerelease": False,
+            "published_at": "2026-12-27T00:00:00Z",
+            "assets": [
+                {
+                    "id": 101,
+                    "name": "brewbyproxy_2.0.0_all.deb",
+                    "size": 123456,
+                    "browser_download_url": "https://github.com/BarYamin/BrewByProxy/releases/download/v2.0.0/brewbyproxy_2.0.0_all.deb",
+                },
+                {
+                    "id": 102,
+                    "name": "SHA256SUMS.txt",
+                    "size": 95,
+                    "browser_download_url": "https://github.com/BarYamin/BrewByProxy/releases/download/v2.0.0/SHA256SUMS.txt",
+                },
+            ],
+        },
+        channel="stable",
+        current_version="1.5.35",
+    )
+    assert rel is not None
+    assert rel.version == "2.0.0"
+    assert rel.name == "brewbyproxy_2.0.0_all.deb"
+    assert rel.update_available is True
+
+    # 3. inspect_deb_package accepts both bookoo-lm-pi and brewbyproxy, rejects unrelated packages
+    class _FakeProc:
+        def __init__(self, out: bytes) -> None:
+            self.returncode = 0
+            self._out = out
+
+        async def communicate(self):
+            return self._out, b""
+
+    outputs = iter([b"bookoo-lm-pi\t1.5.35\n", b"brewbyproxy\t2.0.0\n", b"unrelated-pkg\t1.0.0\n"])
+
+    async def _fake_exec(*args, **kwargs):
+        return _FakeProc(next(outputs))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    assert await inspect_deb_package(tmp_path / "a.deb") == ("bookoo-lm-pi", "1.5.35")
+    assert await inspect_deb_package(tmp_path / "b.deb") == ("brewbyproxy", "2.0.0")
+    with pytest.raises(OtaError, match="unrelated package 'unrelated-pkg'"):
+        await inspect_deb_package(tmp_path / "c.deb")
+
+
 def _build_synthetic_dfu_zip(fw_version: int) -> bytes:
     import io
     import zipfile

@@ -32,12 +32,21 @@ RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "${API_URL}"
 
 readarray -t RESOLVED < <(
   printf '%s' "${RELEASE_JSON}" | python3 - "${REPO}" "${CHANNEL}" <<'PY'
-import json, re, sys
+import json, re, sys, urllib.parse
 
 repo = sys.argv[1].strip("/")
 channel = sys.argv[2].strip().lower()
-prefix = f"https://github.com/{repo}/releases/download/"
-deb_re = re.compile(r"^bookoo-lm-pi_([^_/]+)_all\.deb$")
+trusted_aliases = {"baryamin/bookoo-lm-pi", "baryamin/brewbyproxy"}
+allowed_repos = trusted_aliases if repo.lower() in trusted_aliases else {repo.lower()}
+allowed_prefixes = tuple(f"/{r}/releases/download/" for r in allowed_repos)
+deb_re = re.compile(r"^(?:bookoo-lm-pi|brewbyproxy)_([^_/]+)_all\.deb$")
+
+def is_trusted_url(url: str) -> bool:
+    p = urllib.parse.urlparse(url or "")
+    if p.scheme != "https" or p.netloc.lower() != "github.com":
+        return False
+    pl = p.path.lower()
+    return ".." not in pl.split("/") and any(pl.startswith(pref) for pref in allowed_prefixes)
 
 def parse_ver(ver: str):
     clean = ver.lstrip("vV").split("+", 1)[0]
@@ -56,7 +65,7 @@ def extract(rel: dict):
     for a in rel.get("assets") or []:
         name = str(a.get("name") or "")
         url = str(a.get("browser_download_url") or "")
-        if not url.startswith(prefix):
+        if not is_trusted_url(url):
             continue
         if name == "SHA256SUMS.txt" and not sums_url:
             sums_url = url
@@ -72,7 +81,7 @@ data = json.loads(sys.stdin.read())
 candidates = [extract(r) for r in data] if isinstance(data, list) else [extract(data)]
 candidates = [c for c in candidates if c is not None]
 if not candidates:
-    sys.exit("Error: no matching bookoo-lm-pi_*_all.deb release asset found.")
+    sys.exit("Error: no matching release .deb asset found.")
 chosen = max(candidates, key=lambda c: (c[0], c[1]))
 if not chosen[3]:
     sys.exit("Error: release is missing SHA256SUMS.txt; refusing unverified install.")

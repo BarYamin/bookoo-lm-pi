@@ -23,7 +23,9 @@ from . import __version__
 log = logging.getLogger(__name__)
 
 EXPECTED_PACKAGE = "bookoo-lm-pi"
+EXPECTED_PACKAGES = frozenset({"bookoo-lm-pi", "brewbyproxy"})
 DEFAULT_GITHUB_REPO = "BarYamin/bookoo-lm-pi"
+TRUSTED_REPO_ALIASES = frozenset({"baryamin/bookoo-lm-pi", "baryamin/brewbyproxy"})
 VALID_CHANNELS = ("stable", "beta")
 DEFAULT_CHANNEL = "stable"
 MAX_DEB_BYTES = 10 * 1024 * 1024
@@ -34,7 +36,7 @@ DEFAULT_POLL_INTERVAL_SEC = 900.0
 INITIAL_POLL_DELAY_SEC = 5.0
 
 _TAG_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+._a-zA-Z0-9]*)?)$")
-_DEB_VERSION_RE = re.compile(r"(?:^|/)bookoo-lm-pi_([^_/]+)_[^/]+\.deb$")
+_DEB_VERSION_RE = re.compile(r"(?:^|/)(?:bookoo-lm-pi|brewbyproxy)_([^_/]+)_[^/]+\.deb$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 
 
@@ -139,10 +141,13 @@ def validate_deb_bytes(data: bytes) -> None:
 def validate_release_asset_url(url: str, repo: str) -> None:
     """Ensures OTA download URLs strictly point to HTTPS GitHub Releases for the configured repo."""
     parsed = urllib.parse.urlparse(url or "")
-    expected_prefix = f"/{repo.strip('/')}/releases/download/"
+    norm_repo = repo.strip("/").lower()
+    allowed_repos = TRUSTED_REPO_ALIASES if norm_repo in TRUSTED_REPO_ALIASES else frozenset({norm_repo})
+    allowed_prefixes = tuple(f"/{r}/releases/download/" for r in allowed_repos)
     if parsed.scheme != "https" or parsed.netloc.lower() != "github.com":
         raise OtaError(f"Refusing untrusted OTA download host: {url!r}")
-    if not parsed.path.startswith(expected_prefix):
+    path_lower = parsed.path.lower()
+    if ".." in path_lower.split("/") or not any(path_lower.startswith(p) for p in allowed_prefixes):
         raise OtaError(f"Refusing OTA asset outside {repo} releases: {url!r}")
 
 
@@ -193,8 +198,9 @@ async def inspect_deb_package(deb_path: Path) -> tuple[str, str]:
         raise OtaError(f"Unexpected dpkg-deb metadata: {line!r}")
 
     pkg, version = parts[0].strip(), parts[1].strip()
-    if pkg != EXPECTED_PACKAGE:
-        raise OtaError(f"Refusing to install unrelated package '{pkg}' (expected '{EXPECTED_PACKAGE}')")
+    if pkg not in EXPECTED_PACKAGES:
+        allowed_list = ", ".join(sorted(EXPECTED_PACKAGES))
+        raise OtaError(f"Refusing to install unrelated package '{pkg}' (expected one of: {allowed_list})")
     return pkg, version
 
 

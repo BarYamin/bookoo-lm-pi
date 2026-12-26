@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **BrewByProxy migration prep (OTA & installer):** Forward-compatible dual-repo (`BarYamin/bookoo-lm-pi` + `BarYamin/BrewByProxy`, fail-closed) and dual-package (`bookoo-lm-pi_*.deb` + `brewbyproxy_*.deb`) support in `ota_updater.py` and `install-deb.sh` so existing Pis can 1-click OTA-migrate cleanly when the repository and package transition to `BrewByProxy`.
+
 ### Changed
 - **Modularized BlueZ GATT layer, Web Portal JS & test suite:** Split `bluez_gatt.py` into `bluez_dbus.py` (D-Bus GATT/Advertising schema & payload builders) and `bluez_gatt.py` (`LineaMiniBluezServer`), split `src/bookoo_lm_pi/static/portal.js` into 5 focused fragments (`portal_core.js`, `portal_charts.js`, `portal_scale.js`, `portal_brew.js`, `portal_system.js`) concatenated cleanly at startup into `PORTAL_HTML`, and split the monolithic `tests/test_bridge.py` into 7 domain-focused test modules (`test_protocols_and_ble.py`, `test_bookoo_client.py`, `test_state_machine.py`, `test_shot_tracker.py`, `test_web_server.py`, `test_portal_auth.py`, `test_ota_and_firmware.py`).
 - **Vendored `fast-sha256` (`v1.3.0`, Unlicense) for Web Portal auth (`auth.js`):** Replaced our custom pure-JS SHA-256/HMAC/PBKDF2 implementation with the audited, SHA-256-pinned `fast-sha256.min.js` (6.3 KB) fallback for plain LAN HTTP origins, while keeping native `window.crypto.subtle` PBKDF2 in Secure Contexts (HTTPS / `localhost`).
