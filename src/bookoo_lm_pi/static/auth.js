@@ -12,14 +12,11 @@ const BK_AUTH = (() => {
   const enc = new TextEncoder();
 
   function getSha256() {
+    if (typeof __BK_SHA256 === 'function') {
+      return __BK_SHA256;
+    }
     if (typeof window !== 'undefined' && typeof window.sha256 === 'function') {
       return window.sha256;
-    }
-    if (typeof sha256 === 'function') {
-      return sha256;
-    }
-    if (typeof module === 'object' && module && typeof module.exports === 'function') {
-      return module.exports;
     }
     throw new Error('fast-sha256 library is not loaded');
   }

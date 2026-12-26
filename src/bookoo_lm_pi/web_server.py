@@ -40,9 +40,9 @@ def _read_static(name: str) -> str:
 
 
 _JS_AUTH_CRYPTO = (
-    "\n"
+    "\nconst __BK_SHA256 = (() => { const module = { exports: {} }; const define = undefined;\n"
     + _read_static("fast-sha256.min.js").rstrip()
-    + "\n"
+    + "\nreturn module.exports; })();\n"
     + _read_static("auth.js")
 )
 
