@@ -60,6 +60,9 @@ class BookooScaleModeSelect(CoordinatorEntity[BookooLmPiCoordinator], SelectEnti
     @property
     def available(self) -> bool:
         b = _bookoo(self.coordinator.data)
+        caps = b.get("capabilities")
+        if isinstance(caps, dict) and not caps.get("modes", True):
+            return False
         return super().available and bool(b.get("connected")) and b.get("current_mode") is not None
 
     @property

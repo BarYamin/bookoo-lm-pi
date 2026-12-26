@@ -5,22 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+from .scale_base import ScaleMeasurement
+
 SERVICE_UUID = "00000ffe-0000-1000-8000-00805f9b34fb"
 CHAR_NOTIFY_UUID = "0000ff11-0000-1000-8000-00805f9b34fb"
 CHAR_WRITE_UUID = "0000ff12-0000-1000-8000-00805f9b34fb"
 
 VALID_SIGNS = {ord("+"), ord("-"), ord(" "), 0}
 
-
-@dataclass(frozen=True)
-class BookooMeasurement:
-    grams: float
-    timer_ms: int
-    battery_percent: int
-    flow_gps: float | None
-    standby_minutes: int | None = None
-    buzzer_level: int | None = None
-    flow_smoothing: bool | None = None
+# Backwards-compatible alias for existing callers and tests.
+BookooMeasurement = ScaleMeasurement
 
 
 @dataclass(frozen=True)

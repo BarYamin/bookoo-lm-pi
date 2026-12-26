@@ -472,11 +472,22 @@ class WebPortalServer:
         if method == "POST" and path == "/api/bookoo/bind":
             req = self._parse_json(body)
             address = str(req.get("address") or "").strip().upper()
-            name = str(req.get("name") or "BOOKOO").strip() or "BOOKOO"
+            name = str(req.get("name") or "Scale").strip() or "Scale"
+            raw_type = req.get("scale_type")
+            scale_type = str(raw_type).strip().lower() if raw_type else None
             if not address:
                 return self._json_err("400 Bad Request", "address is required")
-            await self._cb.bind_bookoo(address, name)
-            return self._json_ok({"ok": True, "address": address, "name": name})
+            if scale_type:
+                try:
+                    await self._cb.bind_bookoo(address, name, scale_type)  # type: ignore[call-arg]
+                except TypeError:
+                    await self._cb.bind_bookoo(address, name)
+            else:
+                await self._cb.bind_bookoo(address, name)
+            resp: dict[str, Any] = {"ok": True, "address": address, "name": name}
+            if scale_type:
+                resp["scale_type"] = scale_type
+            return self._json_ok(resp)
 
         if method == "POST" and path == "/api/bookoo/forget":
             await self._cb.forget_bookoo()
@@ -839,6 +850,7 @@ class WebPortalServer:
         fw_upd = bookoo.get("firmware_update") or {}
         bbt = mini.get("brew_by_time") or {}
         return (
+            bookoo.get("scale_type"),
             bool(bookoo.get("connected")),
             bool(bookoo.get("fresh")),
             round(float(bookoo.get("grams", 0.0)), 2),

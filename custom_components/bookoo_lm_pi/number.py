@@ -20,6 +20,11 @@ def _bookoo(data: dict[str, Any] | None) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _has_cap(bk: dict[str, Any], cap: str) -> bool:
+    caps = bk.get("capabilities")
+    return True if not isinstance(caps, dict) else bool(caps.get(cap, True))
+
+
 def _mini(data: dict[str, Any] | None) -> dict[str, Any]:
     val = (data or {}).get("mini")
     return val if isinstance(val, dict) else {}
@@ -79,6 +84,10 @@ class BookooBuzzerLevelNumber(_BookooBaseNumber):
         super().__init__(coordinator, entry, "bookoo_buzzer_level")
 
     @property
+    def available(self) -> bool:
+        return super().available and _has_cap(_bookoo(self.coordinator.data), "buzzer")
+
+    @property
     def native_value(self) -> float | None:
         val = _bookoo(self.coordinator.data).get("buzzer_level")
         return float(val) if val is not None else None
@@ -101,6 +110,10 @@ class BookooStandbyMinutesNumber(_BookooBaseNumber):
 
     def __init__(self, coordinator: BookooLmPiCoordinator, entry: BookooLmPiConfigEntry) -> None:
         super().__init__(coordinator, entry, "bookoo_standby_minutes")
+
+    @property
+    def available(self) -> bool:
+        return super().available and _has_cap(_bookoo(self.coordinator.data), "standby_minutes")
 
     @property
     def native_value(self) -> float | None:

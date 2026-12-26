@@ -14,8 +14,8 @@ from typing import Any
 
 from . import acaia_protocol as acaia
 from . import bluez_watchdog
+from . import scale_registry
 from .bluez_gatt import LineaMiniBluezServer
-from .bookoo_client import BookooBleClient
 from .diagnostics import build_diagnostics_bundle, collect_bluetooth_probe
 from .hci_monitor import HciDisconnectMonitor
 from .ota_updater import DEFAULT_CHANNEL, DEFAULT_GITHUB_REPO, OtaUpdater, normalize_channel
@@ -59,6 +59,7 @@ async def run_daemon(
     github_repo: str,
     update_channel: str,
     log_buffer: LogRingBuffer,
+    scale_type_setting: str = "auto",
 ) -> None:
     started_at = time.monotonic()
     saved = _load_state(state_file)
@@ -173,12 +174,22 @@ async def run_daemon(
     )
 
     hci_monitor = HciDisconnectMonitor(adapter=adapter)
-    bookoo_client = BookooBleClient(
+    scale_type = scale_registry.resolve_scale_type(scale_type_setting, state_file)
+    scale_driver = scale_registry.get_driver(scale_type)
+    scale_caps = scale_driver.capabilities
+    log.info(
+        "Scale backend: %s (%s, SCALE_TYPE=%s)",
+        scale_driver.scale_type,
+        scale_driver.display_name,
+        scale_type_setting,
+    )
+    bookoo_client = scale_driver.client_cls(
         session=session,
         adapter=adapter,
         pinned_mac=bookoo_mac,
         state_file=state_file,
         hci_monitor=hci_monitor,
+        scan_types=scale_registry.resolve_scan_types(scale_type_setting, scale_type),
     )
     hci_monitor._bookoo_mac_getter = lambda: bookoo_client.bound_mac
 
@@ -186,8 +197,8 @@ async def run_daemon(
         await bookoo_client.send_tare()
 
     async def _on_standby_shutdown() -> None:
-        if bookoo_client.is_connected:
-            log.info("Linea Mini standby confirmed -> powering off BOOKOO scale")
+        if bookoo_client.is_connected and scale_caps.power_off:
+            log.info("Linea Mini standby confirmed -> powering off %s scale", scale_driver.display_name)
             await bookoo_client.send_shutdown()
 
     lm_server = LineaMiniBluezServer(
@@ -215,6 +226,9 @@ async def run_daemon(
         bbt_ref = session.bbt_reference_profile().to_status_dict()
         return {
             "bookoo": {
+                "scale_type": scale_driver.scale_type,
+                "display_name": scale_driver.display_name,
+                "capabilities": scale_caps.to_dict(),
                 "connected": bookoo_client.is_connected,
                 "fresh": session.is_weight_fresh(),
                 "grams": round(session.weight_grams, 2),
@@ -235,10 +249,14 @@ async def run_daemon(
                 "firmware_version": session.bookoo_firmware_version,
                 "firmware_capability": session.bookoo_firmware_capability,
                 "firmware_extra": session.bookoo_firmware_extra,
-                "firmware_update": scale_fw.get_status(
-                    live_model=session.bookoo_model,
-                    live_raw=session.bookoo_firmware_raw,
-                    live_version=session.bookoo_firmware_version,
+                "firmware_update": (
+                    scale_fw.get_status(
+                        live_model=session.bookoo_model,
+                        live_raw=session.bookoo_firmware_raw,
+                        live_version=session.bookoo_firmware_version,
+                    )
+                    if scale_caps.firmware_check
+                    else None
                 ),
                 "serial_number": session.bookoo_serial_number,
                 "current_mode": session.bookoo_current_mode,
@@ -504,10 +522,18 @@ async def run_daemon(
     bookoo_client.on_live_update = web_server.notify_update
 
     stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    scale_switch: list[str] = []
+
+    def _on_scale_type_changed(new_type: str) -> None:
+        scale_switch.append(new_type)
+        # Allow the HTTP bind response to flush cleanly before shutting down for systemd restart.
+        loop.call_later(0.3, stop_event.set)
+
+    bookoo_client.on_scale_type_changed = _on_scale_type_changed
     # Started before lm_server registers with bluetoothd: a later bluetoothd restart drops that registration.
     bluez_watch = bluez_watchdog.BluezRestartWatch(on_restart=stop_event.set)
     bluez_watch.start()
-    loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
@@ -519,13 +545,21 @@ async def run_daemon(
     bookoo_client.start()
     await web_server.start()
     ota.start_polling()
-    scale_fw.start_polling()
+    if scale_caps.firmware_check:
+        scale_fw.start_polling()
     try:
         from importlib.metadata import version as _pkg_ver
         _ble_deps = f"bleak={_pkg_ver('bleak')}, dbus-fast={_pkg_ver('dbus-fast')}"
     except Exception:
         _ble_deps = "bleak=?, dbus-fast=?"
-    log.info("BOOKOO <-> Linea Mini bridge running (adapter=%s, name=%s, %s)", adapter, lm_server.advertise_name, _ble_deps)
+    log.info(
+        "%s <-> Linea Mini bridge running (adapter=%s, scale=%s, name=%s, %s)",
+        scale_driver.display_name,
+        adapter,
+        scale_driver.scale_type,
+        lm_server.advertise_name,
+        _ble_deps,
+    )
 
     try:
         await stop_event.wait()
@@ -540,6 +574,9 @@ async def run_daemon(
         await bluez_watch.stop()
     if bluez_watch.restarted:
         raise SystemExit(bluez_watchdog.EXIT_CODE)  # systemd starts a fresh bridge
+    if scale_switch:
+        log.info("Restarting with the '%s' scale backend", scale_switch[-1])
+        raise SystemExit(scale_registry.RESTART_EXIT_CODE)
 
 
 def _parse_bool_env(name: str, default: bool = False) -> bool:
@@ -566,7 +603,13 @@ def cli() -> None:
     parser.add_argument(
         "--bookoo-mac",
         default=os.environ.get("BOOKOO_MAC") or None,
-        help="Optional BOOKOO MAC address to pin (auto-binds first BOOKOO if omitted)",
+        help="Optional scale MAC address to pin (leave blank to pair via Web Portal)",
+    )
+    parser.add_argument(
+        "--scale-type",
+        default=os.environ.get("SCALE_TYPE", "auto"),
+        choices=list(scale_registry.scale_type_choices()),
+        help="Scale backend: auto (default: bound scale type, bookoo if none) or a registered driver ID",
     )
     parser.add_argument(
         "--state-file",
@@ -629,6 +672,7 @@ def cli() -> None:
             github_repo=args.github_repo,
             update_channel=args.update_channel,
             log_buffer=log_buffer,
+            scale_type_setting=args.scale_type,
         )
     )
 

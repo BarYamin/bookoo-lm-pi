@@ -20,6 +20,11 @@ def _bookoo(data: dict[str, Any] | None) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def _has_cap(bk: dict[str, Any], cap: str) -> bool:
+    caps = bk.get("capabilities")
+    return True if not isinstance(caps, dict) else bool(caps.get(cap, True))
+
+
 def _mini(data: dict[str, Any] | None) -> dict[str, Any]:
     val = (data or {}).get("mini")
     return val if isinstance(val, dict) else {}
@@ -78,7 +83,8 @@ class BookooFlowSmoothingSwitch(_BookooBaseSwitch):
 
     @property
     def available(self) -> bool:
-        return super().available and bool(_bookoo(self.coordinator.data).get("connected"))
+        bk = _bookoo(self.coordinator.data)
+        return super().available and bool(bk.get("connected")) and _has_cap(bk, "flow_smoothing")
 
     @property
     def is_on(self) -> bool | None:
@@ -215,6 +221,10 @@ class BookooAutoCompatibleModeSwitch(_BookooBaseSwitch):
         super().__init__(coordinator, entry, "auto_compatible_mode")
 
     @property
+    def available(self) -> bool:
+        return super().available and _has_cap(_bookoo(self.coordinator.data), "auto_compatible_mode")
+
+    @property
     def is_on(self) -> bool:
         val = _bookoo(self.coordinator.data).get("auto_compatible_mode")
         return True if val is None else bool(val)
@@ -283,7 +293,7 @@ class BookooFastStartupSwitch(_BookooBaseSwitch):
     @property
     def available(self) -> bool:
         bk = _bookoo(self.coordinator.data)
-        if not (super().available and bool(bk.get("connected"))):
+        if not (super().available and bool(bk.get("connected")) and _has_cap(bk, "fast_startup")):
             return False
         return bk.get("fast_startup") is not None or (
             bk.get("model") == "mini" and int(bk.get("firmware_raw") or 0) >= 151
@@ -314,7 +324,7 @@ class BookooTouchGuardSwitch(_BookooBaseSwitch):
     @property
     def available(self) -> bool:
         bk = _bookoo(self.coordinator.data)
-        if not (super().available and bool(bk.get("connected"))):
+        if not (super().available and bool(bk.get("connected")) and _has_cap(bk, "touch_guard")):
             return False
         return bk.get("touch_guard") is not None or (
             bk.get("model") == "mini" and int(bk.get("firmware_raw") or 0) >= 151
