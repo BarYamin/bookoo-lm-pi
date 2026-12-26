@@ -50,11 +50,23 @@ UNLOCK_HTML = _read_static("unlock.html").replace(
     "\n/* __AUTH_JS__ */\n", _JS_AUTH_CRYPTO, 1
 )
 
+_PORTAL_JS_PARTS = (
+    "portal_core.js",
+    "portal_charts.js",
+    "portal_scale.js",
+    "portal_brew.js",
+    "portal_system.js",
+)
+
 PORTAL_HTML = (
     _read_static("portal.html")
     .replace("/* __PORTAL_CSS__ */\n", _read_static("portal.css"), 1)
     .replace("/* __AUTH_JS__ */\n", _JS_AUTH_CRYPTO + "\n", 1)
-    .replace("/* __PORTAL_JS__ */\n", _read_static("portal.js"), 1)
+    .replace(
+        "/* __PORTAL_JS__ */\n",
+        "\n".join(_read_static(name) for name in _PORTAL_JS_PARTS),
+        1,
+    )
 )
 
 
