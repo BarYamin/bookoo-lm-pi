@@ -4134,7 +4134,8 @@ globalThis.localStorage = {{
   console.log(JSON.stringify({{ kShort, kLong, proof, sessKey, hdr, kBrowser, browserProof }}));
 }})();
 """
-    res = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=30)
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"node failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     out = json.loads(res.stdout.strip())
 
     py_short = derive_pbkdf2(pw_short, bytes.fromhex(salt_hex), 10_000)
