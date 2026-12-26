@@ -15,7 +15,7 @@ An always-on, headless Raspberry Pi Bluetooth Low Energy (BLE) bridge that conne
 flowchart LR
     BK["BOOKOO Mini / Ultra<br/>(BLE Scale, 10 Hz)"] <-->|"BLE Central<br/>Weight, Tare, Timer, 0xFF12"| PI["Raspberry Pi Zero 2 W<br/>bookoo-lm-pi (BlueZ)<br/>Static Public MAC"]
     PI <-->|"BLE Peripheral (LMZ-BOOKOO)<br/>20 Hz Direct-FD · 0x26 BBW"| LM["La Marzocco Linea Mini<br/>Brew-by-Weight Gateway"]
-    PI <-->|"HTTP :80"| WEB["4-Tab Web Portal<br/>http://bookoo-bridge.local"]
+    PI <-->|"HTTP :80"| WEB["5-Tab Web Portal<br/>http://bookoo-bridge.local"]
     PI -->|"Local-Push SSE<br/>/api/events"| HA["Home Assistant (HACS)<br/>Entities · Shot Card · Events"]
 ```
 
@@ -40,13 +40,14 @@ Served directly from the Raspberry Pi at **`http://bookoo-bridge.local`** (zero 
 - **Low-Latency 20 Hz Streaming:** Uses BlueZ `AcquireNotify` direct `SOCK_SEQPACKET` sockets (zero D-Bus per-packet overhead) to relay live weight at the Linea Mini's requested **20 Hz (50 ms)** cadence.
 - **Full Command Relay & Hardening:** Forwards Linea Mini **Tare** and **Timer Start / Stop / Reset** to the BOOKOO, skips redundant brew-start `TARE` writes when the scale is already stable at `±0.05 g` (zero extra beep or ADC settle delay after cup-settle auto-tare), suppresses duplicate mid-shot `TARE`/`START` retries, automatically resets the timer after short empty flushes, and stops fake ACKs if the physical scale drops offline.
 - **Smart Standby or 0.00 g Keepalive:** Choose whether the Pi keeps the Linea Mini connected with `0.00 g` keepalive while the scale is off (instant wake) or enters Smart Standby (only advertises while the BOOKOO is on).
-- **Resilient BOOKOO Reconnect:** Includes direct-connect BLE fallback when discovery scans miss the scale, plus an HCI BLE disconnect reason monitor (logs exact codes such as `0x08` Supervision Timeout or `0x13` Remote User Terminated).
+- **Resilient BLE Recovery & Watchdog:** Includes direct-connect BLE fallback when discovery scans miss the scale, automatic **BlueZ stale-link recovery** (clears stuck `Connected` device objects after supervision timeouts), a **`bluetoothd` restart watchdog** that cleanly restarts the bridge so GATT services and advertising re-register automatically, and an HCI BLE disconnect reason monitor (logs exact codes such as `0x08` Supervision Timeout or `0x13` Remote User Terminated).
 
-### 4-Tab Web Portal (`http://bookoo-bridge.local`)
+### 5-Tab Web Portal (`http://bookoo-bridge.local`)
 Zero external dependencies — served directly from the Pi in a mobile-friendly dark UI:
-- **`Live` tab:** Real-time **10 Hz SSE Extraction Cockpit** (`/api/events?live=1`) with large weight, flow rate (`g/s`), shot timer, battery %, live **Target Dose progress bar**, point-by-point **Weight & Flow SVG curve** while brewing (`Live · Brewing` → `Live · Settling`), quick **Tare / Tare + Start / Power Off** buttons, connection status badges, and the **Last Shot & Dial-In** interactive card.
-- **`Scale` tab:** **Scan BOOKOO** & pair/forget, **Scale Firmware Update** status + release notes (checks BOOKOO's official Mini & Ultra versions), **Release BOOKOO (5 min)** (temporarily pauses bridge reconnect so you can update safely in the official BOOKOO N app), and full `0xFF12` scale controls.
-- **`Brew & Bridge` tab:** Brew automations, Experimental Brew-by-Time, bridge advertised name (`LMZ-BOOKOO`), static MAC readout, **Pairing / Test Mode (3m)**, and Keepalive/Smart Standby toggle.
+- **`Live` tab:** Event-driven **10 Hz SSE Extraction Cockpit** (`/api/events?live=1`, pushing every scale reading within milliseconds whenever the scale is connected — while dosing, taring, or brewing) with large weight, flow rate (`g/s`), shot timer, battery %, live **Target Dose progress bar**, point-by-point **Weight & Flow SVG curve** while brewing (`Live · Brewing` → `Live · Settling`), quick **Tare / Tare + Start / Power Off** buttons, connection status badges, and the **Last Shot & Dial-In** interactive card.
+- **`Scale` tab:** **Scan BOOKOO** & pair/forget, **Scale Firmware Update** status (compact green `✓` when up to date, or update banner with release notes from BOOKOO's official Mini & Ultra endpoints), **Release BOOKOO (5 min)** (temporarily pauses bridge reconnect so you can update safely in the official BOOKOO N app), and full `0xFF12` scale controls.
+- **`Brew & Bridge` tab:** Brew automations, bridge advertised name (`LMZ-BOOKOO`), static MAC readout, **Pairing / Test Mode (3m)**, and Keepalive/Smart Standby toggle.
+- **`Labs` tab:** Dedicated home for experimental features — **Brew-by-Time (BBT)**, **Platter triple-tap gesture**, and **Touch Guard (`0x10`)** on Mini `v1.5.1+`.
 - **`System` tab:** 1-click SHA-256 verified GitHub OTA updates (**Stable** / **Beta**), optional **Portal Access Lock** (salted PBKDF2-SHA256 password protection for shared Wi-Fi), scrubbed JSON **Diagnostics Export**, verbose BLE packet logging toggle, and live scrolling log viewer.
 
 ### Shot Tracker & Dial-In Coach
@@ -58,7 +59,7 @@ Zero external dependencies — served directly from the Pi in a mobile-friendly 
 ### Deep BOOKOO Scale Control (`0xFF12`)
 - **BBW Auto-Guard:** Automatically switches your BOOKOO into BBW-compatible **Timing** mode on connect (and ensures Timing mode is enabled in the scale's mode list) so BBW never silently fails because the scale was left in Auto/Weight mode.
 - **Mode Switcher & Visibility Manager:** Read current mode, switch modes remotely, and enable/disable visible modes on both **BOOKOO Mini** and **BOOKOO Ultra**.
-- **Hardware Settings:** Flow smoothing toggle (turn OFF for lowest BBW lag), buzzer volume (`0–5` on Mini, `0–3` on Ultra FW `>= 4.0.0`), auto-standby timeout (`5–30 min`), **power-on press** (`Long press` / `Short press` via `0x27` on Mini `v1.5.1+`), and remote power-off (`0x15`, with legacy `0x11` fallback for Mini v1.4.2).
+- **Hardware Settings:** Flow smoothing toggle (turn OFF for lowest BBW lag), buzzer volume (`0–5` on Mini, `0–3` on Ultra FW `>= 4.0.0`), auto-standby timeout (`5–30 min`), **power-on press** (`Long press` / `Short press` via `0x27` on Mini `v1.5.1+`), **Touch Guard** (`0x10` on Mini `v1.5.1+`, blocks accidental short-hold mode switch/power-off), and remote power-off (`0x15`, with legacy `0x11` fallback for Mini v1.4.2).
 - **Scale Firmware Update Alerts (Mini & Ultra):** Decodes your scale's `0xFF12` firmware version (persisted across disconnects/reboots), politely checks BOOKOO's official public version endpoints, shows an update banner with English release notes in the **Scale** tab right above **Release BOOKOO (5 min)**, and exposes a native Home Assistant `update` entity.
 - **Fast & Quiet BLE Connection:** Event-driven `BleakScanner` discovery connects the millisecond your scale powers on, suppresses reconnect spam after intentional `0x15` power-off, and sends periodic `0x25` standby keepalives while your Linea Mini is awake and idle.
 - **BOOKOO Ultra Identification & Settings:** Detects Ultra hardware/firmware and exposes weight limit, body color, and auto-stop timing controls.
@@ -210,7 +211,7 @@ This repository includes a native local-push Home Assistant integration (`custom
 ### Exposed Entities
 - **Sensors:** `Weight`, `Flow rate`, `Shot timer`, `Scale battery`, `Scale mode`, `Scale firmware`, `Bridge version`, `Advertise name`, `Last shot yield`, `Last shot time`, `Last shot diagnosis`, `Brew-by-Time readiness (Experimental)`.
 - **Binary Sensors:** `BOOKOO scale connected`, `Linea Mini connected`, `Brew-by-Weight streaming`, `Shot timer running`, `BLE advertising`, `Scale released for official app`, `Scale BBW mode ready`.
-- **Switches:** `Flow smoothing`, `Short-press power on`, `Release scale (5 min)`, `Start timer on 1st drop`, `BBW Auto-Guard`, `Platter tap gestures`, `Auto-tare on glass settled`, `Brew-by-Time (Experimental)`, `Brew-by-Time from 1st drop (Experimental)`.
+- **Switches:** `Flow smoothing`, `Short-press power on`, `Touch guard (Experimental)`, `Release scale (5 min)`, `Start timer on 1st drop`, `BBW Auto-Guard`, `Platter tap gestures`, `Auto-tare on glass settled`, `Brew-by-Time (Experimental)`, `Brew-by-Time from 1st drop (Experimental)`.
 - **Select / Numbers / Buttons:** `Scale mode control`, `Buzzer volume`, `Auto-standby timeout`, `1st-drop timer threshold`, `Brew-by-Time target`, `Tare scale`, `Tare + Start timer`, `Power off scale`.
 - **Event, Image & Update:** `Scale tap` (`event_type: triple_tap`), `Last shot curve` (SVG), and `Scale firmware` (read-only firmware update notifications + release notes).
 

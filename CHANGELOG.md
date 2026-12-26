@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.5.34] - 2026-12-26
+
 ### Added
 - **Dedicated `Labs` tab (Web Portal):** Consolidated experimental features into a 5th top-level **`Labs`** tab (`Live` · `Scale` · `Brew` · `Labs` · `System`), housing **Brew-by-Time**, **Platter triple-tap gesture**, and **Touch Guard (`0x10`)**.
 - **BOOKOO Mini `v1.5.1+` Touch Guard (`0x10` `touch_guard`):** Decodes the scale's live `touch_guard` state from byte `18` of the `03 0C` firmware packet, lets you toggle accidental short-hold protection from **Labs → Scale Labs** (`POST /api/bookoo/settings {"touch_guard": bool}`) and Home Assistant (`Touch guard (Experimental)` switch).
@@ -93,7 +95,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Home Assistant SSE stability:** Switched the Pi `/api/events` stream to RFC-compliant HTTP/1.1 chunked transfer encoding and updated the HACS coordinator to use a direct `asyncio` TCP stream with cached IPv4 mDNS fallback, resolving 10-second SSE timeouts in Home Assistant Core.
 
-[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.33...HEAD
+[Unreleased]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.34...HEAD
+[1.5.34]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.33...v1.5.34
 [1.5.33]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.32...v1.5.33
 [1.5.32]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.31...v1.5.32
 [1.5.31]: https://github.com/BarYamin/bookoo-lm-pi/compare/v1.5.30...v1.5.31
