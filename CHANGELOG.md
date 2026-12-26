@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Generic multi-scale driver architecture (`scale_base.py`, `scale_registry.py`):** Refactored the BLE scale subsystem into reusable driver-agnostic primitives (`ScaleMeasurement`, `ScaleCapabilities`, `ScaleFlowEstimator`, `ScaleDriver`, `BaseScaleClient`) with a central driver registry (`SCALE_TYPE` / `--scale-type`, defaulting to `bookoo`). Rebuilt `BookooBleClient` as a clean subclass of `BaseScaleClient` (`BOOKOO_DRIVER`) with full backwards compatibility, and wired capability-driven UI/entity gating (`data-cap` in the Web Portal and capability-aware `available` checks across Home Assistant entities) so future third-party scales can plug in cleanly.
+
 ## [1.5.34] - 2026-12-26
 
 ### Added
