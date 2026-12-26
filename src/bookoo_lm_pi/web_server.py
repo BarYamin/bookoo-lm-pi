@@ -39,7 +39,12 @@ def _read_static(name: str) -> str:
     return (_STATIC_DIR / name).read_text(encoding="utf-8")
 
 
-_JS_AUTH_CRYPTO = "\n" + _read_static("auth.js")
+_JS_AUTH_CRYPTO = (
+    "\n"
+    + _read_static("fast-sha256.min.js").rstrip()
+    + "\n"
+    + _read_static("auth.js")
+)
 
 UNLOCK_HTML = _read_static("unlock.html").replace(
     "\n/* __AUTH_JS__ */\n", _JS_AUTH_CRYPTO, 1

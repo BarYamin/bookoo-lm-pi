@@ -4104,6 +4104,7 @@ def test_pure_js_auth_crypto_matches_python_pbkdf2_and_hmac(tmp_path) -> None:
     body_str = '{"ble_debug":true}'
 
     script = f"""
+const vm = require("vm");
 globalThis.window = {{ isSecureContext: false }};
 const store = new Map();
 globalThis.localStorage = {{
@@ -4120,7 +4121,17 @@ globalThis.localStorage = {{
   const sessKey = BK_AUTH.hmacHex(kShort, `session\\n${{sid}}\\n{challenge}\\n{client_nonce}`);
   const offset = {now_wall} - Math.floor(Date.now() / 1000);
   const hdr = BK_AUTH.buildHeader({{ sid, key: sessKey, offset }}, "POST", "/api/config?x=1", {json.dumps(body_str)});
-  console.log(JSON.stringify({{ kShort, kLong, proof, sessKey, hdr }}));
+  // Also exercise pure browser <script> semantics (no CommonJS module/exports, global window.sha256)
+  const sandbox = {{
+    TextEncoder, Uint8Array, Uint32Array, Int32Array, Math, Number, String, JSON, Date, Error,
+    crypto: globalThis.crypto
+  }};
+  sandbox.window = sandbox;
+  sandbox.window.isSecureContext = false;
+  vm.runInNewContext({json.dumps(_JS_AUTH_CRYPTO)} + "\\nthis._BK_AUTH = BK_AUTH;", sandbox);
+  const kBrowser = await sandbox._BK_AUTH.pbkdf2Hex({json.dumps(pw_short)}, {json.dumps(salt_hex)}, 10000);
+  const browserProof = sandbox._BK_AUTH.hmacHex(kBrowser, `login\\n{challenge}\\n{client_nonce}`);
+  console.log(JSON.stringify({{ kShort, kLong, proof, sessKey, hdr, kBrowser, browserProof }}));
 }})();
 """
     res = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=30)
@@ -4130,7 +4141,9 @@ globalThis.localStorage = {{
     py_long = derive_pbkdf2(pw_long, bytes.fromhex(salt_hex), 1_000)
     assert out["kShort"] == py_short.hex()
     assert out["kLong"] == py_long.hex()
+    assert out["kBrowser"] == py_short.hex()
     assert out["proof"] == compute_login_proof(py_short, challenge, client_nonce)
+    assert out["browserProof"] == out["proof"]
     py_sess = derive_session_key(py_short, "a" * 32, challenge, client_nonce)
     assert out["sessKey"] == py_sess.hex()
 
@@ -4488,13 +4501,21 @@ async def test_live_10hz_cockpit_active_shot_snapshot_and_sse_isolation(tmp_path
 
 
 def test_web_portal_static_assets_packaged_and_valid_js() -> None:
+    import hashlib
     import shutil
     import subprocess
     from bookoo_lm_pi import web_server as ws
 
-    expected = {"portal.html", "portal.css", "portal.js", "unlock.html", "auth.js"}
+    expected = {"portal.html", "portal.css", "portal.js", "unlock.html", "auth.js", "fast-sha256.min.js"}
     actual = {p.name for p in ws._STATIC_DIR.iterdir() if p.is_file()}
     assert expected.issubset(actual)
+    # Pin vendored fast-sha256 v1.3.0 (dchest/fast-sha256-js@3aef11eb8222f819dc255996d86ba976f205dca2)
+    vendor_bytes = (ws._STATIC_DIR / "fast-sha256.min.js").read_bytes()
+    assert (
+        hashlib.sha256(vendor_bytes).hexdigest()
+        == "ba93f4e2e21d8908a1306d49c0d90056f43d2b1f5eb45ec0a1d0371ea849a050"
+    )
+    assert b"</script" not in vendor_bytes.lower()
     assert "/* __PORTAL_CSS__ */" not in ws.PORTAL_HTML
     assert "/* __PORTAL_JS__ */" not in ws.PORTAL_HTML
     assert "/* __AUTH_JS__ */" not in ws.PORTAL_HTML
@@ -4502,7 +4523,7 @@ def test_web_portal_static_assets_packaged_and_valid_js() -> None:
 
     node = shutil.which("node")
     if node:
-        for js_name in ("auth.js", "portal.js"):
+        for js_name in ("fast-sha256.min.js", "auth.js", "portal.js"):
             proc = subprocess.run([node, "--check", str(ws._STATIC_DIR / js_name)], text=True, capture_output=True)
             assert proc.returncode == 0, f"{js_name} syntax error:\n{proc.stderr}"
 
