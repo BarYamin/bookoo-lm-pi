@@ -11,7 +11,7 @@
 <body>
 <div class="wrap">
   <header>
-    <h1>BOOKOO ↔ Linea Mini</h1>
+    <h1 id="portalTitle">BOOKOO ↔ Linea Mini</h1>
     <span class="ver" id="ver">RPi Bridge</span>
   </header>
 
@@ -37,8 +37,8 @@
       </div>
       <div class="actions" style="margin-top:12px">
         <button class="primary" id="tareBtn" onclick="tareScale()">Tare</button>
-        <button id="tareStartBtn" onclick="tareStartScale()" disabled>Tare + Start</button>
-        <button class="danger" id="shutdownBtn" onclick="shutdownScale()" disabled>Power Off</button>
+        <button id="tareStartBtn" data-cap="timer" onclick="tareStartScale()" disabled>Tare + Start</button>
+        <button class="danger" id="shutdownBtn" data-cap="power_off" onclick="shutdownScale()" disabled>Power Off</button>
       </div>
     </div>
 
@@ -129,8 +129,8 @@
           </details>
         </div>
       </div>
-      <div style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
-        <div class="sub" style="margin-bottom:6px">
+      <div id="releaseWrap" data-cap="release_for_app" style="margin-top:10px;padding-top:10px;border-top:1px solid #242a32">
+        <div class="sub" id="releaseDesc" style="margin-bottom:6px">
           Need the official BOOKOO app (e.g. for scale firmware updates)? Release the scale so your phone can connect:
         </div>
         <div class="actions" style="margin-top:0">
@@ -140,12 +140,12 @@
     </div>
 
     <div class="card">
-      <h2>BOOKOO Scale Controls</h2>
-      <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
+      <h2 id="scaleControlsTitle">BOOKOO Scale Controls</h2>
+      <label class="toggle-row" id="smoothRow" data-cap="flow_smoothing" style="margin-top:0;padding-top:2px;border-top:none">
         <input type="checkbox" id="smoothCheck" onchange="toggleSmoothing(this.checked)" disabled />
         <span>Flow rate smoothing <span class="sub">(turn OFF for lowest BBW lag)</span></span>
       </label>
-      <div class="ctl-row">
+      <div class="ctl-row" id="beepRow" data-cap="buzzer">
         <span>Buzzer volume</span>
         <div class="ctl-right">
           <select id="beepSelect" onchange="setBeepLevel(this.value)" disabled>
@@ -158,14 +158,14 @@
           </select>
         </div>
       </div>
-      <div class="ctl-row">
+      <div class="ctl-row" id="standbyRow" data-cap="standby_minutes">
         <span>Auto-standby <span class="sub">(5–30 min)</span></span>
         <div class="ctl-right">
           <input type="number" id="standbyInput" min="5" max="30" placeholder="10" disabled />
           <button id="standbyBtn" onclick="setStandbyMinutes()" disabled>Set</button>
         </div>
       </div>
-      <div class="ctl-row" id="fastStartupRow" style="display:none">
+      <div class="ctl-row" id="fastStartupRow" data-cap="fast_startup" style="display:none">
         <span>Power-on press <span class="sub">(Mini v1.5.1+)</span></span>
         <div class="ctl-right">
           <select id="fastStartupSel" onchange="setFastStartup(this.value)">
@@ -174,7 +174,7 @@
           </select>
         </div>
       </div>
-      <label class="toggle-row">
+      <label class="toggle-row" id="autoCompatibleModeRow" data-cap="auto_compatible_mode">
         <input type="checkbox" id="autoCompatibleModeCheck" onchange="toggleAutoCompatibleMode(this.checked)" />
         <span>BBW Auto-Guard <span class="sub">(auto-switch scale to Timing mode on connect)</span></span>
       </label>
@@ -182,7 +182,7 @@
         <input type="checkbox" id="autoTareOnCupCheck" onchange="toggleAutoTareOnCup(this.checked)" />
         <span>Auto-tare when glass settles <span class="sub">(pre-tares cups &ge; 35 g before BBW; paused during/after brew)</span></span>
       </label>
-      <div id="bkModeSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
+      <div id="bkModeSection" data-cap="modes" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
         <div class="ctl-row" style="margin-top:0">
           <span>Scale mode <strong id="bkModeBadge" style="color:var(--cyan);margin-left:4px">--</strong></span>
           <div class="ctl-right">
@@ -201,7 +201,7 @@
           <label id="modeVis3Wrap" style="display:none;align-items:center;gap:5px"><input type="checkbox" id="modeVis3" onchange="toggleBookooModeVis(3, this.checked)" /> Auto</label>
         </div>
       </div>
-      <div id="bkUltraSection" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
+      <div id="bkUltraSection" data-cap="ultra_settings" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid #242a32">
         <div class="sub" style="margin-bottom:4px;color:var(--cyan)">BOOKOO Ultra Settings</div>
         <div class="ctl-row">
           <span>Weight limit</span>
@@ -238,13 +238,13 @@
   <section class="tab-panel" id="tab-brew" role="tabpanel">
     <div class="card">
       <h2>Brew Automations</h2>
-      <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
+      <label class="toggle-row" id="autoShutdownRow" data-cap="auto_shutdown_on_standby" style="margin-top:0;padding-top:2px;border-top:none">
         <input type="checkbox" id="autoShutdownCheck" onchange="toggleAutoShutdown(this.checked)" />
-        <span>Auto power-off BOOKOO when Linea Mini enters standby</span>
+        <span>Auto power-off <span class="brand-name">BOOKOO</span> when Linea Mini enters standby</span>
       </label>
-      <label class="toggle-row">
+      <label class="toggle-row" id="readyChimeRow" data-cap="ready_chime">
         <input type="checkbox" id="readyChimeCheck" onchange="toggleReadyChime(this.checked)" />
-        <span>Chime BOOKOO when BBW/BBT ready <span class="sub">(1 beep = BBW · 2 beeps = BBT)</span></span>
+        <span>Chime <span class="brand-name">BOOKOO</span> when BBW/BBT ready <span class="sub">(1 beep = BBW · 2 beeps = BBT)</span></span>
       </label>
       <label class="toggle-row">
         <input type="checkbox" id="firstDropCheck" onchange="toggleFirstDrop(this.checked)" />
@@ -271,7 +271,7 @@
       </div>
       <label class="toggle-row">
         <input type="checkbox" id="keepaliveCheck" onchange="toggleKeepalive(this.checked)" />
-        <span>Keep Mini connected when BOOKOO is off (0.00 g keepalive)</span>
+        <span>Keep Mini connected when <span class="brand-name">BOOKOO</span> is off (0.00 g keepalive)</span>
       </label>
     </div>
   </section>
@@ -311,9 +311,9 @@
       </div>
       <label class="toggle-row" style="margin-top:0;padding-top:2px;border-top:none">
         <input type="checkbox" id="tapGesturesCheck" onchange="toggleTapGestures(this.checked)" />
-        <span>Platter triple-tap gesture <span class="sub">(emits HA event + 2 beeps; paused while brewing)</span></span>
+        <span>Platter triple-tap gesture <span class="sub" id="tapGesturesHint">(emits HA event + 2 beeps; paused while brewing)</span></span>
       </label>
-      <label class="toggle-row" id="touchGuardRow">
+      <label class="toggle-row" id="touchGuardRow" data-cap="touch_guard">
         <input type="checkbox" id="touchGuardCheck" onchange="toggleTouchGuard(this.checked)" disabled />
         <span>Touch Guard <span class="sub" id="touchGuardHint">(Mini v1.5.1+ · guards accidental short-hold mode switch &amp; power-off)</span></span>
       </label>

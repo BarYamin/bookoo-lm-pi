@@ -24,6 +24,7 @@ class BookooButtonDescription(ButtonEntityDescription):
     """Describes a BOOKOO LM Bridge button entity."""
 
     endpoint_path: str
+    capability: str | None = None
 
 
 BUTTON_DESCRIPTIONS: tuple[BookooButtonDescription, ...] = (
@@ -33,6 +34,7 @@ BUTTON_DESCRIPTIONS: tuple[BookooButtonDescription, ...] = (
         name="Tare scale",
         icon="mdi:scale-balance",
         endpoint_path=BOOKOO_TARE_PATH,
+        capability="tare",
     ),
     BookooButtonDescription(
         key="bookoo_tare_start",
@@ -40,6 +42,7 @@ BUTTON_DESCRIPTIONS: tuple[BookooButtonDescription, ...] = (
         name="Tare & start timer",
         icon="mdi:timer-play-outline",
         endpoint_path=BOOKOO_TARE_START_PATH,
+        capability="timer",
     ),
     BookooButtonDescription(
         key="bookoo_shutdown",
@@ -47,6 +50,7 @@ BUTTON_DESCRIPTIONS: tuple[BookooButtonDescription, ...] = (
         name="Power off scale",
         icon="mdi:power",
         endpoint_path=BOOKOO_SHUTDOWN_PATH,
+        capability="power_off",
     ),
 )
 
@@ -54,6 +58,13 @@ BUTTON_DESCRIPTIONS: tuple[BookooButtonDescription, ...] = (
 def _bookoo(data: dict[str, Any] | None) -> dict[str, Any]:
     val = (data or {}).get("bookoo")
     return val if isinstance(val, dict) else {}
+
+
+def _has_cap(bk: dict[str, Any], cap: str | None) -> bool:
+    if not cap:
+        return True
+    caps = bk.get("capabilities")
+    return True if not isinstance(caps, dict) else bool(caps.get(cap, True))
 
 
 async def async_setup_entry(
@@ -91,7 +102,12 @@ class BookooLmPiButton(CoordinatorEntity[BookooLmPiCoordinator], ButtonEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and bool(_bookoo(self.coordinator.data).get("connected"))
+        bk = _bookoo(self.coordinator.data)
+        return (
+            super().available
+            and bool(bk.get("connected"))
+            and _has_cap(bk, self.entity_description.capability)
+        )
 
     async def async_press(self) -> None:
         await self.coordinator.async_post(self.entity_description.endpoint_path)

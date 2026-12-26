@@ -123,6 +123,53 @@ let _activeBrewLive = false;
 let _bookooConnected = false;
 let _sseConnected = false;
 let _liveRenderMode = false;
+let _scaleType = 'bookoo';
+let _scaleBrand = 'BOOKOO';
+let _scaleCaps = null;
+
+function hasScaleCap(cap) {
+  if (!_scaleCaps || typeof _scaleCaps !== 'object') return true;
+  return _scaleCaps[cap] !== false;
+}
+
+function syncScaleDriverUi(bk) {
+  if (!bk) return;
+  const nextType = bk.scale_type || 'bookoo';
+  const nextBrand = bk.display_name || 'BOOKOO';
+  const nextCaps = (bk.capabilities && typeof bk.capabilities === 'object') ? bk.capabilities : null;
+  _scaleType = nextType;
+  _scaleCaps = nextCaps;
+  if (nextBrand !== _scaleBrand) {
+    _scaleBrand = nextBrand;
+    const h1 = document.getElementById('portalTitle');
+    if (h1) h1.textContent = `${nextBrand} ↔ Linea Mini`;
+    document.title = `${nextBrand} ↔ Linea Mini Bridge`;
+    const ctlTitle = document.getElementById('scaleControlsTitle');
+    if (ctlTitle) ctlTitle.textContent = `${nextBrand} Scale Controls`;
+    const relDesc = document.getElementById('releaseDesc');
+    if (relDesc) relDesc.textContent = `Need the official ${nextBrand} app? Release the scale so your phone can connect:`;
+    const pairLink = document.getElementById('pairShortcut');
+    if (pairLink) pairLink.textContent = `Pair a ${nextBrand} scale →`;
+    document.querySelectorAll('.brand-name').forEach(el => { el.textContent = nextBrand; });
+  }
+  const tapHint = document.getElementById('tapGesturesHint');
+  if (tapHint) {
+    tapHint.textContent = hasScaleCap('tap_chime')
+      ? '(emits HA event + 2 beeps; paused while brewing)'
+      : '(emits HA event; paused while brewing)';
+  }
+  if (nextCaps) {
+    document.querySelectorAll('[data-cap]').forEach(el => {
+      const cap = el.getAttribute('data-cap');
+      if (!cap) return;
+      if (nextCaps[cap] === false) {
+        el.style.display = 'none';
+      } else if (el.style.display === 'none' && !['fastStartupRow', 'bkModeSection', 'bkUltraSection'].includes(el.id)) {
+        el.style.display = '';
+      }
+    });
+  }
+}
 
 async function poll() {
   try {
@@ -137,6 +184,7 @@ function applyStatus(d) {
   try {
     syncUptime(d.version, d.uptime_s);
     syncAuthUi(!!(d.auth && d.auth.enabled));
+    syncScaleDriverUi(d.bookoo);
 
     const wEl = document.getElementById('weight');
     if (d.bookoo.connected && d.bookoo.fresh) {
@@ -195,13 +243,13 @@ function applyStatus(d) {
     const relBtn = document.getElementById('releaseBtn');
     relBtn.textContent = releaseActive
       ? `Resume Auto-Reconnect (${fmtCountdown(relRem)})`
-      : 'Release BOOKOO (5 min)';
+      : `Release ${_scaleBrand} (5 min)`;
     relBtn.className = releaseActive ? 'primary' : '';
 
     const bkDot = document.getElementById('bkDot');
     bkDot.className = 'dot ' + (d.bookoo.connected && d.bookoo.fresh ? 'ok' : ((d.bookoo.bound_mac && !releaseActive) ? 'wait' : ''));
     document.getElementById('forgetBtn').disabled = !d.bookoo.bound_mac;
-    document.getElementById('bkTitle').textContent = d.bookoo.bound_name ? `BOOKOO · ${d.bookoo.bound_name}` : 'BOOKOO Scale';
+    document.getElementById('bkTitle').textContent = d.bookoo.bound_name ? `${_scaleBrand} · ${d.bookoo.bound_name}` : `${_scaleBrand} Scale`;
     const bkMeta = [];
     if (d.bookoo.model) bkMeta.push(d.bookoo.model === 'ultra' ? 'Ultra' : 'Mini');
     if (d.bookoo.firmware_version) bkMeta.push(`v${d.bookoo.firmware_version}`);
@@ -220,7 +268,7 @@ function applyStatus(d) {
     const scaleTabDot = document.getElementById('scaleTabDot');
     if (scaleTabDot) scaleTabDot.classList.toggle('show', releaseActive || scaleFwAvail || d.bookoo.bbw_compatible_mode === false);
     const scaleFwSec = document.getElementById('scaleFwSection');
-    if (scaleFwSec && scaleFw && (scaleFw.installed_version || scaleFw.latest_version)) {
+    if (scaleFwSec && hasScaleCap('firmware_check') && scaleFw && (scaleFw.installed_version || scaleFw.latest_version)) {
       scaleFwSec.style.display = 'block';
       const mdl = scaleFw.model === 'ultra' ? 'BOOKOO Ultra' : (scaleFw.model === 'mini' ? 'BOOKOO Mini' : 'BOOKOO Scale');
       document.getElementById('scaleFwTitle').textContent = `${mdl} Firmware`;
@@ -274,7 +322,7 @@ function applyStatus(d) {
     document.getElementById('tapGesturesCheck').checked = d.bookoo.tap_gestures_enabled !== false;
     document.getElementById('autoTareOnCupCheck').checked = d.bookoo.auto_tare_on_cup !== false;
     const fsRow = document.getElementById('fastStartupRow');
-    const hasFastStartup = bkConn && (
+    const hasFastStartup = hasScaleCap('fast_startup') && bkConn && (
       d.bookoo.fast_startup !== null && d.bookoo.fast_startup !== undefined
       || (d.bookoo.model === 'mini' && (d.bookoo.firmware_raw || 0) >= 151)
     );
@@ -287,7 +335,7 @@ function applyStatus(d) {
     }
     const tgChk = document.getElementById('touchGuardCheck');
     const tgHint = document.getElementById('touchGuardHint');
-    const hasTouchGuard = bkConn && (
+    const hasTouchGuard = hasScaleCap('touch_guard') && bkConn && (
       d.bookoo.touch_guard !== null && d.bookoo.touch_guard !== undefined
       || (d.bookoo.model === 'mini' && (d.bookoo.firmware_raw || 0) >= 151)
     );
@@ -1288,46 +1336,56 @@ async function scanScales() {
   const msg = document.getElementById('scanMsg');
   btn.disabled = true; btn.textContent = 'Scanning...';
   picker.style.display = 'none';
-  msg.textContent = 'Scanning 5s — make sure your BOOKOO scale is ON...';
+  msg.textContent = 'Scanning 5s — make sure your scale is ON...';
   try {
     const r = await fetch('/api/bookoo/scan', { method: 'POST' });
     const d = await r.json();
     scannedScales = d.scales || [];
     sel.innerHTML = '';
     if (!scannedScales.length) {
-      msg.textContent = 'No BOOKOO scales found nearby.';
+      msg.textContent = 'No supported scales found nearby.';
     } else {
+      const types = new Set(scannedScales.map(s => s.type).filter(Boolean));
+      const showType = types.size > 1 || (types.size === 1 && !types.has(_scaleType));
       scannedScales.forEach(s => {
         const opt = document.createElement('option');
         opt.value = s.address;
-        opt.textContent = `${s.name} · ${s.address} (${s.rssi} dBm)`;
+        const typeTag = showType && (s.display_name || s.type) ? ` [${s.display_name || s.type}]` : '';
+        opt.textContent = `${s.name}${typeTag} · ${s.address} (${s.rssi} dBm)`;
         sel.appendChild(opt);
       });
       picker.style.display = 'block';
-      msg.textContent = `Found ${scannedScales.length} BOOKOO scale${scannedScales.length === 1 ? '' : 's'} — choose one and click Pair Scale.`;
+      msg.textContent = `Found ${scannedScales.length} scale${scannedScales.length === 1 ? '' : 's'} — choose one and click Pair Scale.`;
     }
   } catch (e) {
     msg.textContent = 'Scan failed.';
   } finally {
-    btn.disabled = false; btn.textContent = 'Scan BOOKOO';
+    btn.disabled = false; btn.textContent = `Scan ${_scaleBrand}`;
   }
 }
 
 async function bindSelectedScale() {
   const sel = document.getElementById('scanSelect');
   const addr = sel.value;
-  if (!addr) { toast('Select a BOOKOO scale first'); return; }
+  if (!addr) { toast('Select a scale first'); return; }
   const match = scannedScales.find(s => s.address === addr);
-  await bindScale(addr, match ? match.name : 'BOOKOO Scale');
+  await bindScale(addr, match ? match.name : `${_scaleBrand} Scale`, match ? match.type : null);
 }
 
-async function bindScale(address, name) {
+async function bindScale(address, name, scaleType) {
+  const payload = { address, name };
+  if (scaleType) payload.scale_type = scaleType;
   await fetch('/api/bookoo/bind', {
     method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ address, name })
+    body: JSON.stringify(payload)
   });
   document.getElementById('scanPicker').style.display = 'none';
   document.getElementById('scanMsg').textContent = '';
+  if (scaleType && scaleType !== _scaleType) {
+    toast(`Switching to ${scaleType} backend — reconnecting...`);
+    setTimeout(() => window.location.reload(), 2500);
+    return;
+  }
   toast(`Paired ${name} (${address})`);
   poll();
 }

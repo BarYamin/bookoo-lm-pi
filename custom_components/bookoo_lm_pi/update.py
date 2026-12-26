@@ -42,6 +42,14 @@ class BookooScaleFirmwareUpdateEntity(
         return fw if isinstance(fw, dict) else {}
 
     @property
+    def available(self) -> bool:
+        bookoo = (self.coordinator.data or {}).get("bookoo") or {}
+        caps = bookoo.get("capabilities")
+        if isinstance(caps, dict) and not caps.get("firmware_check", True):
+            return False
+        return super().available
+
+    @property
     def title(self) -> str:
         model = self._fw_update().get("model")
         if model == "ultra":
